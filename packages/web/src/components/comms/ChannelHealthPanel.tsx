@@ -3,12 +3,13 @@ import {
   AlertTriangleIcon,
   CloudIcon,
   DatabaseIcon,
+  KeyRoundIcon,
   LaptopIcon,
   RadioTowerIcon,
   RefreshCwIcon,
   ServerIcon,
 } from "lucide-react";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -67,16 +68,19 @@ function ChannelCard({
   channel,
   now,
   onSyncChannel,
+  onOpenGooglePermissions,
   syncing,
 }: {
   channel: AdapterHealth;
   now: number;
   onSyncChannel?: (channel: string) => Promise<void> | void;
+  onOpenGooglePermissions?: () => void;
   syncing: boolean;
 }) {
   const tone = getStatusTone(channel.status);
   const capabilities = listActiveCapabilities(channel.capabilities);
   const canSync = onSyncChannel && channel.hostAffinity === "cloud";
+  const showGooglePermissions = channel.channel === "gmail" && Boolean(onOpenGooglePermissions);
 
   return (
     <Card size="sm" className="min-w-0">
@@ -145,18 +149,28 @@ function ChannelCard({
         </div>
       </CardContent>
 
-      {canSync && (
+      {(canSync || showGooglePermissions) && (
         <CardFooter className="justify-end">
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-8"
-            disabled={syncing}
-            onClick={() => void onSyncChannel(channel.channel)}
-          >
-            <RefreshCwIcon className={cn(syncing && "animate-spin")} />
-            {syncing ? "Syncing…" : "Sync now"}
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {showGooglePermissions && (
+              <Button variant="outline" size="sm" className="h-8" onClick={onOpenGooglePermissions}>
+                <KeyRoundIcon />
+                Permissions
+              </Button>
+            )}
+            {canSync && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8"
+                disabled={syncing}
+                onClick={() => void onSyncChannel(channel.channel)}
+              >
+                <RefreshCwIcon className={cn(syncing && "animate-spin")} />
+                {syncing ? "Syncing…" : "Sync now"}
+              </Button>
+            )}
+          </div>
         </CardFooter>
       )}
     </Card>
@@ -173,6 +187,11 @@ export function ChannelHealthPanel({
   onGoogleConnected,
   className,
 }: ChannelHealthPanelProps) {
+  const [activeTab, setActiveTab] = useState(() => {
+    if (typeof window === "undefined") return "channels";
+    const tab = new URLSearchParams(window.location.search).get("tab");
+    return tab === "google" || tab === "webhooks" || tab === "mcp" ? tab : "channels";
+  });
   const now = health?.now ?? Date.now();
   const channels = health?.channels ?? [];
   const connected = channels.filter((ch) => ch.status === "connected").length;
@@ -201,7 +220,7 @@ export function ChannelHealthPanel({
         )}
       </header>
 
-      <Tabs defaultValue="channels" className="min-h-0 flex-1 gap-0">
+      <Tabs value={activeTab} onValueChange={setActiveTab} className="min-h-0 flex-1 gap-0">
         <div className="shrink-0 overflow-x-auto px-4 pt-3 pb-1">
           <TabsList>
             <TabsTrigger value="channels">Channels</TabsTrigger>
@@ -276,6 +295,7 @@ export function ChannelHealthPanel({
                     channel={ch}
                     now={now}
                     onSyncChannel={onSyncChannel}
+                    onOpenGooglePermissions={() => setActiveTab("google")}
                     syncing={syncingChannel === ch.channel}
                   />
                 ))}
