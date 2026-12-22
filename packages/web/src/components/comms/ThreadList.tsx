@@ -1,6 +1,7 @@
 import type { AdapterHealth, CommsThread } from "@comms-hub/contracts";
 import { formatMessagePreview } from "@comms-hub/contracts";
 import {
+  ArrowLeftIcon,
   BellOffIcon,
   ClockIcon,
   InboxIcon,
@@ -43,6 +44,8 @@ export interface ThreadListProps {
   onSyncNow?: () => Promise<void> | void;
   syncing?: boolean;
   title: string;
+  onBack?: () => void;
+  backLabel?: string;
   emptyMessage?: string;
   className?: string;
 }
@@ -179,6 +182,8 @@ export function ThreadList({
   onSyncNow,
   syncing = false,
   title,
+  onBack,
+  backLabel = "Back",
   emptyMessage = "You're all caught up.",
   className,
 }: ThreadListProps) {
@@ -244,6 +249,18 @@ export function ThreadList({
     <section className={cn("flex h-full min-h-0 w-full min-w-0 flex-col bg-background", className)}>
       <header className="sticky top-0 z-10 flex flex-col gap-2 border-b border-border bg-background px-3 pt-3 pb-2">
         <div className="flex min-w-0 items-center gap-2">
+          {onBack && (
+            <Button
+              variant="ghost"
+              size="icon"
+              className="size-8 shrink-0"
+              onClick={onBack}
+              aria-label={`Back to ${backLabel}`}
+              title={`Back to ${backLabel}`}
+            >
+              <ArrowLeftIcon className="size-4" />
+            </Button>
+          )}
           <h2 className="min-w-0 truncate text-base font-semibold tracking-tight">{title}</h2>
           <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{visible.length}</span>
           <div className="ml-auto flex shrink-0 items-center gap-1">
