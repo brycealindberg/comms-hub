@@ -122,6 +122,37 @@ const PRESETS: readonly { id: GooglePresetId; title: string; detail: string; rec
   { id: "custom", title: "Custom scopes", detail: "Pick exactly what to grant." },
 ];
 
+const SCOPE_LABELS: readonly { match: string; label: string }[] = [
+  { match: "gmail", label: "Gmail" },
+  { match: "mail.google.com", label: "Gmail" },
+  { match: "calendar", label: "Calendar" },
+  { match: "drive", label: "Drive" },
+  { match: "documents", label: "Docs" },
+  { match: "spreadsheets", label: "Sheets" },
+  { match: "presentations", label: "Slides" },
+  { match: "tasks", label: "Tasks" },
+  { match: "meetings", label: "Meet" },
+];
+
+export function isGooglePresetId(value: string | null | undefined): value is GooglePresetId {
+  return PRESETS.some((p) => p.id === value);
+}
+
+export function formatGooglePreset(preset: string | null | undefined): string | null {
+  return PRESETS.find((p) => p.id === preset)?.title ?? null;
+}
+
+export function summarizeGoogleScopes(scopes: readonly string[] | undefined): string | null {
+  if (!scopes || scopes.length === 0) return null;
+  const labels: string[] = [];
+  for (const { match, label } of SCOPE_LABELS) {
+    if (scopes.some((s) => s.toLowerCase().includes(match)) && !labels.includes(label)) {
+      labels.push(label);
+    }
+  }
+  return labels.length > 0 ? labels.join(" · ") : `${scopes.length} scopes`;
+}
+
 const CUSTOM_SCOPES: readonly { scope: string; label: string }[] = [
   { scope: `${SCOPE}gmail.modify`, label: "Gmail: read, send, archive, labels" },
   { scope: `${SCOPE}gmail.settings.basic`, label: "Gmail: basic settings" },
@@ -138,7 +169,7 @@ export interface GoogleAccount {
   readonly email: string;
   readonly status?: string;
   readonly scopes?: readonly string[];
-  readonly preset?: string;
+  readonly preset?: string | null;
   readonly source?: "managed" | "config";
 }
 
@@ -239,40 +270,58 @@ export function GoogleAccountList({
 
   return (
     <div className="flex min-w-0 flex-col gap-2">
-      {status.accounts.map((account) => (
-        <div
-          key={account.accountId}
-          className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-border bg-card px-3 py-2"
-        >
-          <span className="min-w-0 flex-1 truncate text-sm font-medium">{account.email}</span>
-          {account.status && <Badge variant="secondary">{account.status}</Badge>}
-          <Button type="button" variant="outline" size="sm" onClick={() => onReauthorize(account)}>
-            Re-authorize
-          </Button>
-          {account.source === "config" ? (
-            <span className="text-xs text-muted-foreground">Set in config file</span>
-          ) : confirming === account.email ? (
-            <>
-              <Button
-                type="button"
-                variant="destructive"
-                size="sm"
-                disabled={busy === account.email}
-                onClick={() => void disconnect(account.email)}
-              >
-                Confirm disconnect
+      {status.accounts.map((account) => {
+        const presetTitle = formatGooglePreset(account.preset);
+        const scopeSummary = summarizeGoogleScopes(account.scopes);
+        return (
+          <div
+            key={account.accountId}
+            className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2.5"
+          >
+            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                <span className="min-w-0 truncate text-sm font-medium">{account.email}</span>
+                {account.status && (
+                  <Badge variant={account.status === "connected" ? "success" : "secondary"}>
+                    {account.status}
+                  </Badge>
+                )}
+                <Badge variant="outline">{presetTitle ?? "Config file"}</Badge>
+              </div>
+              {scopeSummary && (
+                <span className="truncate text-xs text-muted-foreground">{scopeSummary}</span>
+              )}
+            </div>
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+              <Button type="button" variant="outline" size="sm" onClick={() => onReauthorize(account)}>
+                Permissions
               </Button>
-              <Button type="button" variant="ghost" size="sm" onClick={() => setConfirming(null)}>
-                Cancel
-              </Button>
-            </>
-          ) : (
-            <Button type="button" variant="ghost" size="sm" onClick={() => setConfirming(account.email)}>
-              Disconnect
-            </Button>
-          )}
-        </div>
-      ))}
+              {account.source === "config" ? (
+                <span className="text-xs text-muted-foreground">Set in config file</span>
+              ) : confirming === account.email ? (
+                <>
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    size="sm"
+                    disabled={busy === account.email}
+                    onClick={() => void disconnect(account.email)}
+                  >
+                    Confirm disconnect
+                  </Button>
+                  <Button type="button" variant="ghost" size="sm" onClick={() => setConfirming(null)}>
+                    Cancel
+                  </Button>
+                </>
+              ) : (
+                <Button type="button" variant="ghost" size="sm" onClick={() => setConfirming(account.email)}>
+                  Disconnect
+                </Button>
+              )}
+            </div>
+          </div>
+        );
+      })}
       {error && <p className="text-sm text-status-danger-foreground">{error}</p>}
     </div>
   );
@@ -292,6 +341,8 @@ export interface GoogleAuthDialogProps {
   readonly hub: HubConnection;
   readonly google: GoogleAuthState;
   readonly initialEmail?: string;
+  readonly initialPreset?: GooglePresetId | null;
+  readonly initialScopes?: readonly string[];
   readonly onConnected?: () => void;
 }
 
@@ -301,18 +352,32 @@ export function GoogleAuthDialog({
   hub,
   google,
   initialEmail = "",
+  initialPreset = null,
+  initialScopes,
   onConnected,
 }: GoogleAuthDialogProps) {
-  const [preset, setPreset] = useState<GooglePresetId>("gmail-calendar");
-  const [scopes, setScopes] = useState<readonly string[]>([`${SCOPE}gmail.modify`]);
+  const [preset, setPreset] = useState<GooglePresetId>(initialPreset ?? "gmail-calendar");
+  const [scopes, setScopes] = useState<readonly string[]>(
+    initialScopes && initialScopes.length > 0 ? initialScopes : [`${SCOPE}gmail.modify`],
+  );
   const [email, setEmail] = useState(initialEmail);
   const [starting, setStarting] = useState(false);
   const [pendingUrl, setPendingUrl] = useState<string | null>(null);
   const [result, setResult] = useState<{ ok: boolean; message: string } | null>(null);
   const popupRef = useRef<Window | null>(null);
+  const submittedPresetRef = useRef<GooglePresetId>(preset);
   const { refresh } = google;
 
-  useEffect(() => setEmail(initialEmail), [initialEmail]);
+  useEffect(() => {
+    if (!open) return;
+    setEmail(initialEmail);
+    setPreset(initialPreset ?? "gmail-calendar");
+    if (initialPreset === "custom" && initialScopes && initialScopes.length > 0) {
+      setScopes(initialScopes);
+    }
+    setPendingUrl(null);
+    setResult(null);
+  }, [open, initialEmail, initialPreset, initialScopes]);
 
   useEffect(() => {
     if (!pendingUrl) return;
@@ -321,9 +386,15 @@ export function GoogleAuthDialog({
       if (data?.type !== "comms-hub:google-auth") return;
       if (popupRef.current && event.source !== popupRef.current) return;
       setPendingUrl(null);
+      const grantedLabel = formatGooglePreset(submittedPresetRef.current);
       setResult(
         data.ok
-          ? { ok: true, message: data.email ? `Connected ${data.email}.` : "Google account connected." }
+          ? {
+              ok: true,
+              message: data.email
+                ? `Connected ${data.email}${grantedLabel ? ` (${grantedLabel})` : ""}.`
+                : "Google account connected.",
+            }
           : { ok: false, message: data.error ?? "Google sign-in did not complete." },
       );
       void refresh();
@@ -341,11 +412,18 @@ export function GoogleAuthDialog({
   const status = google.status;
   const cliOnly = status.kind === "unavailable";
   const missingGmail = preset === "custom" && !scopes.some((s) => s.startsWith(`${SCOPE}gmail.`));
+  const selectedPreset = PRESETS.find((option) => option.id === preset) ?? PRESETS[0]!;
+  const existingAccount =
+    status.kind === "ready" && email.trim()
+      ? status.accounts.find((a) => a.email.toLowerCase() === email.trim().toLowerCase())
+      : undefined;
+  const existingPresetLabel = formatGooglePreset(existingAccount?.preset);
 
   const connect = async () => {
     setStarting(true);
     setResult(null);
     setPendingUrl(null);
+    submittedPresetRef.current = preset;
     const popup = window.open("", "comms-hub-google-auth", "popup,width=520,height=680");
     popupRef.current = popup;
     try {
@@ -378,31 +456,49 @@ export function GoogleAuthDialog({
       <DialogContent className="max-h-[85dvh] grid-cols-[minmax(0,1fr)] overflow-y-auto sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>Google permissions</DialogTitle>
-          <DialogDescription>Choose what to grant, then sign in with Google.</DialogDescription>
+          <DialogDescription>
+            {existingAccount
+              ? `Updating ${existingAccount.email}${existingPresetLabel ? ` (currently ${existingPresetLabel})` : ""}. Pick a permission level, then sign in with Google.`
+              : "Choose what to grant, then sign in with Google."}
+          </DialogDescription>
         </DialogHeader>
 
-        <GoogleAccountList google={google} onReauthorize={(account) => setEmail(account.email)} />
-
         <div role="radiogroup" aria-label="Permission preset" className="flex flex-col gap-2">
-          {PRESETS.map((option) => (
-            <button
-              key={option.id}
-              type="button"
-              role="radio"
-              aria-checked={preset === option.id}
-              onClick={() => setPreset(option.id)}
-              className={cn(
-                "flex flex-col items-start gap-1 rounded-lg border border-border bg-card px-3 py-2 text-left outline-none hover:bg-muted focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50",
-                preset === option.id && "border-primary bg-accent hover:bg-accent",
-              )}
-            >
-              <span className="flex flex-wrap items-center gap-2 text-sm font-medium">
-                {option.title}
-                {option.recommended && <Badge variant="success">Recommended</Badge>}
-              </span>
-              <span className="text-xs text-muted-foreground">{option.detail}</span>
-            </button>
-          ))}
+          {PRESETS.map((option) => {
+            const selected = preset === option.id;
+            return (
+              <button
+                key={option.id}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                onClick={() => setPreset(option.id)}
+                className={cn(
+                  "flex items-start gap-2.5 rounded-lg border border-border bg-card px-3 py-2.5 text-left outline-none hover:bg-muted focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50",
+                  selected && "border-primary bg-accent ring-1 ring-primary/30 hover:bg-accent",
+                )}
+              >
+                <span
+                  aria-hidden
+                  className={cn(
+                    "mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border",
+                    selected
+                      ? "border-primary bg-primary text-primary-foreground"
+                      : "border-muted-foreground/50 bg-background",
+                  )}
+                >
+                  {selected && <CheckIcon className="size-2.5" strokeWidth={3} />}
+                </span>
+                <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                  <span className="flex flex-wrap items-center gap-2 text-sm font-medium">
+                    {option.title}
+                    {option.recommended && <Badge variant="success">Recommended</Badge>}
+                  </span>
+                  <span className="text-xs text-muted-foreground">{option.detail}</span>
+                </span>
+              </button>
+            );
+          })}
         </div>
 
         {preset === "custom" && (
@@ -478,7 +574,7 @@ export function GoogleAuthDialog({
             disabled={starting || status.kind === "loading" || missingGmail}
             onClick={() => void connect()}
           >
-            {starting ? "Starting…" : "Connect with Google"}
+            {starting ? "Starting…" : `Connect · ${selectedPreset.title}`}
           </Button>
         )}
 
