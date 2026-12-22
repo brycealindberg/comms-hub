@@ -12,6 +12,7 @@ import { MenuIcon, MoonIcon, SearchIcon, SunIcon } from "lucide-react";
 
 import {
   ChannelHealthPanel,
+  ClientsView,
   CommandSearch,
   CommsSidebar,
   ComposerBar,
@@ -30,6 +31,7 @@ import { cn } from "@/lib/utils";
 const VIEW_TITLES: Record<NavView, string> = {
   "needs-you": "Needs You",
   all: "All Inbox",
+  clients: "Clients",
   noise: "Noise & Alerts",
   digest: "Digest",
   channels: "Channels & Bridges",
@@ -37,17 +39,25 @@ const VIEW_TITLES: Record<NavView, string> = {
 
 function initialNavView(): NavView {
   if (typeof window === "undefined") return "needs-you";
-  const param = new URLSearchParams(window.location.search).get("view");
+  const params = new URLSearchParams(window.location.search);
+  const param = params.get("view");
   if (
     param === "needs-you" ||
     param === "all" ||
+    param === "clients" ||
     param === "noise" ||
     param === "digest" ||
     param === "channels"
   ) {
     return param;
   }
+  if (params.get("client")) return "clients";
   return "needs-you";
+}
+
+function initialClientId(): string | null {
+  if (typeof window === "undefined") return null;
+  return new URLSearchParams(window.location.search).get("client");
 }
 
 function initialThreadId(): string | null {
@@ -62,7 +72,7 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
   const { theme, toggle: toggleTheme } = useTheme();
 
   const [activeView, setActiveView] = useState<NavView>(initialNavView);
-  const [selectedClientId, setSelectedClientId] = useState<string | null>(null);
+  const [selectedClientId, setSelectedClientId] = useState<string | null>(initialClientId);
   const [selectedChannel, setSelectedChannel] = useState<string | null>(null);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(initialThreadId);
   const [mobilePane, setMobilePane] = useState<"list" | "thread">(() =>
@@ -89,7 +99,6 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
     threads: allThreads,
     clients,
     needsYou,
-    clientGroups,
     unreadSummary,
     loading: threadsLoading,
     organize,
@@ -111,11 +120,11 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
       list = needsYouClean;
     } else if (activeView === "noise") {
       list = noiseThreads;
-    } else if (activeView === "all") {
+    } else if (activeView === "all" || activeView === "clients") {
       list = allThreads.filter((t) => !t.noiseKind);
     }
     if (selectedClientId) {
-      list = list.filter((t) => t.clientId === selectedClientId);
+      list = list.filter((t) => (t.clientId || "unsorted") === selectedClientId);
     }
     if (selectedChannel) {
       list = list.filter((t) => t.channel === selectedChannel);
@@ -124,11 +133,17 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
   }, [activeView, allThreads, needsYouClean, noiseThreads, selectedClientId, selectedChannel]);
 
   const effectiveThreadId = useMemo(() => {
+    if (selectedThreadId && visibleThreads.some((t) => t.id === selectedThreadId)) {
+      return selectedThreadId;
+    }
+    if (selectedClientId) {
+      return visibleThreads[0]?.id ?? null;
+    }
     if (selectedThreadId && allThreads.some((t) => t.id === selectedThreadId)) {
       return selectedThreadId;
     }
     return visibleThreads[0]?.id ?? allThreads[0]?.id ?? null;
-  }, [selectedThreadId, visibleThreads, allThreads]);
+  }, [selectedThreadId, visibleThreads, allThreads, selectedClientId]);
 
   const selectedThread = useMemo(
     () => allThreads.find((t) => t.id === effectiveThreadId) ?? null,
@@ -181,9 +196,19 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
 
   const attachmentUrl = useCallback((id: string) => client.attachmentUrl(id), [client]);
 
-  const handleSelectView = useCallback((view: NavView, clientId?: string | null) => {
+  const handleSelectView = useCallback((view: NavView) => {
     setActiveView(view);
-    setSelectedClientId(clientId ?? null);
+    setSelectedClientId(null);
+    setSelectedChannel(null);
+    setMobileNavOpen(false);
+    setMobilePane("list");
+  }, []);
+
+  const handleSelectClient = useCallback((clientId: string) => {
+    setActiveView("clients");
+    setSelectedClientId(clientId);
+    setSelectedChannel(null);
+    setSelectedThreadId(null);
     setMobileNavOpen(false);
     setMobilePane("list");
   }, []);
@@ -193,8 +218,12 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
     setReplyTo(null);
     setHighlightMessageId(messageId ?? null);
     setMobilePane("thread");
-    setActiveView((curr) => (curr === "digest" || curr === "channels" ? "all" : curr));
-  }, []);
+    setActiveView((curr) =>
+      curr === "digest" || curr === "channels" || (curr === "clients" && selectedClientId === null)
+        ? "all"
+        : curr,
+    );
+  }, [selectedClientId]);
 
   const handleSyncAll = useCallback(async () => {
     if (syncingAll) return;
@@ -231,25 +260,28 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
 
   const listTitle = useMemo(() => {
     if (selectedClientId) {
+      if (selectedClientId === "unsorted") return "Unsorted";
       return clients.find((c) => c.id === selectedClientId)?.name ?? selectedClientId;
     }
     return VIEW_TITLES[activeView];
   }, [activeView, clients, selectedClientId]);
 
-  const clientGroupsMap = useMemo(
-    () => new Map(clientGroups.map((group) => [group.clientId, group.threads])),
-    [clientGroups],
+  const namedClientCount = useMemo(
+    () => clients.filter((c) => c.id !== "unsorted").length,
+    [clients],
   );
 
-  const isInboxView = activeView === "needs-you" || activeView === "all" || activeView === "noise";
+  const isInboxView =
+    activeView === "needs-you" ||
+    activeView === "all" ||
+    activeView === "noise" ||
+    (activeView === "clients" && selectedClientId !== null);
 
   const sidebarElement = (
     <CommsSidebar
       activeView={activeView}
-      selectedClientId={selectedClientId}
       onSelectView={handleSelectView}
-      clients={clients}
-      clientGroups={clientGroupsMap}
+      clientCount={namedClientCount}
       needsYouCount={needsYouClean.length}
       totalUnread={unreadSummary.totalUnread}
       noiseCount={noiseThreads.length}
@@ -354,6 +386,12 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
                 onSyncNow={handleSyncAll}
                 syncing={syncingAll}
                 title={listTitle}
+                onBack={
+                  activeView === "clients" && selectedClientId !== null
+                    ? () => setSelectedClientId(null)
+                    : undefined
+                }
+                backLabel="Clients"
                 emptyMessage={
                   activeView === "needs-you"
                     ? "You are all caught up — no conversations waiting on a reply."
@@ -427,6 +465,20 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
               />
             </div>
           </>
+        ) : activeView === "clients" ? (
+          <div className="min-h-0 min-w-0 overflow-y-auto">
+            <ClientsView
+              clients={clients}
+              threads={allThreads}
+              channels={channels}
+              loading={threadsLoading}
+              organizing={organizing}
+              onOrganize={handleOrganize}
+              onSyncNow={handleSyncAll}
+              syncing={syncingAll}
+              onSelectClient={handleSelectClient}
+            />
+          </div>
         ) : activeView === "digest" ? (
           <div className="min-h-0 min-w-0 overflow-y-auto">
             <DigestView channels={channels} onSelectThread={(id) => handleSelectThread(id)} />

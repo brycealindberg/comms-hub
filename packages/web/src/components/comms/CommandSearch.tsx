@@ -3,6 +3,7 @@ import { formatMessagePreview } from "@comms-hub/contracts";
 import { useSearch } from "@comms-hub/react";
 import {
   ArrowRightIcon,
+  BriefcaseIcon,
   LoaderCircleIcon,
   NewspaperIcon,
   RadioTowerIcon,
@@ -32,6 +33,7 @@ export interface CommandSearchProps {
 
 const QUICK_ACTIONS: ReadonlyArray<{ view: NavView; label: string; icon: ReactNode }> = [
   { view: "needs-you", label: "Go to Needs You", icon: <ZapIcon /> },
+  { view: "clients", label: "Go to Clients", icon: <BriefcaseIcon /> },
   { view: "digest", label: "Go to Digest", icon: <NewspaperIcon /> },
   { view: "channels", label: "Go to Channels & Bridges", icon: <RadioTowerIcon /> },
 ];
