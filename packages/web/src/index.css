@@ -1,0 +1,158 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+:root {
+  --radius: 0.625rem;
+
+  --background: #faf9f7;
+  --foreground: #18181b;
+  --card: #ffffff;
+  --card-foreground: #18181b;
+  --popover: #ffffff;
+  --popover-foreground: #18181b;
+  --primary: #0f5e59;
+  --primary-foreground: #ffffff;
+  --secondary: #f2f0ec;
+  --secondary-foreground: #18181b;
+  --muted: #f2f0ec;
+  --muted-foreground: #57554f;
+  --accent: #e6f2f0;
+  --accent-foreground: #0b4d49;
+  --destructive: #b91c1c;
+  --destructive-foreground: #ffffff;
+  --border: #e3e0d9;
+  --input: #d8d4ca;
+  --ring: #0f5e59;
+
+  --status-success-bg: #dcfce7;
+  --status-success-fg: #14532d;
+  --status-warning-bg: #fef3c7;
+  --status-warning-fg: #92400e;
+  --status-danger-bg: #fee2e2;
+  --status-danger-fg: #991b1b;
+
+  --sidebar: #f5f3ee;
+  --sidebar-foreground: #18181b;
+  --sidebar-border: #e3e0d9;
+  --sidebar-primary: #0f5e59;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #e6f2f0;
+  --sidebar-accent-foreground: #0b4d49;
+  --sidebar-ring: #0f5e59;
+}
+
+.dark {
+  --background: #121211;
+  --foreground: #f4f3ee;
+  --card: #1b1a18;
+  --card-foreground: #f4f3ee;
+  --popover: #1b1a18;
+  --popover-foreground: #f4f3ee;
+  --primary: #2fa89f;
+  --primary-foreground: #071e1c;
+  --secondary: #252420;
+  --secondary-foreground: #f4f3ee;
+  --muted: #252420;
+  --muted-foreground: #a8a59d;
+  --accent: #163330;
+  --accent-foreground: #5cd1c7;
+  --destructive: #dc2626;
+  --destructive-foreground: #ffffff;
+  --border: #2e2c28;
+  --input: #3b3832;
+  --ring: #2fa89f;
+
+  --status-success-bg: #052e16;
+  --status-success-fg: #bbf7d0;
+  --status-warning-bg: #451a03;
+  --status-warning-fg: #fde68a;
+  --status-danger-bg: #450a0a;
+  --status-danger-fg: #fecaca;
+
+  --sidebar: #161513;
+  --sidebar-foreground: #f4f3ee;
+  --sidebar-border: #2e2c28;
+  --sidebar-primary: #2fa89f;
+  --sidebar-primary-foreground: #071e1c;
+  --sidebar-accent: #163330;
+  --sidebar-accent-foreground: #5cd1c7;
+  --sidebar-ring: #2fa89f;
+}
+
+@theme inline {
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+
+  --color-status-success: var(--status-success-bg);
+  --color-status-success-foreground: var(--status-success-fg);
+  --color-status-warning: var(--status-warning-bg);
+  --color-status-warning-foreground: var(--status-warning-fg);
+  --color-status-danger: var(--status-danger-bg);
+  --color-status-danger-foreground: var(--status-danger-fg);
+
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-ring: var(--sidebar-ring);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  html {
+    color-scheme: light;
+    overflow-x: clip;
+  }
+  html.dark {
+    color-scheme: dark;
+  }
+  body {
+    @apply bg-background text-foreground font-sans antialiased;
+    overflow-x: clip;
+  }
+  #root {
+    isolation: isolate;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}

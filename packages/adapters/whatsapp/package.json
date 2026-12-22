@@ -1,0 +1,13 @@
+{
+  "name": "@comms-hub/adapter-whatsapp",
+  "version": "0.2.0",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@comms-hub/contracts": "*",
+    "@comms-hub/adapter-sdk": "*"
+  }
+}

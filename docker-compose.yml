@@ -1,0 +1,20 @@
+services:
+  comms-hub:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:4740:4740"
+    environment:
+      COMMS_HUB_CONFIG: /data/comms.config.json
+      COMMS_HUB_TOKEN: ${COMMS_HUB_TOKEN:?set COMMS_HUB_TOKEN}
+      COMMS_HUB_EDGE_TOKEN: ${COMMS_HUB_EDGE_TOKEN:-}
+      WA_SHIM_API_KEY: ${WA_SHIM_API_KEY:-}
+      SLACK_BRIDGE_API_KEY: ${SLACK_BRIDGE_API_KEY:-}
+    volumes:
+      - ./data:/data
+      - ./comms.config.json:/data/comms.config.json:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4740/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3

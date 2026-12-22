@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.worktrees/
+.env
+.env.*
+!.env.example
+comms.config.json
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+.DS_Store

@@ -1,0 +1,15 @@
+{
+  "name": "@comms-hub/cli",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "comms-hub": "./src/main.ts"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@comms-hub/contracts": "*"
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "@comms-hub/adapter-instagram",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@comms-hub/contracts": "*",
+    "@comms-hub/adapter-sdk": "*"
+  }
+}

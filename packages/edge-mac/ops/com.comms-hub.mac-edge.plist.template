@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  comms-hub Mac Edge Worker LaunchAgent
+  Replaces ad-hoc macOS messaging bridges with a single
+  durable daemon hosting Mac-affinity adapters (iMessage via pinned imsg).
+
+  Install:
+    1. Render placeholders below to ~/Library/LaunchAgents/com.comms-hub.mac-edge.plist
+    2. Grant Full Disk Access to the configured Node binary (or wrapper app) in
+       System Settings -> Privacy & Security -> Full Disk Access
+    3. Verify with: node packages/edge-mac/src/main.ts doctor
+    4. Load with: launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.comms-hub.mac-edge.plist
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.comms-hub.mac-edge</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>{{NODE_BIN}}</string>
+    <string>{{REPO_DIR}}/packages/edge-mac/src/main.ts</string>
+    <string>serve</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>{{REPO_DIR}}</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>NODE_ENV</key>
+    <string>production</string>
+    <key>COMMS_HUB_URL</key>
+    <string>{{HUB_URL}}</string>
+    <key>COMMS_HUB_EDGE_TOKEN</key>
+    <string>{{EDGE_TOKEN}}</string>
+    <key>COMMS_EDGE_ID</key>
+    <string>{{EDGE_ID}}</string>
+    <key>COMMS_EDGE_STATE_DIR</key>
+    <string>{{STATE_DIR}}</string>
+    <key>COMMS_IMSG_BINARY</key>
+    <string>{{IMSG_BINARY}}</string>
+    <key>COMMS_IMESSAGE_ALLOW_SENDS</key>
+    <string>{{ALLOW_SENDS}}</string>
+    <key>COMMS_IMESSAGE_ALLOW_GROUP_SENDS</key>
+    <string>false</string>
+    <key>COMMS_EDGE_POLL_MS</key>
+    <string>5000</string>
+    <key>COMMS_EDGE_REQUEST_TIMEOUT_MS</key>
+    <string>30000</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+    <key>NetworkState</key>
+    <true/>
+  </dict>
+
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+
+  <!-- WARNING: Use Standard, not Background; macOS LowPriorityIO throttles imsg chat.db reads. -->
+  <key>ProcessType</key>
+  <string>Standard</string>
+
+  <key>StandardOutPath</key>
+  <string>{{LOG_DIR}}/comms-hub-mac-edge.out.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>{{LOG_DIR}}/comms-hub-mac-edge.err.log</string>
+</dict>
+</plist>

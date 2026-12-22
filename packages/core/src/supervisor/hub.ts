@@ -1,0 +1,1677 @@
+import { THREAD_ACTIONS } from "@comms-hub/contracts";
+import { createVoiceProviders, resolveVoiceId, type TtsProvider, type SttProvider } from "@comms-hub/voice";
+import { DraftRewriter, loadProfiles, type VoiceProfile } from "@comms-hub/style";
+import { createHash, randomUUID } from "node:crypto";
+import type {
+  ReactMessageRequest, ReactMessageResponse, EditMessageRequest, EditMessageResponse,
+  DeleteMessageResponse, SyncNowRequest, SyncNowResponse,
+  BackfillRequest, BackfillResponse, ChannelBackfillSummary,
+  DecisionFeedbackRequest, DecisionFeedbackResponse, DecisionStatsResponse,
+  RecomputeDecisionsRequest, RecomputeDecisionsResponse,
+  AdapterDisplayMeta,
+  AdapterHealth,
+  AdapterTransport,
+  AdapterWebhookRequest,
+  CommsMessage,
+  ListProfilesResponse,
+  ReplyMode,
+  RewriteMessageRequest,
+  RewriteMessageResponse,
+  StyleFinding,
+  ThreadActionRequest,
+  ThreadActionResponse,
+  AdapterSendRequest,
+  AdapterSendResult,
+  ChannelAdapter,
+  ChannelId,
+  CommsAttachment,
+  CommsContact,
+  CommsThread,
+  ContactsResponse,
+  EdgeAckRequest,
+  EdgeContactsSyncRequest,
+  EdgeContactsSyncResponse,
+  EdgeInboundBatch,
+  EdgePullResponse,
+  HubHealthResponse,
+  InboundEvent,
+  ListThreadsQuery,
+  ListThreadsResponse,
+  OrganizeResponse,
+  OutboxRecord,
+  OutboxTargetHost,
+  PrepareMessageRequest,
+  PrepareMessageResponse,
+  SearchQuery,
+  SearchResponse,
+  SendMessageRequest,
+  SendMessageResponse,
+  ThreadMessagesResponse,
+  UpdateThreadStateRequest,
+} from "@comms-hub/contracts";
+import { assertAdapterCapabilities } from "@comms-hub/adapter-sdk";
+import { ADAPTER_TRANSPORTS, isReservedEdgeId, type ChannelConfig, type ClientConfig, type CommsHubConfig } from "../config.ts";
+import { HubError } from "../errors.ts";
+import { EventBroker } from "../events/broker.ts";
+import { MediaStore, type LoadedAttachment, type SaveAttachmentInput } from "../media/store.ts";
+import {
+  PolicyGate,
+  computeDupKey,
+  computeTextHash,
+  safeEqualHex,
+  type ExtraPolicyCheck,
+} from "../policy/gate.ts";
+import {
+  SqliteStore,
+  type DraftOptions,
+  type GateAuditEntry,
+  type InternalOutboxRecord,
+  type UpsertContactInput,
+} from "../store/sqliteStore.ts";
+import { DecisionEngine } from "../decision/engine.ts";
+import type { DecisionModelProvider } from "../decision/classifierModel.ts";
+import { WebhookDispatcher, type WebhookDispatcherOptions } from "../webhooks/dispatcher.ts";
+import { buildDigest } from "./digest.ts";
+import type { DigestQuery } from "@comms-hub/contracts";
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const MAC_EDGE_TTL_MS = 60_000;
+const EDGE_BACKFILL_CHUNK = 25;
+const yieldToEventLoop = (): Promise<void> => new Promise<void>(resolve => setImmediate(resolve));
+
+const CUSTOM_EDGE_PREFIX = "edge:";
+const FAST_FOLLOW_UP_MS = 1500;
+const MIN_POLL_GAP_MS = 250;
+const SYNC_NOW_TIMEOUT_MS = 25_000;
+
+interface RealtimeAdapter {
+  startRealtime?: (onEvents: (events: InboundEvent[]) => Promise<void>) => () => void;
+}
+
+interface SyncCounts {
+  readonly ingested: number;
+  /** Messages stored for the first time, unlike `ingested`, which also counts repeats. */
+  readonly created: number;
+}
+
+/**
+ * The edge worker id for a channel served by a custom remote edge worker, or null.
+ * Upwork and Mac-affinity channels keep the built-in `upwork-edge` and `mac-edge` routes.
+ */
+export function customEdgeIdFor(channel: ChannelId, chCfg: ChannelConfig | undefined): string | null {
+  if (!chCfg?.enabled || chCfg.mode !== "edge" || channel === "upwork" || chCfg.hostAffinity === "mac") return null;
+  const edgeId = typeof chCfg.edgeId === "string" && chCfg.edgeId.trim() ? chCfg.edgeId.trim() : channel;
+  return isReservedEdgeId(edgeId) ? null : edgeId;
+}
+
+const MODE_TRANSPORTS: Readonly<Record<string, AdapterTransport>> = {
+  edge: "edge", webhook: "webhook", "http-bridge": "http-bridge", matrix: "matrix-bridge", plugin: "plugin",
+};
+
+function validRecipients(list: unknown): list is string[] {
+  return Array.isArray(list) && list.every(s => typeof s === "string" && s.trim() && !/[\r\n]/.test(s));
+}
+
+function toPublicOutbox(rec: InternalOutboxRecord): OutboxRecord {
+  return {
+    draftId: rec.draftId,
+    clientRequestId: rec.clientRequestId,
+    threadId: rec.threadId,
+    channel: rec.channel,
+    targetHost: rec.targetHost,
+    state: rec.state,
+    text: rec.text,
+    textHash: rec.textHash,
+    externalMessageId: rec.externalMessageId,
+    error: rec.error,
+    createdAt: rec.createdAt,
+    updatedAt: rec.updatedAt,
+  };
+}
+
+export interface CommsHubOptions {
+  readonly tts?: TtsProvider;
+  readonly stt?: SttProvider;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly config: CommsHubConfig;
+  readonly store?: SqliteStore;
+  readonly broker?: EventBroker;
+  readonly media?: MediaStore;
+  readonly gate?: PolicyGate;
+  readonly extraPolicyChecks?: readonly ExtraPolicyCheck[];
+  readonly decisionProvider?: DecisionModelProvider;
+  readonly fetchImpl?: typeof fetch;
+  readonly nowFn?: () => number;
+  readonly webhooks?: Pick<WebhookDispatcherOptions, "allowPrivateUrls" | "fetchImpl" | "timeoutMs" | "retryBaseMs">;
+  readonly syncTimeoutMs?: number;
+}
+
+export class CommsHub {
+  readonly config: CommsHubConfig;
+  readonly store: SqliteStore;
+  readonly broker: EventBroker;
+  readonly media: MediaStore;
+  readonly gate: PolicyGate;
+  readonly decisions: DecisionEngine;
+  readonly webhooks: WebhookDispatcher;
+
+  private readonly tts?: TtsProvider;
+  private readonly stt?: SttProvider;
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly rewriter: DraftRewriter;
+  private readonly profiles: VoiceProfile[];
+  private readonly transcribing = new Set<string>();
+  private readonly pendingTranscriptions = new Set<Promise<void>>();
+  private readonly adapters = new Map<ChannelId, ChannelAdapter>();
+  private readonly pollTimers = new Map<ChannelId, ReturnType<typeof setTimeout>>();
+  private readonly realtimeStops: (() => void)[] = [];
+  private readonly syncTimeoutMs: number;
+  private readonly syncingChannels = new Set<ChannelId>();
+  private readonly nowFn: () => number;
+  private macEdgeLastSeenAt: number | null = null;
+  private started = false;
+  private readonly edgeIdByChannel = new Map<ChannelId, string>();
+
+  constructor(opts: CommsHubOptions) {
+    this.config = opts.config;
+    this.env = opts.env ?? process.env;
+    const providers = createVoiceProviders(opts.config.voice ?? {}, this.env, opts.fetchImpl);
+    this.tts = opts.tts ?? providers.tts;
+    this.stt = opts.stt ?? providers.stt;
+    this.profiles = loadProfiles(this.config.style?.profilesDir);
+    this.resolveProfile();
+    this.rewriter = new DraftRewriter(this.config.style?.rewriter, this.env, opts.fetchImpl);
+    this.nowFn = opts.nowFn ?? (() => Date.now());
+    for (const [channel, chCfg] of Object.entries(this.config.channels)) {
+      const edgeId = customEdgeIdFor(channel, chCfg);
+      if (edgeId) this.edgeIdByChannel.set(channel, edgeId);
+    }
+    this.store = opts.store ?? new SqliteStore(opts.config.server.dbPath);
+    const derivedSelfHandles: string[] = [...(opts.config.selfHandles ?? [])];
+    const gmailAccounts = opts.config.channels.gmail?.accounts;
+    if (Array.isArray(gmailAccounts)) {
+      for (const acc of gmailAccounts) {
+        if (acc && typeof acc === "object" && "email" in acc && typeof acc.email === "string") {
+          derivedSelfHandles.push(acc.email);
+        }
+      }
+    }
+    this.store.setSelfHandles(derivedSelfHandles);
+    if (opts.config.mutedHandles?.length) {
+      this.store.setMutedHandles(opts.config.mutedHandles);
+    }
+    this.store.syncClientsFromConfig(opts.config.clients);
+    this.broker = opts.broker ?? new EventBroker();
+    this.media =
+      opts.media ??
+      new MediaStore({
+        mediaDir: opts.config.server.mediaDir,
+        config: opts.config.media,
+        store: this.store,
+        fetchImpl: opts.fetchImpl,
+        stt: this.stt ?? (opts.config.voice?.stt ? null : undefined),
+      });
+    this.gate =
+      opts.gate ??
+      new PolicyGate({
+        config: opts.config,
+        store: this.store,
+        extraChecks: opts.extraPolicyChecks,
+        nowFn: this.nowFn,
+      });
+    this.decisions = new DecisionEngine({
+      config: opts.config,
+      store: this.store,
+      broker: this.broker,
+      provider: opts.decisionProvider,
+      env: this.env,
+      fetchImpl: opts.fetchImpl,
+      nowFn: this.nowFn,
+    });
+    this.syncTimeoutMs = opts.syncTimeoutMs ?? SYNC_NOW_TIMEOUT_MS;
+    this.webhooks = new WebhookDispatcher({
+      store: this.store,
+      broker: this.broker,
+      allowPrivateUrls: this.config.webhooks.allowPrivateUrls,
+      fetchImpl: opts.fetchImpl,
+      nowFn: this.nowFn,
+      ...opts.webhooks,
+    });
+  }
+
+  registerAdapter(adapter: ChannelAdapter): void {
+    const channel = adapter.manifest.id;
+    this.adapters.set(channel, adapter);
+    const chCfg = this.config.channels[channel];
+    const previous = this.store.listChannelHealth().find(h => h.channel === channel);
+    const pushOnly = Boolean(chCfg?.enabled) && chCfg?.mode === "webhook";
+    const initialHealth: AdapterHealth = this.withChannelMeta({
+      channel,
+      hostAffinity: adapter.manifest.hostAffinity,
+      status: pushOnly ? "connected" : chCfg?.enabled ? "degraded" : "paused",
+      allowSends: Boolean(chCfg?.allowSends),
+      allowGroupSends: Boolean(chCfg?.allowGroupSends),
+      lastSyncAt: previous?.lastSyncAt ?? null,
+      lastError: chCfg?.enabled && !pushOnly ? "Waiting for first sync" : null,
+      queueDepth: this.store.countQueuedOutbox(channel),
+      capabilities: adapter.manifest.capabilities,
+    });
+    this.store.upsertChannelHealth(initialHealth);
+  }
+
+  private withChannelMeta(health: AdapterHealth): AdapterHealth {
+    const chCfg = this.config.channels[health.channel];
+    const manifest = this.adapters.get(health.channel)?.manifest;
+    const configName = typeof chCfg?.displayName === "string" && chCfg.displayName.trim()
+      ? chCfg.displayName.trim() : undefined;
+    const configTransport = ADAPTER_TRANSPORTS.includes(chCfg?.transport as AdapterTransport)
+      ? chCfg?.transport : typeof chCfg?.mode === "string" ? MODE_TRANSPORTS[chCfg.mode] : undefined;
+    const configMeta = chCfg?.displayMeta && typeof chCfg.displayMeta === "object"
+      ? chCfg.displayMeta as AdapterDisplayMeta : undefined;
+    const displayName = configName ?? health.displayName ?? manifest?.displayName;
+    const transport = health.transport ?? manifest?.transport ?? configTransport;
+    const displayMeta = configMeta ?? health.displayMeta ?? manifest?.displayMeta;
+    return {
+      ...health,
+      ...(displayName ? { displayName } : {}),
+      ...(transport ? { transport } : {}),
+      ...(displayMeta ? { displayMeta } : {}),
+    };
+  }
+
+  getAdapter(channel: ChannelId): ChannelAdapter | undefined {
+    return this.adapters.get(channel);
+  }
+
+  async start(): Promise<void> {
+    if (this.started) return;
+    this.started = true;
+    for (const [channel, adapter] of this.adapters.entries()) {
+      if (adapter.manifest.hostAffinity !== "cloud") continue;
+      const chCfg = this.config.channels[channel];
+      if (!chCfg?.enabled) continue;
+      if (chCfg.mode === "webhook") continue;
+      this.startRealtime(channel, adapter);
+      void this.pollChannel(channel, Math.max(500, chCfg.pollIntervalMs ?? 5000));
+    }
+  }
+
+  private async pollChannel(channel: ChannelId, intervalMs: number): Promise<void> {
+    const startedAt = performance.now();
+    const { created } = await this.runSync(channel).catch(() => ({ created: 0 }));
+    if (!this.started) return;
+    const target = created > 0 ? Math.min(intervalMs, FAST_FOLLOW_UP_MS) : intervalMs;
+    const wait = Math.max(MIN_POLL_GAP_MS, target - (performance.now() - startedAt));
+    const timer = setTimeout(() => void this.pollChannel(channel, intervalMs), wait);
+    timer.unref();
+    this.pollTimers.set(channel, timer);
+  }
+
+  private startRealtime(channel: ChannelId, adapter: ChannelAdapter & RealtimeAdapter): void {
+    if (typeof adapter.startRealtime !== "function") return;
+    try {
+      const stop = adapter.startRealtime(async (events) => {
+        for (const ev of events) {
+          if (!this.started) return;
+          if (ev.channel !== channel) {
+            throw new HubError(400, "invalid_channel", "Realtime loop returned events for a different channel");
+          }
+          // Polling owns the cursor, so a dropped realtime connection never skips messages.
+          this.ingestInboundEvent({ ...ev, cursor: null });
+        }
+      });
+      if (typeof stop === "function") this.realtimeStops.push(stop);
+    } catch (err) {
+      console.error(`comms-hub: realtime failed to start for ${channel}, polling continues:`, err);
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.started = false;
+    for (const stop of this.realtimeStops.splice(0)) {
+      try {
+        stop();
+      } catch (err) {
+        console.error("comms-hub: realtime loop failed to stop:", err);
+      }
+    }
+    for (const timer of this.pollTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.pollTimers.clear();
+    await Promise.allSettled(this.pendingTranscriptions);
+    await this.decisions.drain();
+    await this.webhooks.close();
+    this.broker.clearSubscribers();
+    this.store.close();
+  }
+
+  async syncChannel(channel: ChannelId): Promise<number> {
+    return (await this.runSync(channel)).ingested;
+  }
+
+  private async runSync(channel: ChannelId): Promise<SyncCounts> {
+    const adapter = this.adapters.get(channel);
+    if (!adapter) {
+      throw new HubError(404, "adapter_not_found", `No adapter registered for "${channel}"`);
+    }
+    if (this.syncingChannels.has(channel)) return { ingested: 0, created: 0 };
+    this.syncingChannels.add(channel);
+    const chCfg = this.config.channels[channel];
+    let ingested = 0;
+    let created = 0;
+    const previous = this.store.listChannelHealth().find(h => h.channel === channel);
+
+    try {
+      const cursor = this.store.getCursor(channel, "default");
+      let completedCursor: string | undefined;
+      for await (const ev of adapter.syncSince(cursor)) {
+        if (ev.cursor) completedCursor = ev.cursor;
+        const result = this.ingestInboundEvent(ev.accountId === "default" ? { ...ev, cursor: null } : ev);
+        ingested += 1;
+        if (result.created) created += 1;
+        await result.transcription;
+      }
+      completedCursor = adapter.syncCursor ?? completedCursor;
+      if (completedCursor) this.store.setCursor(channel, "default", completedCursor);
+      const adapterHealth = await adapter.health();
+      const mergedHealth: AdapterHealth = this.withChannelMeta({
+        ...adapterHealth,
+        allowSends: Boolean(chCfg?.allowSends),
+        allowGroupSends: Boolean(chCfg?.allowGroupSends),
+        lastSyncAt: this.nowFn(),
+        lastError: adapterHealth.lastError,
+        queueDepth: this.store.countQueuedOutbox(channel),
+      });
+      this.store.upsertChannelHealth(mergedHealth);
+      this.broker.publish({ kind: "channel.health", health: mergedHealth });
+      return { ingested, created };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const degraded: AdapterHealth = this.withChannelMeta({
+        channel,
+        hostAffinity: adapter.manifest.hostAffinity,
+        status: "degraded",
+        allowSends: Boolean(chCfg?.allowSends),
+        allowGroupSends: Boolean(chCfg?.allowGroupSends),
+        lastSyncAt: previous?.lastSyncAt ?? null,
+        lastError: errMsg,
+        details: previous?.details,
+        queueDepth: this.store.countQueuedOutbox(channel),
+        capabilities: adapter.manifest.capabilities,
+      });
+      this.store.upsertChannelHealth(degraded);
+      this.broker.publish({ kind: "channel.health", health: degraded });
+      return { ingested, created };
+    } finally {
+      this.syncingChannels.delete(channel);
+    }
+  }
+
+  async syncAll(): Promise<void> {
+    await this.syncNow();
+  }
+
+  submitDecisionFeedback(
+    threadId: string,
+    req: DecisionFeedbackRequest,
+  ): DecisionFeedbackResponse {
+    return this.decisions.recordFeedback(threadId, req);
+  }
+
+  recomputeDecisions(req: RecomputeDecisionsRequest = {}): Promise<RecomputeDecisionsResponse> {
+    return this.decisions.recompute(req);
+  }
+
+  getDecisionStats(): DecisionStatsResponse {
+    return this.store.getDecisionStats();
+  }
+
+  async syncNow(req?: SyncNowRequest): Promise<SyncNowResponse> {
+    const channels = req?.channel ? [req.channel] : [...this.adapters].filter(([channel, adapter]) => {
+      const cfg = this.config.channels[channel];
+      return adapter.manifest.hostAffinity === "cloud" && adapter.manifest.transport !== "webhook" &&
+        cfg?.enabled && cfg.mode !== "webhook";
+    }).map(([channel]) => channel);
+    const timedOut: ChannelId[] = [];
+    const counts = await Promise.all(channels.map(async (channel) => {
+      const count = await this.syncWithTimeout(channel);
+      if (count === null) timedOut.push(channel);
+      return [channel, count ?? 0] as const;
+    }));
+    return { ok: true, ingested: Object.fromEntries(counts), ...(timedOut.length > 0 && { timedOut }) };
+  }
+
+  private async syncWithTimeout(channel: ChannelId): Promise<number | null> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), this.syncTimeoutMs);
+    });
+    try {
+      return await Promise.race([this.syncChannel(channel), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async backfill(req: BackfillRequest = {}): Promise<BackfillResponse> {
+    const requested = req.channels && req.channels.length > 0 ? new Set(req.channels) : null;
+    const targets = [...this.adapters.entries()].filter(([channel, adapter]) => {
+      if (requested && !requested.has(channel)) return false;
+      const cfg = this.config.channels[channel];
+      return Boolean(cfg?.enabled) && typeof adapter.backfill === "function";
+    });
+
+    const knownHumanHandles = new Set<string>();
+    for (const h of this.config.selfHandles ?? []) {
+      const clean = h.trim().toLowerCase();
+      if (clean) knownHumanHandles.add(clean);
+    }
+    for (const contact of this.store.listContacts()) {
+      if (contact.role === "vendor") continue;
+      for (const ident of contact.identities) {
+        const clean = ident.handle.trim().toLowerCase();
+        if (clean) knownHumanHandles.add(clean);
+      }
+    }
+
+    const results: ChannelBackfillSummary[] = [];
+    for (const [channel, adapter] of targets) {
+      const startedAt = this.nowFn();
+      let ingested = 0;
+      let threadsProcessed = 0;
+      let threadsSkipped = 0;
+      let error: string | null = null;
+      const batch: InboundEvent[] = [];
+
+      const flush = (): void => {
+        if (batch.length === 0) return;
+        const items = batch.splice(0, batch.length);
+        this.store.inTransaction(() => {
+          for (const ev of items) {
+            const res = this.store.ingestEvent({ ...ev, cursor: null });
+            if (res.kind !== "noop") {
+              ingested += 1;
+            }
+          }
+        });
+      };
+
+      try {
+        for await (const ev of adapter.backfill!({
+          humanOnly: req.humanOnly ?? true,
+          maxThreads: req.maxThreads,
+          maxPagesPerThread: req.maxPagesPerThread,
+          pageSize: req.pageSize,
+          concurrency: req.concurrency,
+          accountIds: req.accountIds,
+          query: req.query,
+          knownHumanHandles,
+          onProgress: (p) => {
+            threadsProcessed = p.threadsProcessed;
+            threadsSkipped = p.threadsSkipped;
+          },
+        })) {
+          batch.push(ev);
+          if (batch.length >= 100) {
+            flush();
+            await yieldToEventLoop();
+          }
+        }
+        flush();
+      } catch (err) {
+        flush();
+        error = err instanceof Error ? err.message : String(err);
+      }
+
+      results.push({
+        channel,
+        ingested,
+        threadsProcessed,
+        threadsSkipped,
+        durationMs: Math.max(0, this.nowFn() - startedAt),
+        error,
+      });
+    }
+
+    return { ok: true, results };
+  }
+
+  private mutationTarget(messageId: string, action: "react" | "edit" | "delete") {
+    const msg = this.store.getMessageById(messageId);
+    if (!msg || msg.deleted) throw new HubError(404, "message_not_found", "Message unavailable");
+    const thread = this.store.getThread(msg.threadId);
+    if (!thread) throw new HubError(404, "thread_not_found", "Thread not found");
+    if (action !== "react" && !msg.isFromMe) throw new HubError(403, "not_message_author", "Message belongs to another author");
+    const cfg = this.config.channels[thread.channel];
+    if (!cfg?.enabled) throw new HubError(403, "channel_disabled", "Channel disabled");
+    if (!cfg.allowSends) throw new HubError(403, "sends_disabled", "Sends disabled");
+    if (thread.isGroup && !cfg.allowGroupSends) throw new HubError(403, "group_sends_disabled", "Group sends disabled");
+    const adapter = this.adapters.get(thread.channel);
+    if (!adapter?.manifest.capabilities[action]) throw new HubError(501, "not_supported", "Mutation unavailable");
+    return { msg, thread, adapter };
+  }
+
+  private async commitMutation(send: () => Promise<{ ok: boolean; error?: string }>, save: () => CommsMessage | null) {
+    const result = await send().catch(() => ({ ok: false, error: "Adapter request failed" }));
+    if (!result.ok) throw new HubError(502, "adapter_error", result.error ?? "Mutation failed");
+    const message = save();
+    if (!message) throw new HubError(404, "message_not_found", "Message unavailable");
+    this.broker.publish({ kind: "message.updated", threadId: message.threadId, message });
+    return { ok: true, message };
+  }
+
+  async reactMessage(messageId: string, req: ReactMessageRequest): Promise<ReactMessageResponse> {
+    const emoji = typeof req?.emoji === "string" ? req.emoji.trim() : "";
+    if (!emoji) throw new HubError(400, "invalid_request", "Emoji required");
+    const { msg, thread, adapter } = this.mutationTarget(messageId, "react");
+    if (!adapter.react) throw new HubError(501, "not_supported", "Reactions unavailable");
+    const remove = Boolean(req.remove);
+    return this.commitMutation(
+      () => adapter.react!(thread.externalId, msg.externalId, emoji, { remove, accountId: thread.accountId }),
+      () => this.store.updateMessageReaction(messageId, emoji, "Me", "me", remove, this.nowFn()));
+  }
+
+  async editMessage(messageId: string, req: EditMessageRequest): Promise<EditMessageResponse> {
+    const text = typeof req?.text === "string" ? req.text.trim() : "";
+    if (!text) throw new HubError(400, "invalid_request", "Text required");
+    const { msg, thread, adapter } = this.mutationTarget(messageId, "edit");
+    if (!adapter.editMessage) throw new HubError(501, "not_supported", "Editing unavailable");
+    const verdict = this.gate.evaluate({
+      thread,
+      text,
+      phase: "send",
+      source: "edit",
+    });
+    if (verdict.hardBlocked || !verdict.allow) {
+      const reasons = verdict.findings
+        .filter((f) => f.severity === "error" || f.severity === "confirm_required")
+        .map((f) => f.message);
+      throw new HubError(
+        422,
+        "policy_blocked",
+        reasons.join("; ") || "Edited message blocked by outbound policy gate",
+        { verdict },
+      );
+    }
+    return this.commitMutation(
+      () => adapter.editMessage!(thread.externalId, msg.externalId, text, { accountId: thread.accountId }),
+      () => this.store.applyMessageEdit(messageId, text, this.nowFn()));
+  }
+
+  async deleteMessage(messageId: string): Promise<DeleteMessageResponse> {
+    const { msg, thread, adapter } = this.mutationTarget(messageId, "delete");
+    if (!adapter.deleteMessage) throw new HubError(501, "not_supported", "Deletion unavailable");
+    return this.commitMutation(
+      () => adapter.deleteMessage!(thread.externalId, msg.externalId, { accountId: thread.accountId }),
+      () => this.store.markMessageDeletedById(messageId));
+  }
+
+  private async transcribeInbound(message: CommsMessage, accountId: string): Promise<void> {
+    if (!this.stt || message.isFromMe || message.deleted) return;
+    const adapter = this.adapters.get(message.channel);
+    for (const att of message.attachments) {
+      if (!att.mime?.startsWith("audio/") || att.transcript || this.transcribing.has(att.id)) continue;
+      this.transcribing.add(att.id);
+      try {
+        let text: string | null;
+        try {
+          const audio = await this.media.readAttachment(att.id) ?? await adapter?.downloadAttachment?.(att, accountId);
+          if (!audio || !audio.mime.startsWith("audio/") || !audio.bytes.length ||
+              audio.bytes.length > this.config.media.maxAttachmentBytes) continue;
+          const result = await this.stt.transcribe(audio.bytes, { name: audio.name, mimeType: audio.mime });
+          text = result.text;
+        } catch {
+          text = null;
+        }
+        const updated = this.store.setMessageTranscript(message.id, att.id, text);
+        if (updated) this.broker.publish({ kind: "message.updated", threadId: message.threadId, message: updated });
+      } finally {
+        this.transcribing.delete(att.id);
+      }
+    }
+  }
+
+  ingestInboundEvent(ev: InboundEvent): {
+    thread: CommsThread | null; ingested: boolean; created?: boolean; transcription?: Promise<void>;
+  } {
+    if (this.stt && ev.kind === "message.upserted" && !ev.message.isFromMe) {
+      const attachments = ev.message.attachments.map(a => {
+        if (a.transcript || !a.mime?.startsWith("audio/")) return a;
+        const cached = this.store.getAttachment(a.id);
+        return cached?.transcript ? { ...a, transcript: cached.transcript, transcriptStatus: cached.transcriptStatus } : a;
+      });
+      ev = { ...ev, message: { ...ev.message, attachments } };
+    }
+    const res = this.store.ingestEvent(ev);
+    const decision =
+      res.thread && (res.kind === "created" || res.kind === "updated" || res.kind === "deleted")
+        ? this.decisions.evaluateThreadOnEvent(res.thread, { enqueueModel: true })
+        : null;
+    const threadWithDecision =
+      res.thread && decision ? { ...res.thread, decision } : res.thread;
+    const transcription = this.stt && res.message && ev.kind === "message.upserted"
+      ? this.transcribeInbound(res.message, ev.accountId) : undefined;
+    if (transcription) {
+      this.pendingTranscriptions.add(transcription);
+      const finished = () => this.pendingTranscriptions.delete(transcription);
+      void transcription.then(finished, finished);
+    }
+    if (res.kind === "created" && threadWithDecision && res.message) {
+      this.broker.publish({
+        kind: "message.created",
+        thread: threadWithDecision,
+        message: res.message,
+      });
+      return { thread: threadWithDecision, ingested: true, created: true, transcription };
+    }
+    if ((res.kind === "updated" || res.kind === "deleted") && threadWithDecision && res.message) {
+      this.broker.publish({
+        kind: "message.updated",
+        threadId: threadWithDecision.id,
+        message: res.message,
+      });
+      this.broker.publish({
+        kind: "thread.updated",
+        thread: threadWithDecision,
+      });
+      return { thread: threadWithDecision, ingested: true, transcription };
+    }
+    if (res.kind === "read" && threadWithDecision) {
+      this.broker.publish({
+        kind: "thread.updated",
+        thread: threadWithDecision,
+      });
+      return { thread: threadWithDecision, ingested: true };
+    }
+    return { thread: threadWithDecision, ingested: false };
+  }
+
+  async health(): Promise<HubHealthResponse> {
+    const now = this.nowFn();
+    const persisted = new Map<ChannelId, AdapterHealth>();
+    for (const h of this.store.listChannelHealth()) {
+      persisted.set(h.channel, {
+        ...h,
+        queueDepth: this.store.countQueuedOutbox(h.channel),
+      });
+    }
+
+    for (const [channel, adapter] of this.adapters.entries()) {
+      const chCfg = this.config.channels[channel];
+      const existing = persisted.get(channel);
+      if (this.started && existing) continue;
+      try {
+        const live = await adapter.health();
+        persisted.set(channel, {
+          ...live,
+          allowSends: Boolean(chCfg?.allowSends),
+          allowGroupSends: Boolean(chCfg?.allowGroupSends),
+          lastSyncAt: live.lastSyncAt ?? existing?.lastSyncAt ?? null,
+          queueDepth: this.store.countQueuedOutbox(channel),
+        });
+      } catch (err) {
+        persisted.set(channel, {
+          channel,
+          hostAffinity: adapter.manifest.hostAffinity,
+          status: "degraded",
+          allowSends: Boolean(chCfg?.allowSends),
+          allowGroupSends: Boolean(chCfg?.allowGroupSends),
+          lastSyncAt: existing?.lastSyncAt ?? null,
+          lastError: err instanceof Error ? err.message : String(err),
+          queueDepth: this.store.countQueuedOutbox(channel),
+          capabilities: adapter.manifest.capabilities,
+        });
+      }
+    }
+
+    const macEdgeConnected =
+      this.macEdgeLastSeenAt !== null && now - this.macEdgeLastSeenAt <= MAC_EDGE_TTL_MS;
+
+    return {
+      ok: true,
+      version: this.config.version,
+      now,
+      dbMode: "sqlite",
+      features: {
+        ttsEnabled: Boolean(this.tts), sttEnabled: Boolean(this.stt), rewriterEnabled: this.rewriter.enabled,
+        voicePresets: (this.config.voice?.presets ?? []).map(({ id, label, supportsExpressive }) =>
+          ({ id, label, supportsExpressive })),
+      },
+      macEdgeConnected,
+      macEdgeLastSeenAt: this.macEdgeLastSeenAt,
+      channels: Array.from(persisted.values(), h => this.withChannelMeta(h))
+        .sort((a, b) => a.channel.localeCompare(b.channel)),
+    };
+  }
+
+  listThreads(query: ListThreadsQuery = {}): ListThreadsResponse {
+    return this.store.listThreads(query, this.nowFn());
+  }
+
+  digest(query: DigestQuery = {}) {
+    return buildDigest(this.store, this.config, this.nowFn(), query);
+  }
+
+  getThreadMessages(
+    threadId: string,
+    opts?: { limit?: number; before?: string },
+  ): ThreadMessagesResponse {
+    const res = this.store.getThreadMessages(threadId, opts);
+    if (!res) {
+      throw new HubError(404, "thread_not_found", `Thread "${threadId}" not found`);
+    }
+    return res;
+  }
+
+  updateThreadState(threadId: string, patch: UpdateThreadStateRequest): CommsThread {
+    const updated = this.store.updateThreadState(threadId, patch);
+    if (!updated) {
+      throw new HubError(404, "thread_not_found", `Thread "${threadId}" not found`);
+    }
+    this.broker.publish({ kind: "thread.updated", thread: updated });
+    return updated;
+  }
+
+  async markThreadRead(threadId: string): Promise<CommsThread> {
+    const updated = this.store.markThreadRead(threadId);
+    if (!updated) {
+      throw new HubError(404, "thread_not_found", `Thread "${threadId}" not found`);
+    }
+    const adapter = this.adapters.get(updated.channel);
+    if (adapter?.markRead) {
+      await adapter.markRead(updated.externalId, updated.accountId).catch(() => undefined);
+    }
+    this.broker.publish({ kind: "thread.updated", thread: updated });
+    return updated;
+  }
+
+  search(query: SearchQuery): SearchResponse {
+    return this.store.search(query);
+  }
+
+  listContacts(): ContactsResponse {
+    return { contacts: this.store.listContacts() };
+  }
+
+  upsertContact(input: UpsertContactInput): CommsContact {
+    return this.store.upsertContact(input);
+  }
+
+  upsertClient(input: ClientConfig) {
+    return this.store.upsertClient(input);
+  }
+
+  reorganize(opts?: {
+    readonly force?: boolean;
+    readonly clients?: readonly ClientConfig[];
+    readonly contacts?: readonly UpsertContactInput[];
+    readonly selfHandles?: readonly string[];
+    readonly mutedHandles?: readonly string[];
+  }): OrganizeResponse {
+    if (opts?.selfHandles?.length) {
+      const merged = [...(this.config.selfHandles ?? []), ...opts.selfHandles];
+      const gmailAccounts = this.config.channels.gmail?.accounts;
+      if (Array.isArray(gmailAccounts)) {
+        for (const acc of gmailAccounts) {
+          if (acc && typeof acc === "object" && "email" in acc && typeof acc.email === "string") {
+            merged.push(acc.email);
+          }
+        }
+      }
+      this.store.setSelfHandles(merged);
+    }
+    if (opts?.mutedHandles) {
+      this.store.setMutedHandles(opts.mutedHandles);
+    }
+    if (opts?.clients?.length) {
+      this.store.syncClientsFromConfig(opts.clients);
+    }
+    if (opts?.contacts?.length) {
+      for (const contact of opts.contacts) {
+        this.store.upsertContact(contact);
+      }
+    }
+    return this.store.reorganizeThreads({ force: opts?.force });
+  }
+
+  listGateAudit(limit?: number): GateAuditEntry[] {
+    return this.store.listGateAudit(limit);
+  }
+
+  saveAttachment(input: SaveAttachmentInput): Promise<CommsAttachment> {
+    return this.media.saveAttachment(input);
+  }
+
+  async readAttachment(id: string): Promise<LoadedAttachment | null> {
+    const cached = await this.media.readAttachment(id);
+    if (cached) return cached;
+    const rec = this.store.getAttachment(id);
+    if (!rec?.externalId || !rec.messageId) return null;
+    const msg = this.store.getMessageById(rec.messageId);
+    if (!msg) return null;
+    const adapter = this.adapters.get(msg.channel);
+    if (!adapter?.downloadAttachment) return null;
+    const thread = this.store.getThread(msg.threadId);
+    const attachment: CommsAttachment = {
+      id: rec.id,
+      externalId: rec.externalId,
+      name: rec.name,
+      mime: rec.mime,
+      size: rec.size,
+      transcript: rec.transcript,
+      transcriptStatus: rec.transcriptStatus,
+      url: `/api/attachments/${encodeURIComponent(rec.id)}`,
+    };
+    const downloaded = await adapter.downloadAttachment(attachment, thread?.accountId ?? "default");
+    if (!downloaded || downloaded.bytes.byteLength === 0) return null;
+    if (downloaded.bytes.byteLength > this.config.media.maxAttachmentBytes) {
+      throw new HubError(413, "attachment_too_large", "Attachment exceeds maxAttachmentBytes");
+    }
+    const mime = downloaded.mime?.trim() || rec.mime || "application/octet-stream";
+    const name = downloaded.name?.trim() || rec.name || rec.id;
+    return {
+      attachment: { ...attachment, mime, name, size: downloaded.bytes.byteLength },
+      bytes: downloaded.bytes,
+      mime,
+      name,
+    };
+  }
+
+  private resolveTargetHost(channel: ChannelId): OutboxTargetHost {
+    const adapter = this.adapters.get(channel);
+    if (adapter) {
+      return adapter.manifest.hostAffinity === "mac" ? "mac-edge" : "cloud";
+    }
+    const chCfg = this.config.channels[channel];
+    if (channel === "upwork" && chCfg?.enabled && chCfg.mode === "edge") {
+      return "upwork-edge";
+    }
+    const edgeId = this.edgeIdByChannel.get(channel);
+    if (edgeId) return `${CUSTOM_EDGE_PREFIX}${edgeId}`;
+    if (chCfg?.hostAffinity === "mac") return "mac-edge";
+    const persisted = this.store.listChannelHealth().find((h) => h.channel === channel);
+    if (persisted?.hostAffinity === "mac") return "mac-edge";
+    return "cloud";
+  }
+
+  private collectAttachmentTexts(attachmentIds?: readonly string[]): string[] {
+    if (!attachmentIds || attachmentIds.length === 0) return [];
+    const texts: string[] = [];
+    for (const id of attachmentIds) {
+      const rec = this.store.getAttachment(id);
+      if (!rec) continue;
+      if (rec.name) texts.push(rec.name);
+      if (rec.transcript) texts.push(rec.transcript);
+    }
+    return texts;
+  }
+
+  private resolveProfile(id = this.config.style?.defaultProfileId ?? "off"): VoiceProfile {
+    const profile = this.profiles.find(p => p.id === id);
+    if (!profile) throw new HubError(400, "unknown_profile", "Unknown style profile");
+    return profile;
+  }
+
+  listProfiles(): ListProfilesResponse {
+    const defaultId = this.resolveProfile().id;
+    return {
+      profiles: this.profiles.map(({ id, name, description, channels }) => ({
+        id, name, description, channels, isDefault: id === defaultId, hasRewriter: this.rewriter.enabled,
+      })),
+    };
+  }
+
+  async rewriteMessage(req: RewriteMessageRequest): Promise<RewriteMessageResponse> {
+    if (!req || typeof req.threadId !== "string" || typeof req.text !== "string" || !req.text.trim() ||
+        (req.instruction !== undefined && typeof req.instruction !== "string")) {
+      throw new HubError(400, "invalid_request", "Expected threadId, text and optional instruction");
+    }
+    const profile = this.resolveProfile(req.profileId);
+    const context = this.getThreadMessages(req.threadId, { limit: 10 }).messages
+      .filter(m => !m.deleted).map(m => `${m.isFromMe ? "self" : "other"}: ${m.text.slice(0, 2000)}`);
+    try {
+      return await this.rewriter.rewrite(req.text, profile, context, req.instruction);
+    } catch {
+      throw new HubError(502, "rewrite_failed", "Unable to rewrite draft");
+    }
+  }
+
+  async performThreadAction(threadId: string, req: ThreadActionRequest): Promise<ThreadActionResponse> {
+    const thread = this.store.getThread(threadId);
+    if (!thread) throw new HubError(404, "thread_not_found", "Thread not found");
+    if (!req || !THREAD_ACTIONS.includes(req.action) ||
+        [req.label, req.text, req.subject, req.replyToId].some(s => s !== undefined && typeof s !== "string") ||
+        (req.to !== undefined && !validRecipients(req.to)) ||
+        ((req.action === "add_label" || req.action === "remove_label") && !req.label?.trim())) {
+      throw new HubError(400, "invalid_action", "Invalid thread action or parameters");
+    }
+    const capabilities = {
+      archive: "archive", trash: "trash", mark_unread: "markRead", add_label: "labels",
+      remove_label: "labels", save_native_draft: "nativeDrafts", forward_draft: "forwardToDraft",
+    } as const;
+    const adapter = this.adapters.get(thread.channel);
+    if (!this.config.channels[thread.channel]?.enabled || !adapter?.performThreadAction ||
+        !adapter.manifest.capabilities[capabilities[req.action]]) {
+      throw new HubError(501, "unsupported_action", "Thread action unavailable");
+    }
+    const reply = req.replyToId ? this.store.getMessageById(req.replyToId) : null;
+    if (reply && reply.threadId !== threadId) throw new HubError(400, "invalid_reply", "Reply belongs to another thread");
+    const result = await adapter.performThreadAction({
+      accountId: thread.accountId, externalThreadId: thread.externalId, action: req.action,
+      label: req.label, subject: req.subject, text: req.text, to: req.to, replyToId: req.replyToId,
+      replyToExternalId: reply?.externalId ?? req.replyToId,
+    });
+    if (result.ok && req.action === "mark_unread") {
+      this.updateThreadState(threadId, { unreadCount: Math.max(1, thread.unreadCount) });
+    }
+    return { ...result, threadId, action: req.action };
+  }
+
+  async handleWebhook(req: AdapterWebhookRequest): Promise<number> {
+    const adapter = this.adapters.get(req.channel);
+    if (!this.config.channels[req.channel]?.enabled || !adapter?.handleWebhook) {
+      throw new HubError(501, "webhook_unavailable", "Channel does not support webhooks");
+    }
+    const events = await adapter.handleWebhook(req);
+    if (events.some(event => event.channel !== req.channel)) {
+      throw new HubError(400, "invalid_channel", "Webhook returned events for a different channel");
+    }
+    for (const event of events) await this.ingestInboundEvent(event).transcription;
+    if (this.config.channels[req.channel]?.mode === "webhook") await this.recordPushHealth(req.channel, adapter);
+    return events.length;
+  }
+
+  private async recordPushHealth(channel: ChannelId, adapter: ChannelAdapter): Promise<void> {
+    const chCfg = this.config.channels[channel];
+    let live: AdapterHealth | null;
+    try {
+      live = await adapter.health();
+    } catch {
+      live = null;
+    }
+    const health = this.withChannelMeta({
+      channel,
+      hostAffinity: adapter.manifest.hostAffinity,
+      status: live?.status ?? "connected",
+      allowSends: Boolean(chCfg?.allowSends),
+      allowGroupSends: Boolean(chCfg?.allowGroupSends),
+      lastSyncAt: this.nowFn(),
+      lastError: live?.lastError ?? null,
+      queueDepth: this.store.countQueuedOutbox(channel),
+      capabilities: adapter.manifest.capabilities,
+      ...(live?.details ? { details: live.details } : {}),
+    });
+    this.store.upsertChannelHealth(health);
+    this.broker.publish({ kind: "channel.health", health });
+  }
+
+  private assertReplyMode(channel: ChannelId, mode?: ReplyMode, excluded?: string[]): void {
+    const caps = this.adapters.get(channel)?.manifest.capabilities;
+    if ((mode !== undefined && !["reply", "reply_all", "forward_draft"].includes(mode)) ||
+        (excluded !== undefined && (!validRecipients(excluded) || (excluded.length && mode !== "reply_all")))) {
+      throw new HubError(400, "invalid_reply_mode", "Invalid reply mode or exclusions");
+    }
+    if ((mode === "reply_all" && !caps?.replyAll) || (mode === "forward_draft" && !caps?.forwardToDraft)) {
+      throw new HubError(501, "unsupported_reply_mode", "Reply mode unavailable");
+    }
+  }
+
+  private async synthesize(req: PrepareMessageRequest, thread: CommsThread): Promise<NonNullable<DraftOptions["audio"]>> {
+    const adapter = this.adapters.get(thread.channel);
+    if (!this.tts || adapter?.manifest.hostAffinity !== "cloud" || !adapter.manifest.capabilities.voiceNotes) {
+      throw new HubError(501, "voice_unavailable", "Voice previews unavailable for this channel");
+    }
+    const presets = this.config.voice?.presets ?? [];
+    const preset = req.voicePreset === undefined ? presets[0] : presets.find(p => p.id === req.voicePreset);
+    if ((req.voicePreset !== undefined && !preset) || (req.expressive && preset && !preset.supportsExpressive)) {
+      throw new HubError(400, "invalid_preset", "Voice preset or expressive mode unavailable");
+    }
+    const threadHeadSeq = this.store.threadHeadSeq(thread.id);
+    const expressive = req.expressive ?? false;
+    let audio;
+    try {
+      audio = await this.tts.synthesize(req.text, {
+        voiceId: preset ? resolveVoiceId(preset, this.env) : undefined, expressive,
+      });
+    } catch {
+      throw new HubError(502, "synthesis_failed", "Unable to synthesize preview");
+    }
+    if (!audio.mimeType.startsWith("audio/")) throw new HubError(502, "invalid_audio", "Expected audio");
+    const bytes = Uint8Array.from(audio.bytes);
+    const attachment = await this.media.saveAttachment({
+      bytes, name: "preview.ogg", mime: audio.mimeType, skipTranscription: true,
+    });
+    return {
+      audioAttachmentId: attachment.id, audioMimeType: attachment.mime!,
+      audioSha256: createHash("sha256").update(bytes).digest("hex"),
+      durationMs: audio.durationMs, waveform: audio.waveform, expressive, threadHeadSeq,
+    };
+  }
+
+  async prepareMessage(req: PrepareMessageRequest): Promise<PrepareMessageResponse> {
+    if (!req || typeof req.threadId !== "string" || !req.threadId) {
+      throw new HubError(400, "invalid_request", "threadId is required");
+    }
+    if (typeof req.text !== "string") {
+      throw new HubError(400, "invalid_request", "text must be a string");
+    }
+
+    if ((req.kind !== undefined && !["text", "voice"].includes(req.kind)) ||
+        (req.expressive !== undefined && typeof req.expressive !== "boolean")) {
+      throw new HubError(400, "invalid_request", "Invalid kind or expressive flag");
+    }
+    const voice = req.kind === "voice" || req.voiceClone === true;
+    if (!voice && (req.expressive || req.voicePreset !== undefined)) {
+      throw new HubError(400, "invalid_voice", "Voice options require a voice draft");
+    }
+    if (voice && (req.attachmentIds?.length || req.replyMode === "forward_draft" || req.kind === "text")) {
+      throw new HubError(400, "invalid_voice", "Voice requires a standalone voice draft");
+    }
+    const profile = this.resolveProfile(req.profileId);
+    const thread = this.store.getThread(req.threadId);
+    if (!thread) {
+      throw new HubError(404, "thread_not_found", `Thread "${req.threadId}" not found`);
+    }
+
+    const now = this.nowFn();
+    const draftId = `dr_${randomUUID()}`;
+    const textHash = computeTextHash(req.text);
+    const dupKey = computeDupKey({
+      channel: thread.channel,
+      accountId: thread.accountId,
+      externalThreadId: thread.externalId,
+      text: req.text,
+      attachmentIds: req.attachmentIds,
+    });
+
+    let replyToExternalId: string | null = null;
+    if (req.replyToId) {
+      const replyMsg = this.store.getMessageById(req.replyToId);
+      if (replyMsg && replyMsg.threadId !== thread.id) {
+        throw new HubError(400, "invalid_reply", "Reply belongs to another thread");
+      }
+      replyToExternalId = replyMsg?.externalId ?? req.replyToId;
+    }
+
+    const attachmentTexts = this.collectAttachmentTexts(req.attachmentIds);
+    const verdict = this.gate.evaluate({
+      draftId,
+      thread,
+      text: req.text,
+      subject: req.subject,
+      attachmentIds: req.attachmentIds,
+      attachmentTexts,
+      sinceMessageId: req.sinceMessageId,
+      profile,
+      phase: "prepare",
+      source: req.source ?? "api",
+      nowMs: now,
+    });
+
+    const targetHost = this.resolveTargetHost(thread.channel);
+    const expiresAt = now + this.config.policy.draftTtlMs;
+    this.assertReplyMode(thread.channel, req.replyMode, req.excludeRecipients);
+    const audio = voice && verdict.wouldAllow ? await this.synthesize(req, thread) : undefined;
+    const styleFindings = verdict.findings.flatMap(f => f.stage === "draft_style" && f.details?.style
+      ? [f.details.style as StyleFinding] : []);
+
+    this.store.insertOutbox({
+      draftId,
+      threadId: thread.id,
+      channel: thread.channel,
+      accountId: thread.accountId,
+      externalThreadId: thread.externalId,
+      isGroup: thread.isGroup,
+      targetHost,
+      state: verdict.hardBlocked || (voice && !audio) ? "denied" : "prepared",
+      text: req.text,
+      textHash,
+      dupKey,
+      subject: req.subject ?? null,
+      cc: req.cc ?? [],
+      replyToId: req.replyToId ?? null,
+      replyToExternalId,
+      attachmentIds: req.attachmentIds ?? [],
+      sinceMessageId: req.sinceMessageId ?? null,
+      voiceNote: voice,
+      options: { audio, profileId: profile.id, replyMode: req.replyMode, excludeRecipients: req.excludeRecipients },
+      source: req.source ?? "api",
+      verdict,
+      expiresAt,
+      now,
+    });
+
+    return {
+      draftId,
+      threadId: thread.id,
+      channel: thread.channel,
+      textHash,
+      expiresAt,
+      verdict,
+      kind: voice ? "voice" : "text",
+      profileId: profile.id,
+      styleFindings,
+      previewAttachmentId: audio?.audioAttachmentId ?? null,
+      ...(audio && {
+        audioAttachmentId: audio.audioAttachmentId, audioMimeType: audio.audioMimeType,
+        audioSha256: audio.audioSha256, durationMs: audio.durationMs, waveform: audio.waveform,
+        threadHeadSeq: audio.threadHeadSeq,
+      }),
+    };
+  }
+
+  async sendMessage(req: SendMessageRequest): Promise<SendMessageResponse> {
+    if (!req || typeof req.draftId !== "string" || !req.draftId) {
+      throw new HubError(400, "invalid_request", "draftId is required");
+    }
+    if (typeof req.clientRequestId !== "string" || !UUID_RE.test(req.clientRequestId)) {
+      throw new HubError(
+        400,
+        "invalid_client_request_id",
+        "clientRequestId must be a valid UUID",
+      );
+    }
+    if (typeof req.textHash !== "string" || !req.textHash) {
+      throw new HubError(400, "invalid_request", "textHash is required");
+    }
+
+    if (req.overrideStyleReason !== undefined && typeof req.overrideStyleReason !== "string") {
+      throw new HubError(400, "invalid_request", "Expected a style override reason");
+    }
+    const existingByReqId = this.store.getOutboxByClientRequestId(req.clientRequestId);
+    if (existingByReqId) {
+      if (existingByReqId.draftId !== req.draftId) {
+        throw new HubError(
+          409,
+          "client_request_id_conflict",
+          "clientRequestId was already used for a different draft",
+        );
+      }
+      return { outbox: toPublicOutbox(existingByReqId), deduplicated: true };
+    }
+
+    const draft = this.store.getOutboxByDraftId(req.draftId);
+    if (!draft) {
+      throw new HubError(404, "draft_not_found", `Draft "${req.draftId}" not found`);
+    }
+    if (draft.state === "denied") {
+      throw new HubError(403, "draft_denied", "Draft was denied by outbound policy. Prepare again");
+    }
+    if (draft.state !== "prepared") {
+      throw new HubError(
+        409,
+        "draft_already_consumed",
+        `Draft "${req.draftId}" is already in state "${draft.state}"`,
+      );
+    }
+
+    const { audio, replyMode, excludeRecipients, profileId } = draft.options;
+    let preview: LoadedAttachment | null = null;
+    if (draft.voiceNote) {
+      if (!audio || typeof req.audioSha256 !== "string" || !safeEqualHex(req.audioSha256, audio.audioSha256)) {
+        throw new HubError(409, "audio_hash_mismatch", "Confirm the exact preview hash before sending");
+      }
+      preview = await this.media.readAttachment(audio.audioAttachmentId);
+      // WARNING: Disk reads yield to concurrent sends. Recheck before claiming without another await.
+      const prior = this.store.getOutboxByClientRequestId(req.clientRequestId);
+      if (prior?.draftId === draft.draftId) return { outbox: toPublicOutbox(prior), deduplicated: true };
+      if (prior || this.store.getOutboxByDraftId(draft.draftId)?.state !== "prepared") {
+        throw new HubError(409, "draft_already_consumed", "Draft or request ID already consumed");
+      }
+      if (!preview || preview.mime !== audio.audioMimeType ||
+          !safeEqualHex(createHash("sha256").update(preview.bytes).digest("hex"), audio.audioSha256)) {
+        throw new HubError(409, "audio_hash_mismatch", "Preview is missing or changed. Prepare again");
+      }
+      if ((req.threadHeadSeq !== undefined && req.threadHeadSeq !== audio.threadHeadSeq) ||
+          this.store.threadHeadSeq(draft.threadId) !== audio.threadHeadSeq) {
+        throw new HubError(409, "stale_preview", "Thread changed. Prepare a new voice preview");
+      }
+    }
+    const now = this.nowFn();
+    if (draft.voiceNote && now >= draft.expiresAt) {
+      throw new HubError(409, "draft_expired", "Voice preview expired. Prepare again");
+    }
+    if (now > draft.expiresAt) {
+      throw new HubError(410, "draft_expired", `Draft "${req.draftId}" has expired`);
+    }
+
+    const recomputedHash = computeTextHash(draft.text);
+    if (!safeEqualHex(req.textHash, draft.textHash) || !safeEqualHex(req.textHash, recomputedHash)) {
+      throw new HubError(
+        409,
+        "text_hash_mismatch",
+        "Provided textHash does not match the prepared draft text",
+      );
+    }
+
+    const thread = this.store.getThread(draft.threadId);
+    if (!thread) {
+      throw new HubError(404, "thread_not_found", `Thread "${draft.threadId}" not found`);
+    }
+
+    const attachmentTexts = this.collectAttachmentTexts(draft.attachmentIds);
+    const verdict = this.gate.evaluate({
+      draftId: draft.draftId,
+      thread,
+      text: draft.text,
+      subject: draft.subject,
+      attachmentIds: draft.attachmentIds,
+      attachmentTexts,
+      sinceMessageId: draft.sinceMessageId,
+      profile: this.resolveProfile(profileId),
+      overrideStyleReason: req.overrideStyleReason ?? req.confirmations?.overrideReason,
+      approvals: req.confirmations,
+      phase: "send",
+      source: draft.source ?? "api",
+      nowMs: now,
+    });
+
+    if (!verdict.allow) {
+      if (verdict.hardBlocked) {
+        const denied = this.store.updateOutbox(draft.draftId, {
+          state: "denied",
+          verdict,
+          now,
+          error: verdict.findings
+            .filter((f) => f.severity === "hard_block" || f.severity === "error")
+            .map((f) => f.message)
+            .join("; "),
+        });
+        if (denied) this.broker.publish({ kind: "outbox.updated", outbox: denied });
+      }
+      throw new HubError(403, "gate_denied", "Outbound policy gate denied send", {
+        verdict,
+      });
+    }
+
+    const targetHost = this.resolveTargetHost(draft.channel);
+    this.assertReplyMode(thread.channel, replyMode, excludeRecipients);
+    const customEdge = targetHost.startsWith(CUSTOM_EDGE_PREFIX);
+    if (targetHost === "mac-edge" || targetHost === "upwork-edge" || customEdge) {
+      if (
+        draft.voiceNote ||
+        replyMode === "reply_all" ||
+        replyMode === "forward_draft" ||
+        ((targetHost === "upwork-edge" || customEdge) && draft.attachmentIds.length > 0)
+      ) {
+        throw new HubError(501, "unsupported_capability", "Unsupported edge message type");
+      }
+      const queued = this.store.updateOutbox(draft.draftId, {
+        state: "queued",
+        targetHost,
+        clientRequestId: req.clientRequestId,
+        verdict,
+        error: null,
+        now,
+      })!;
+      this.broker.publish({ kind: "outbox.updated", outbox: queued });
+      return { outbox: queued, deduplicated: false };
+    }
+
+    const adapter = this.adapters.get(draft.channel);
+    if (!adapter) {
+      const failed = this.store.updateOutbox(draft.draftId, {
+        state: "failed_before_send",
+        clientRequestId: req.clientRequestId,
+        verdict,
+        error: `No cloud adapter registered for channel "${draft.channel}"`,
+        now,
+      })!;
+      this.broker.publish({ kind: "outbox.updated", outbox: failed });
+      throw new HubError(
+        503,
+        "adapter_unavailable",
+        `No cloud adapter registered for channel "${draft.channel}"`,
+      );
+    }
+
+    const capError = assertAdapterCapabilities(adapter.manifest.capabilities, {
+      isGroup: draft.isGroup,
+      hasAttachments: draft.attachmentIds.length > 0,
+      voiceNote: draft.voiceNote,
+    });
+    if (capError) {
+      const failed = this.store.updateOutbox(draft.draftId, {
+        state: "failed_before_send",
+        clientRequestId: req.clientRequestId,
+        verdict,
+        error: capError,
+        now,
+      })!;
+      this.broker.publish({ kind: "outbox.updated", outbox: failed });
+      throw new HubError(400, "unsupported_capability", capError);
+    }
+
+    const dispatching = this.store.updateOutbox(draft.draftId, {
+      state: "dispatching",
+      targetHost: "cloud",
+      clientRequestId: req.clientRequestId,
+      verdict,
+      error: null,
+      now,
+    })!;
+    this.broker.publish({ kind: "outbox.updated", outbox: dispatching });
+
+    const loadedAttachments: NonNullable<AdapterSendRequest["attachments"]>[number][] = [];
+    for (const attId of draft.attachmentIds) {
+      const loaded = await this.media.readAttachment(attId);
+      if (loaded) {
+        loadedAttachments.push({
+          id: loaded.attachment.id,
+          name: loaded.name,
+          mime: loaded.mime,
+          localPath: loaded.localPath,
+          bytesBase64: Buffer.from(loaded.bytes).toString("base64"),
+        });
+      }
+    }
+
+    const sendReq: AdapterSendRequest = {
+      clientRequestId: req.clientRequestId,
+      accountId: draft.accountId,
+      externalThreadId: draft.externalThreadId,
+      text: draft.text,
+      subject: draft.subject,
+      cc: draft.cc.length > 0 ? draft.cc : undefined,
+      replyToExternalId: draft.replyToExternalId,
+      attachments: loadedAttachments.length > 0 ? loadedAttachments : undefined,
+      isGroup: draft.isGroup,
+      voiceNote: draft.voiceNote,
+      kind: draft.voiceNote ? "voice" : "text",
+      replyMode, excludeRecipients,
+      ...(audio && preview && {
+        audioAttachmentId: audio.audioAttachmentId, audioBytes: Uint8Array.from(preview.bytes),
+        audioMimeType: audio.audioMimeType, durationMs: audio.durationMs,
+        waveform: audio.waveform, expressive: audio.expressive,
+      }),
+    };
+
+    let result: AdapterSendResult;
+    try {
+      result = await adapter.send(sendReq);
+    } catch (err) {
+      result = {
+        outcome: "uncertain",
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    const finalOutbox = this.store.updateOutbox(draft.draftId, {
+      state: result.outcome,
+      externalMessageId: result.externalMessageId ?? null,
+      error: result.error ?? null,
+      now: this.nowFn(),
+    })!;
+    this.broker.publish({ kind: "outbox.updated", outbox: finalOutbox });
+
+    if (result.outcome === "sent" && replyMode !== "forward_draft") {
+      this.recordSentOutboundMessage(draft, thread, result.externalMessageId ?? null, result.ts, preview?.attachment);
+    }
+
+    return { outbox: finalOutbox, deduplicated: false };
+  }
+
+  private recordSentOutboundMessage(
+    draft: InternalOutboxRecord,
+    thread: CommsThread,
+    externalMessageId: string | null,
+    ts?: number,
+    audio?: CommsAttachment,
+  ): void {
+    const extId = externalMessageId ?? `local_${draft.clientRequestId ?? draft.draftId}`;
+    this.ingestInboundEvent({
+      kind: "message.upserted",
+      channel: draft.channel,
+      accountId: draft.accountId,
+      thread: {
+        externalId: thread.externalId,
+        accountId: thread.accountId,
+        title: thread.title,
+        isGroup: thread.isGroup,
+        participantHandles: thread.participantHandles,
+        unreadCount: 0,
+      },
+      message: {
+        externalId: extId,
+        channel: draft.channel,
+        sender: "Me",
+        senderId: "me",
+        isFromMe: true,
+        ts: ts ?? this.nowFn(),
+        text: draft.text,
+        subject: draft.subject,
+        replyTo: draft.replyToExternalId ? { id: draft.replyToExternalId } : null,
+        edits: [],
+        deleted: false,
+        reactions: [],
+        attachments: audio ? [audio] : [],
+        truncated: false,
+        more: null,
+      },
+    });
+  }
+
+  syncEdgeContacts(req: EdgeContactsSyncRequest): EdgeContactsSyncResponse {
+    const nonempty = (value: unknown) => typeof value === "string" && value.trim().length > 0;
+    if (!nonempty(req?.edgeId) || !Array.isArray(req.contacts) || !req.contacts.every((c) =>
+      nonempty(c?.externalId) && nonempty(c.displayName) &&
+      Array.isArray(c.phones) && c.phones.every(nonempty) &&
+      Array.isArray(c.emails) && c.emails.every(nonempty)
+    )) {
+      throw new HubError(400, "invalid_request", "Expected an edge ID and an array of contacts");
+    }
+    const result = this.store.syncEdgeContacts(req);
+    this.macEdgeLastSeenAt = this.nowFn();
+    return result;
+  }
+
+  ingestEdgeBatch(batch: EdgeInboundBatch): { ingested: number } {
+    this.authorizeEdgeBatch(batch);
+    let healthEvents: AdapterHealth[] = [];
+    const ingested = this.store.inTransaction(() => {
+      healthEvents = this.upsertEdgeHealth(batch);
+      if (batch.mode === "backfill") return this.storeBackfillEvents(this.edgeBatchEvents(batch));
+      let count = 0;
+      for (const ev of this.edgeBatchEvents(batch)) {
+        const res = this.ingestInboundEvent(ev);
+        if (res.ingested) count += 1;
+      }
+      return count;
+    });
+    this.publishEdgeHealth(healthEvents);
+    return { ingested };
+  }
+
+  async ingestEdgeBatchAsync(batch: EdgeInboundBatch): Promise<{ ingested: number }> {
+    if (batch?.mode !== "backfill") return this.ingestEdgeBatch(batch);
+    this.authorizeEdgeBatch(batch);
+    const healthEvents = this.store.inTransaction(() => this.upsertEdgeHealth(batch));
+    this.publishEdgeHealth(healthEvents);
+    const events = this.edgeBatchEvents(batch);
+    let ingested = 0;
+    for (let i = 0; i < events.length; i += EDGE_BACKFILL_CHUNK) {
+      const chunk = events.slice(i, i + EDGE_BACKFILL_CHUNK);
+      ingested += this.store.inTransaction(() => this.storeBackfillEvents(chunk));
+      if (i + EDGE_BACKFILL_CHUNK < events.length) await yieldToEventLoop();
+    }
+    return { ingested };
+  }
+
+  private authorizeEdgeBatch(batch: EdgeInboundBatch): void {
+    if (batch?.mode !== undefined && batch.mode !== "live" && batch.mode !== "backfill") {
+      throw new HubError(400, "invalid_request", 'Edge batch mode must be "live" or "backfill"');
+    }
+    const upwork = this.config.channels.upwork;
+    const edgeUpwork = upwork?.enabled && upwork.mode === "edge";
+    const incoming = [...batch.channels ?? [], ...batch.events ?? []];
+    if (incoming.some(e => e.channel === "upwork" && !edgeUpwork)) {
+      throw new HubError(403, "invalid_edge_channel", "Upwork edge sync is disabled");
+    }
+    const customEdge = this.isCustomEdgeId(batch.edgeId);
+    for (const e of incoming) {
+      const owner = this.edgeIdByChannel.get(e.channel);
+      if (owner ? owner !== batch.edgeId : customEdge) {
+        throw new HubError(403, "invalid_edge_channel", `Edge worker may not push "${e.channel}"`);
+      }
+    }
+    if (!customEdge && batch.edgeId !== "upwork" && !incoming.some(e => e.channel === "upwork")) {
+      this.macEdgeLastSeenAt = this.nowFn();
+    }
+  }
+
+  private upsertEdgeHealth(batch: EdgeInboundBatch): AdapterHealth[] {
+    const healthEvents: AdapterHealth[] = [];
+    for (const h of batch.channels ?? []) {
+      const chCfg = this.config.channels[h.channel];
+      if (h.channel === "imessage" && chCfg?.backend === "imessage-rs") continue;
+      const ownedByCustomEdge = this.edgeIdByChannel.has(h.channel);
+      const merged: AdapterHealth = this.withChannelMeta({
+        ...h,
+        hostAffinity: h.channel === "upwork" ? "cloud" :
+          ownedByCustomEdge ? (chCfg?.hostAffinity === "mac" ? "mac" : "cloud") : "mac",
+        allowSends: Boolean(chCfg?.allowSends ?? h.allowSends),
+        allowGroupSends: Boolean(chCfg?.allowGroupSends ?? h.allowGroupSends),
+        queueDepth: this.store.countQueuedOutbox(h.channel),
+        ...(ownedByCustomEdge && !h.transport ? { transport: "edge" as const } : {}),
+      });
+      this.store.upsertChannelHealth(merged);
+      healthEvents.push(merged);
+    }
+    return healthEvents;
+  }
+
+  private publishEdgeHealth(healthEvents: readonly AdapterHealth[]): void {
+    for (const merged of healthEvents) {
+      this.broker.publish({ kind: "channel.health", health: merged });
+    }
+  }
+
+  private edgeBatchEvents(batch: EdgeInboundBatch): InboundEvent[] {
+    const skipImessage = this.config.channels.imessage?.backend === "imessage-rs";
+    return (batch.events ?? []).filter(ev => !(skipImessage && ev.channel === "imessage"));
+  }
+
+  private storeBackfillEvents(events: readonly InboundEvent[]): number {
+    let count = 0;
+    for (const ev of events) {
+      if (this.store.ingestEvent({ ...ev, cursor: null }).kind !== "noop") count += 1;
+    }
+    return count;
+  }
+
+  pullEdgeOutbox(opts: {
+    readonly edgeId: string;
+    readonly channels?: readonly ChannelId[];
+    readonly limit?: number;
+  }): EdgePullResponse {
+    if (this.isCustomEdgeId(opts.edgeId)) {
+      const own = [...this.edgeIdByChannel].filter(([, id]) => id === opts.edgeId).map(([channel]) => channel);
+      if (opts.channels?.some(c => !own.includes(c))) {
+        throw new HubError(403, "invalid_edge_channel", "Edge worker may only claim its own channels");
+      }
+      const channels = opts.channels?.length ? opts.channels : own;
+      const { items, records } = this.store.claimEdgeOutbox(
+        channels, opts.limit, `${CUSTOM_EDGE_PREFIX}${opts.edgeId}`,
+      );
+      for (const rec of records) {
+        this.broker.publish({ kind: "outbox.updated", outbox: rec });
+      }
+      return { items };
+    }
+    if (opts.channels?.some(c => this.edgeIdByChannel.has(c))) {
+      throw new HubError(403, "invalid_edge_channel", "Channel belongs to another edge worker");
+    }
+    const wantsUpwork =
+      opts.edgeId === "upwork" || Boolean(opts.channels?.includes("upwork"));
+    if (wantsUpwork) {
+      const upwork = this.config.channels.upwork;
+      if (!upwork?.enabled || upwork.mode !== "edge") {
+        throw new HubError(403, "invalid_edge_channel", "Upwork edge sync is disabled");
+      }
+      if (
+        opts.edgeId !== "upwork" ||
+        (opts.channels && opts.channels.some((c) => c !== "upwork"))
+      ) {
+        throw new HubError(
+          403,
+          "invalid_edge_channel",
+          "Upwork edge pull may only claim upwork channel items",
+        );
+      }
+      const { items, records } = this.store.claimEdgeOutbox(["upwork"], opts.limit, "upwork-edge");
+      for (const rec of records) {
+        this.broker.publish({ kind: "outbox.updated", outbox: rec });
+      }
+      return { items };
+    }
+    this.macEdgeLastSeenAt = this.nowFn();
+    const { items, records } = this.store.claimEdgeOutbox(opts.channels, opts.limit, "mac-edge");
+    for (const rec of records) {
+      this.broker.publish({ kind: "outbox.updated", outbox: rec });
+    }
+    return { items };
+  }
+
+  private isCustomEdgeId(edgeId: unknown): edgeId is string {
+    if (typeof edgeId !== "string") return false;
+    for (const id of this.edgeIdByChannel.values()) if (id === edgeId) return true;
+    return false;
+  }
+
+  ackEdgeOutbox(req: EdgeAckRequest): { outbox: OutboxRecord } {
+    const existing = this.store.getOutboxByDraftId(req.draftId);
+    if (!existing) {
+      throw new HubError(404, "draft_not_found", `Outbox draft "${req.draftId}" not found`);
+    }
+    if (existing.targetHost === "upwork-edge") {
+      if (req.edgeId !== "upwork") {
+        throw new HubError(
+          409,
+          "invalid_target_host",
+          `Outbox draft "${req.draftId}" is assigned to upwork-edge`,
+        );
+      }
+    } else if (existing.targetHost.startsWith(CUSTOM_EDGE_PREFIX)) {
+      if (req.edgeId !== existing.targetHost.slice(CUSTOM_EDGE_PREFIX.length)) {
+        throw new HubError(
+          409,
+          "invalid_target_host",
+          `Outbox draft "${req.draftId}" is assigned to another edge worker`,
+        );
+      }
+    } else if (existing.targetHost === "mac-edge") {
+      if (req.edgeId === "upwork" || this.isCustomEdgeId(req.edgeId)) {
+        throw new HubError(
+          409,
+          "invalid_target_host",
+          `Outbox draft "${req.draftId}" is assigned to mac-edge`,
+        );
+      }
+      this.macEdgeLastSeenAt = this.nowFn();
+    } else {
+      throw new HubError(
+        409,
+        "invalid_target_host",
+        `Outbox draft "${req.draftId}" is not assigned to an edge worker`,
+      );
+    }
+
+    const updated = this.store.updateOutbox(req.draftId, {
+      state: req.outcome,
+      externalMessageId: req.externalMessageId ?? null,
+      error: req.error ?? null,
+      now: this.nowFn(),
+    })!;
+    this.broker.publish({ kind: "outbox.updated", outbox: updated });
+
+    if (req.outcome === "sent") {
+      const thread = this.store.getThread(existing.threadId);
+      if (thread) {
+        this.recordSentOutboundMessage(existing, thread, req.externalMessageId ?? null, req.ts);
+      }
+    }
+
+    return { outbox: updated };
+  }
+}

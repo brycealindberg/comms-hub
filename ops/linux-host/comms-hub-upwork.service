@@ -1,0 +1,19 @@
+[Unit]
+Description=Upwork edge worker (inbound sync and outbound sends) for comms-hub
+After=network-online.target comms-hub-fwd-4740.service
+Wants=comms-hub-fwd-4740.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/opt/comms-hub-upwork
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=%h/.config/comms-hub/upwork.env
+ExecStart=/usr/bin/node src/upwork-edge.ts --serve
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

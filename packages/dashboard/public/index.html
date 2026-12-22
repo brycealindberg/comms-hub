@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>comms-hub — Omnichannel Inbox</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell" id="app-shell">
+      <header class="topbar" role="banner">
+        <div class="topbar-left">
+          <button
+            type="button"
+            class="icon-btn mobile-only"
+            id="rail-toggle"
+            aria-label="Toggle navigation sidebar"
+            aria-expanded="false"
+          >
+            ☰
+          </button>
+          <div class="brand">
+            <span class="brand-mark" aria-hidden="true"></span>
+            <span class="brand-name">comms-hub</span>
+            <span class="brand-tag">inbox</span>
+          </div>
+        </div>
+
+        <div class="search-wrap" role="search">
+          <div class="search-field">
+            <span class="search-icon" aria-hidden="true">⌕</span>
+            <input
+              id="search-input"
+              type="search"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Search messages across all channels…"
+              aria-label="Search messages across all channels"
+            />
+            <kbd class="shortcut-badge" id="search-kbd">⌘K</kbd>
+          </div>
+          <div
+            class="search-popover hidden"
+            id="search-popover"
+            role="listbox"
+            aria-label="Search results"
+          ></div>
+        </div>
+
+        <div class="topbar-right">
+          <span class="sse-pill" id="sse-status" data-state="connecting" title="Live event stream status">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span class="sse-label">Connecting</span>
+          </span>
+          <button type="button" class="ghost-btn" id="refresh-btn" title="Refresh threads and health">
+            Refresh
+          </button>
+          <button
+            type="button"
+            class="ghost-btn"
+            id="theme-toggle"
+            aria-label="Toggle light and dark theme"
+          >
+            Theme
+          </button>
+        </div>
+      </header>
+
+      <div class="workspace">
+        <aside class="rail" id="rail" aria-label="Inbox filters and channel health">
+          <nav class="rail-section" aria-label="Primary views">
+            <div class="rail-heading">Views</div>
+            <button
+              type="button"
+              class="rail-item is-active"
+              data-view="needs-you"
+              id="nav-needs-you"
+            >
+              <span class="rail-item-label">Needs You</span>
+              <span class="count-pill" id="count-needs-you">0</span>
+            </button>
+            <button type="button" class="rail-item" data-view="all" id="nav-all">
+              <span class="rail-item-label">All Threads</span>
+              <span class="count-pill" id="count-all">0</span>
+            </button>
+          </nav>
+
+          <section class="rail-section" aria-label="Channels">
+            <div class="rail-heading">Channels</div>
+            <div class="channel-filters" id="channel-filters"></div>
+          </section>
+
+          <section class="rail-section rail-clients" aria-label="By Client">
+            <div class="rail-heading">
+              <span>By Client</span>
+              <span class="rail-meta" id="client-count">0</span>
+            </div>
+            <div class="client-groups" id="client-groups"></div>
+          </section>
+
+          <section class="rail-section rail-health" aria-label="Channel health and Mac Edge">
+            <div class="rail-heading">Channel Health</div>
+            <div class="health-panel" id="health-panel">
+              <div class="muted-note">Loading health…</div>
+            </div>
+          </section>
+        </aside>
+
+        <section class="thread-list-pane" id="thread-list-pane" aria-label="Thread list">
+          <div class="pane-header">
+            <div class="pane-header-text">
+              <h1 class="pane-title" id="list-heading">Needs You</h1>
+              <span class="pane-subtitle" id="list-subtitle">0 threads</span>
+            </div>
+            <button type="button" class="link-btn hidden" id="clear-filters-btn">
+              Clear filter
+            </button>
+          </div>
+          <div class="thread-list" id="thread-list" role="list"></div>
+        </section>
+
+        <main class="thread-pane" id="thread-pane" aria-label="Conversation">
+          <div class="empty-thread" id="empty-thread">
+            <div class="empty-thread-inner">
+              <p class="empty-kicker">OMNICHANNEL WORKSPACE</p>
+              <h2 class="empty-title">Select a conversation to read</h2>
+              <p class="empty-copy">
+                Messages from WhatsApp, Slack, Gmail, iMessage, and Upwork stream in live.
+                Press <kbd>⌘K</kbd> to search everything or pick a thread from the list.
+              </p>
+            </div>
+          </div>
+
+          <div class="thread-view hidden" id="thread-view">
+            <header class="thread-header">
+              <div class="thread-header-main">
+                <button
+                  type="button"
+                  class="icon-btn mobile-only"
+                  id="back-to-list-btn"
+                  aria-label="Back to thread list"
+                >
+                  ←
+                </button>
+                <span class="channel-badge" id="active-channel-badge"></span>
+                <div class="thread-title-group">
+                  <h2 class="thread-title" id="active-thread-title"></h2>
+                  <div class="thread-meta" id="active-thread-meta"></div>
+                </div>
+              </div>
+              <div class="thread-actions">
+                <button type="button" class="ghost-btn" id="mark-read-btn">Mark Read</button>
+                <button type="button" class="ghost-btn" id="snooze-btn">Snooze 2h</button>
+                <button type="button" class="ghost-btn" id="mute-btn">Mute</button>
+              </div>
+            </header>
+
+            <div class="thread-body" id="thread-body">
+              <div class="load-more-wrap hidden" id="load-more-wrap">
+                <button type="button" class="ghost-btn" id="load-more-btn">
+                  Load older messages
+                </button>
+              </div>
+              <div class="message-list" id="message-list"></div>
+              <section class="outbox-section hidden" id="outbox-section" aria-label="Outbox queue">
+                <div class="outbox-heading">Outbox &amp; Delivery Queue</div>
+                <div class="outbox-list" id="outbox-list"></div>
+              </section>
+            </div>
+
+            <section
+              class="gate-panel hidden"
+              id="gate-panel"
+              role="dialog"
+              aria-modal="false"
+              aria-labelledby="gate-title"
+            >
+              <div class="gate-header">
+                <div>
+                  <span class="gate-pill" id="gate-pill">Gate Check</span>
+                  <h3 class="gate-title" id="gate-title">Confirmation required before sending</h3>
+                </div>
+                <button
+                  type="button"
+                  class="ghost-btn"
+                  id="gate-cancel-btn"
+                  aria-label="Cancel and edit draft"
+                >
+                  Edit Draft
+                </button>
+              </div>
+              <div class="gate-findings" id="gate-findings"></div>
+              <div class="gate-draft-preview">
+                <div class="gate-draft-meta">
+                  <span>Draft locked to exact SHA-256 hash</span>
+                  <code id="gate-hash"></code>
+                </div>
+                <pre class="gate-draft-text" id="gate-draft-text"></pre>
+              </div>
+              <form class="gate-confirm-form" id="gate-confirm-form">
+                <div class="gate-controls" id="gate-controls"></div>
+                <div class="gate-footer">
+                  <span class="gate-expiry" id="gate-expiry"></span>
+                  <button type="submit" class="primary-btn" id="gate-submit-btn">
+                    Confirm &amp; Send
+                  </button>
+                </div>
+              </form>
+            </section>
+
+            <form class="composer" id="composer-form">
+              <div class="reply-banner hidden" id="reply-banner">
+                <span class="reply-banner-text" id="reply-banner-text"></span>
+                <button
+                  type="button"
+                  class="link-btn"
+                  id="reply-cancel-btn"
+                  aria-label="Clear quoted reply"
+                >
+                  Cancel
+                </button>
+              </div>
+              <div class="subject-row hidden" id="subject-row">
+                <label class="sr-only" for="composer-subject">Email subject</label>
+                <input
+                  id="composer-subject"
+                  type="text"
+                  placeholder="Subject (optional for reply)"
+                  autocomplete="off"
+                />
+              </div>
+              <div class="composer-row">
+                <label class="sr-only" for="composer-input">Message</label>
+                <textarea
+                  id="composer-input"
+                  rows="2"
+                  placeholder="Write a reply… (⌘/Ctrl+Enter to prepare &amp; send)"
+                ></textarea>
+                <button type="submit" class="primary-btn" id="send-btn">Send</button>
+              </div>
+              <div class="composer-foot">
+                <span class="composer-hint" id="composer-hint">
+                  Protected by fail-closed Outbound Policy Gate (prepare → verify → send)
+                </span>
+              </div>
+            </form>
+          </div>
+        </main>
+      </div>
+    </div>
+
+    <div class="rail-backdrop hidden" id="rail-backdrop" aria-hidden="true"></div>
+    <div class="toast-region" id="toast-region" aria-live="polite" aria-atomic="true"></div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,44 @@
+{
+  "name": "comms-hub",
+  "private": true,
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "workspaces": [
+    "packages/contracts",
+    "packages/sdk",
+    "packages/voice",
+    "packages/style",
+    "packages/core",
+    "packages/adapters/*",
+    "packages/edge-mac",
+    "packages/cli",
+    "packages/dashboard",
+    "packages/react"
+  ],
+  "scripts": {
+    "dev": "node --watch src/main.ts",
+    "start": "node src/main.ts",
+    "dashboard": "node packages/dashboard/src/main.ts",
+    "web:dev": "npm --prefix packages/web run dev",
+    "web:build": "npm --prefix packages/web run build",
+    "web:typecheck": "npm --prefix packages/web run typecheck",
+    "web:serve": "node packages/dashboard/src/main.ts --public-dir packages/web/dist --spa",
+    "edge:mac": "node packages/edge-mac/src/main.ts",
+    "cli": "node packages/cli/src/main.ts",
+    "lint": "eslint .",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test test/*.test.ts packages/*/test/*.test.ts packages/adapters/*/test/*.test.ts"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^22.20.7",
+    "eslint": "^10.15.0",
+    "globals": "^17.14.0",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.74.0"
+  }
+}
