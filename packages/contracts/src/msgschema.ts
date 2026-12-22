@@ -1,3 +1,5 @@
+import type { FormattedMessage } from "./messageFormat/types.ts";
+
 export const MSGSCHEMA_VERSION = "msgschema/2" as const;
 
 export const BUILTIN_CHANNELS = [
@@ -72,6 +74,7 @@ export interface CommsMessage {
   readonly truncated: boolean;
   readonly more?: string | null;
   readonly extra?: Readonly<Record<string, unknown>>;
+  readonly formatted?: FormattedMessage | null;
 }
 
 export const CONTACT_ROLES = [

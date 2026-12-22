@@ -32,6 +32,7 @@ import type {
   ListThreadsQuery,
   ListThreadsResponse,
   NoiseKind,
+  FormattedMessage,
   OrganizeResponse,
   OutboxRecord,
   OutboxState,
@@ -47,7 +48,7 @@ import type {
   WebhookDelivery,
   WebhookEventFilter,
 } from "@comms-hub/contracts";
-import { formatMessagePreview, stripInvisiblePreheaderNoise, truncatePreview } from "@comms-hub/contracts";
+import { formatMessage, formatMessagePreview, stripInvisiblePreheaderNoise, truncatePreview } from "@comms-hub/contracts";
 import { normalizeEmail, normalizePhoneE164 } from "@comms-hub/adapter-sdk";
 import type { ClientConfig } from "../config.ts";
 import { classifyThread } from "./classifier.ts";
@@ -2057,13 +2058,50 @@ export class SqliteStore {
     };
   }
 
-  private mapMessageRow(row: SqlRow, thread?: CommsThread | null): CommsMessage {
+  private readMentionNames(extra: Readonly<Record<string, unknown>> | undefined): Record<string, string> | undefined {
+    const raw = extra?.mentionNames;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+    const out: Record<string, string> = {};
+    let count = 0;
+    for (const [id, name] of Object.entries(raw as Record<string, unknown>)) {
+      if (typeof name === "string" && name.trim()) {
+        out[id] = name.trim();
+        count += 1;
+      }
+    }
+    return count > 0 ? out : undefined;
+  }
+
+  private buildFormattedMessage(
+    msg: Pick<CommsMessage, "channel" | "text" | "deleted" | "attachments" | "extra">,
+    fallbackMentionNames?: Readonly<Record<string, string>>,
+  ): FormattedMessage | null {
+    if (msg.deleted) return null;
+    const extraMentions = this.readMentionNames(msg.extra);
+    const mentionNames =
+      fallbackMentionNames || extraMentions
+        ? { ...fallbackMentionNames, ...extraMentions }
+        : undefined;
+    return formatMessage({
+      text: msg.text,
+      channel: msg.channel,
+      ...(msg.extra ? { extra: msg.extra } : {}),
+      ...(mentionNames ? { mentionNames } : {}),
+      hasAttachments: msg.attachments.length > 0,
+    });
+  }
+
+  private mapMessageRow(
+    row: SqlRow,
+    thread?: CommsThread | null,
+    fallbackMentionNames?: Readonly<Record<string, string>>,
+  ): CommsMessage {
     const sender = String(row.sender);
     const senderId = row.sender_id ? String(row.sender_id) : null;
     const peers = thread && !thread.isGroup ? [thread.externalId, ...thread.participantHandles] : [];
     const name = !Number(row.is_from_me) && isRawHandleTitle(sender, thread?.externalId)
       ? this.contactName(String(row.channel), [sender, senderId ?? "", ...peers]) : null;
-    return {
+    const base = {
       id: String(row.id),
       externalId: String(row.external_id),
       threadId: String(row.thread_id),
@@ -2082,6 +2120,10 @@ export class SqliteStore {
       truncated: Number(row.truncated) === 1,
       more: row.more ? String(row.more) : null,
       extra: safeJsonParse<Record<string, unknown> | undefined>(row.extra_json, undefined),
+    };
+    return {
+      ...base,
+      formatted: this.buildFormattedMessage(base, fallbackMentionNames),
     };
   }
 
@@ -2237,7 +2279,23 @@ export class SqliteStore {
 
     const truncated = rows.length > limit;
     const pageDesc = truncated ? rows.slice(0, limit) : rows;
-    const messages = pageDesc.reverse().map((r) => this.mapMessageRow(r, thread));
+    const rawMessages = pageDesc.reverse().map((r) => this.mapMessageRow(r, thread));
+    const threadMentionNames: Record<string, string> = {};
+    let hasThreadMentions = false;
+    for (const msg of rawMessages) {
+      const id = msg.senderId?.trim();
+      const sender = msg.sender?.trim();
+      if (id && sender && sender !== id) {
+        threadMentionNames[id] = sender;
+        hasThreadMentions = true;
+      }
+    }
+    const messages = hasThreadMentions
+      ? rawMessages.map((msg) => ({
+          ...msg,
+          formatted: this.buildFormattedMessage(msg, threadMentionNames),
+        }))
+      : rawMessages;
     const oldest = messages[0];
     const more = truncated && oldest ? oldest.id : null;
 
@@ -2286,7 +2344,8 @@ export class SqliteStore {
       this.upsertMessageFts(messageId, msg.threadId, msg.channel, msg.sender, msg.subject ?? "",
         newText, msg.attachments.map(a => a.transcript).filter(Boolean).join("\n"));
       this.refreshThreadSummary(msg.threadId, {});
-      return { ...msg, text: newText, edits };
+      const updated = { ...msg, text: newText, edits };
+      return { ...updated, formatted: this.buildFormattedMessage(updated) };
     });
   }
 
@@ -2297,7 +2356,7 @@ export class SqliteStore {
       this.db.prepare("UPDATE messages SET deleted = 1 WHERE id = ?").run(messageId);
       this.deleteMessageFts(messageId);
       this.refreshThreadSummary(msg.threadId, {});
-      return { ...msg, deleted: true };
+      return { ...msg, deleted: true, formatted: null };
     });
   }
 

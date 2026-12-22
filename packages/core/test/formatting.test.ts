@@ -171,3 +171,92 @@ test("digest text caps at 180 code points so emoji-heavy messages keep their ful
   assert.ok(text.startsWith("Status update \u{1F98A}"));
   assert.ok(text.endsWith("\u2026"));
 });
+
+test("getThreadMessages and search attach backend formatted AST across channels", t => {
+  const { hub, add } = fixture();
+  t.after(() => hub.stop());
+
+  const emailBody = [
+    `Hello team ${PREHEADER}`,
+    "",
+    "See [Design Doc](https://example.com/spec) for details.",
+    "",
+    "--",
+    "Sent from my iPhone",
+    "",
+    "On Mon, Jan 5, 2026 at 9:00 AM Alice <alice@example.com> wrote:",
+    "> Earlier reply line",
+  ].join("\n");
+  const gmailThread = add("gmail", emailBody, { title: "Spec review" });
+  const gmailMsg = hub.getThreadMessages(gmailThread.id).messages[0]!;
+  assert.ok(gmailMsg.formatted);
+  assert.equal(gmailMsg.formatted.layout, "email");
+  assert.equal(gmailMsg.formatted.channel, "gmail");
+  assert.ok(gmailMsg.formatted.quoted);
+  assert.ok(gmailMsg.formatted.signature);
+  assertNoRawNoise(gmailMsg.formatted.previewText);
+
+  const searchHits = hub.search({ q: "Design Doc" }).hits;
+  assert.equal(searchHits.length, 1);
+  assert.equal(searchHits[0]!.message.formatted?.layout, "email");
+
+  const slackThread = hub.ingestInboundEvent({
+    kind: "message.upserted",
+    channel: "slack",
+    accountId: "account",
+    thread: { externalId: "C_ENG", accountId: "account", title: "#eng", isGroup: true, participantHandles: [] },
+    message: {
+      channel: "slack",
+      externalId: "sm1",
+      sender: "Alice Chen",
+      senderId: "U01ALICE",
+      ts: now - 20,
+      text: "Hello everyone",
+      isFromMe: false,
+      attachments: [],
+      reactions: [],
+      edits: [],
+      deleted: false,
+      truncated: false,
+    },
+  }).thread!;
+  hub.ingestInboundEvent({
+    kind: "message.upserted",
+    channel: "slack",
+    accountId: "account",
+    thread: { externalId: "C_ENG", accountId: "account", title: "#eng", isGroup: true, participantHandles: [] },
+    message: {
+      channel: "slack",
+      externalId: "sm2",
+      sender: "Bob",
+      senderId: "U02BOB",
+      ts: now - 10,
+      text: "<@U01ALICE> check <https://example.com/pr/4|PR #4> &amp; ship",
+      isFromMe: false,
+      attachments: [],
+      reactions: [],
+      edits: [],
+      deleted: false,
+      truncated: false,
+    },
+  });
+  const slackMsgs = hub.getThreadMessages(slackThread.id).messages;
+  const mentionMsg = slackMsgs[1]!;
+  assert.equal(mentionMsg.formatted?.layout, "chat");
+  assert.match(mentionMsg.formatted?.previewText ?? "", /@Alice Chen check PR #4 & ship/);
+
+  const upworkThread = add("upwork", "Please review <https://example.com/c/9|Milestone 2>");
+  const upworkMsg = hub.getThreadMessages(upworkThread.id).messages[0]!;
+  assert.equal(upworkMsg.formatted?.layout, "room");
+  assert.equal(upworkMsg.formatted?.previewText, "Please review Milestone 2");
+
+  const edited = hub.store.applyMessageEdit(upworkMsg.id, "Updated *bold* text", now);
+  assert.equal(edited?.formatted?.previewText, "Updated bold text");
+  assert.ok(
+    edited?.formatted?.blocks[0]?.kind === "paragraph" &&
+      edited.formatted.blocks[0].children.some((node) => node.kind === "bold"),
+  );
+
+  const deleted = hub.store.markMessageDeletedById(upworkMsg.id);
+  assert.equal(deleted?.formatted, null);
+});
