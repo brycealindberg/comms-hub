@@ -29,12 +29,13 @@
     "web:serve": "node packages/dashboard/src/main.ts --public-dir packages/web/dist --spa",
     "edge:mac": "node packages/edge-mac/src/main.ts",
     "cli": "node packages/cli/src/main.ts",
-    "lint": "eslint .",
+    "lint": "eslint . --max-warnings 115",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test test/*.test.ts packages/*/test/*.test.ts packages/adapters/*/test/*.test.ts"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
+    "@shadcn/lint": "0.2.5",
     "@types/node": "^22.20.7",
     "eslint": "^10.15.0",
     "globals": "^17.14.0",
