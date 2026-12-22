@@ -1,7 +1,7 @@
-import type { AdapterHealth, ClientRoute, CommsThread } from "@comms-hub/contracts";
+import type { AdapterHealth } from "@comms-hub/contracts";
 import {
   BellOffIcon,
-  ChevronRightIcon,
+  BriefcaseIcon,
   InboxIcon,
   MoonIcon,
   NewspaperIcon,
@@ -11,7 +11,7 @@ import {
   SunIcon,
   ZapIcon,
 } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -22,7 +22,7 @@ import { cn } from "@/lib/utils";
 
 import { formatChannelLabel, formatChannelShort, getStatusTone, toneDotClass } from "./channelMeta";
 
-export type NavView = "needs-you" | "all" | "noise" | "digest" | "channels";
+export type NavView = "needs-you" | "all" | "clients" | "noise" | "digest" | "channels";
 
 export type SidebarConnectionState =
   | "connecting"
@@ -34,10 +34,8 @@ export type SidebarConnectionState =
 
 export interface CommsSidebarProps {
   activeView: NavView;
-  selectedClientId: string | null;
-  onSelectView: (view: NavView, clientId?: string | null) => void;
-  clients: readonly ClientRoute[];
-  clientGroups: ReadonlyMap<string, readonly CommsThread[]>;
+  onSelectView: (view: NavView) => void;
+  clientCount: number;
   needsYouCount: number;
   totalUnread: number;
   noiseCount: number;
@@ -132,10 +130,8 @@ function NavItem({
 
 export function CommsSidebar({
   activeView,
-  selectedClientId,
   onSelectView,
-  clients,
-  clientGroups,
+  clientCount,
   needsYouCount,
   totalUnread,
   noiseCount,
@@ -149,10 +145,9 @@ export function CommsSidebar({
   demoMode = false,
   className,
 }: CommsSidebarProps) {
-  const [clientsOpen, setClientsOpen] = useState(true);
   const pill = CONNECTION_PILL[connectionState];
   const connected = channels.filter((ch) => ch.status === "connected").length;
-  const isView = (view: NavView) => activeView === view && selectedClientId === null;
+  const isView = (view: NavView) => activeView === view;
 
   return (
     <aside
@@ -232,83 +227,42 @@ export function CommsSidebar({
             count={needsYouCount}
             emphasis
             active={isView("needs-you")}
-            onClick={() => onSelectView("needs-you", null)}
+            onClick={() => onSelectView("needs-you")}
           />
           <NavItem
             icon={<InboxIcon />}
             label="All Inbox"
             count={totalUnread}
             active={isView("all")}
-            onClick={() => onSelectView("all", null)}
+            onClick={() => onSelectView("all")}
+          />
+          <NavItem
+            icon={<BriefcaseIcon />}
+            label="Clients"
+            count={clientCount}
+            active={isView("clients")}
+            onClick={() => onSelectView("clients")}
           />
           <NavItem
             icon={<BellOffIcon />}
             label="Noise & Alerts"
             count={noiseCount}
             active={isView("noise")}
-            onClick={() => onSelectView("noise", null)}
+            onClick={() => onSelectView("noise")}
           />
           <NavItem
             icon={<NewspaperIcon />}
             label="Digest"
             active={isView("digest")}
-            onClick={() => onSelectView("digest", null)}
+            onClick={() => onSelectView("digest")}
           />
           <NavItem
             icon={<RadioTowerIcon />}
             label="Channels & Bridges"
             countLabel={channels.length > 0 ? `${connected}/${channels.length}` : undefined}
             active={isView("channels")}
-            onClick={() => onSelectView("channels", null)}
+            onClick={() => onSelectView("channels")}
           />
-
-          {clients.length > 0 && (
-            <div className="mt-3 flex flex-col gap-0.5">
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => setClientsOpen((open) => !open)}
-                aria-expanded={clientsOpen}
-                className="h-8 w-full justify-start gap-1.5 px-2 text-xs font-medium tracking-wide text-muted-foreground uppercase hover:bg-sidebar-accent"
-              >
-                <ChevronRightIcon
-                  className={cn("transition-transform", clientsOpen && "rotate-90")}
-                />
-                By Client
-              </Button>
-              {clientsOpen &&
-                clients.map((client) => {
-                  const threads = clientGroups.get(client.id) ?? [];
-                  const unread = threads.reduce((sum, t) => sum + t.unreadCount, 0);
-                  const needs = threads.filter((t) => t.needsReply).length;
-                  const active = activeView === "all" && selectedClientId === client.id;
-                  return (
-                    <Button
-                      key={client.id}
-                      variant="ghost"
-                      onClick={() => onSelectView("all", client.id)}
-                      aria-current={active ? "page" : undefined}
-                      className={cn(
-                        "h-8 w-full min-w-0 justify-start gap-2 pr-2 pl-7 font-normal text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
-                        active && "bg-sidebar-accent font-medium text-sidebar-accent-foreground",
-                      )}
-                    >
-                      <span className="min-w-0 flex-1 truncate text-left">{client.name}</span>
-                      {needs > 0 && (
-                        <Badge className="min-w-5 px-1.5 tabular-nums" aria-label={`${needs} need a reply`}>
-                          {needs}
-                        </Badge>
-                      )}
-                      {unread > 0 && (
-                        <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-                          {unread}
-                        </span>
-                      )}
-                    </Button>
-                  );
-                })}
-            </div>
-          )}
         </nav>
       </ScrollArea>
 
