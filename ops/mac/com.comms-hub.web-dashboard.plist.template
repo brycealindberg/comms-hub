@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.comms-hub.web-dashboard</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__NODE_BIN__</string>
+    <string>--env-file-if-exists=__ENV_FILE__</string>
+    <string>__REPO_DIR__/packages/dashboard/src/main.ts</string>
+    <string>--host</string>
+    <string>127.0.0.1</string>
+    <string>--port</string>
+    <string>__PORT__</string>
+    <string>--hub-url</string>
+    <string>__HUB_URL__</string>
+    <string>--public-dir</string>
+    <string>__REPO_DIR__/packages/web/dist</string>
+    <string>--spa</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>__REPO_DIR__</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>NODE_ENV</key>
+    <string>production</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+
+  <key>StandardOutPath</key>
+  <string>__LOG_DIR__/comms-hub-web-dashboard.out.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>__LOG_DIR__/comms-hub-web-dashboard.err.log</string>
+</dict>
+</plist>

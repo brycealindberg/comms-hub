@@ -1,0 +1,11 @@
+[Unit]
+Description=Check comms-hub health and recover stalled polling
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/opt/comms-hub
+EnvironmentFile=%h/.config/comms-hub/env
+ExecStart=/usr/bin/node ops/core-ops-01/watchdog.ts
+TimeoutStartSec=65
+UMask=0077
+NoNewPrivileges=true

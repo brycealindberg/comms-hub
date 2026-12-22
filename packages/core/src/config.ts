@@ -1,0 +1,545 @@
+import type { VoiceConfig } from "@comms-hub/voice";
+import type { StyleConfig } from "@comms-hub/style";
+import { existsSync, readFileSync } from "node:fs";
+import type {
+  AdapterDisplayMeta,
+  AdapterTransport,
+  ChannelId,
+  GateMode,
+  HostAffinity,
+} from "@comms-hub/contracts";
+
+export interface ServerConfig {
+  readonly host: string;
+  readonly port: number;
+  readonly dbPath: string;
+  readonly mediaDir: string;
+  readonly insecureTestMode: boolean;
+}
+
+export interface CloudflareAccessConfig {
+  readonly enabled: boolean;
+  readonly teamDomain: string;
+  readonly audience: string;
+}
+
+export interface AuthConfig {
+  readonly bearerToken?: string;
+  readonly bearerTokenEnv?: string;
+  readonly webhookSecret?: string;
+  readonly webhookSecretEnv?: string;
+  readonly edgeToken?: string;
+  readonly edgeTokenEnv?: string;
+  readonly tailscaleAllowedLogins: readonly string[];
+  readonly cloudflareAccess: CloudflareAccessConfig;
+}
+
+export interface QuietHoursConfig {
+  readonly enabled: boolean;
+  readonly timezone: string;
+  readonly startHour: number;
+  readonly endHour: number;
+}
+
+export interface DncEntryConfig {
+  readonly name: string;
+  readonly aliases?: readonly string[];
+  readonly handles?: readonly string[];
+  readonly reason?: string;
+  readonly mode?: "block" | "log";
+}
+
+export interface DeveloperEntryConfig {
+  readonly name: string;
+  readonly aliases?: readonly string[];
+  readonly handles?: readonly string[];
+  readonly neverTellTerms?: readonly string[];
+}
+
+export interface PolicyConfig {
+  readonly mode: GateMode;
+  readonly duplicateWindowSeconds: number;
+  readonly duplicateShortWindowSeconds: number;
+  readonly duplicateShortMaxChars: number;
+  readonly maxWords: number;
+  readonly maxChars?: number;
+  readonly draftTtlMs: number;
+  readonly doNotContact: readonly (string | DncEntryConfig)[];
+  readonly neverTellTerms: readonly string[];
+  readonly developers: readonly (string | DeveloperEntryConfig)[];
+  readonly quietHours: QuietHoursConfig;
+}
+
+export interface MediaConfig {
+  readonly maxAttachmentBytes: number;
+  readonly whisperUrl: string;
+  readonly ttsUrl: string;
+}
+
+export interface RoutingRuleConfig {
+  readonly channel?: ChannelId;
+  readonly accountId?: string;
+  readonly handle?: string;
+  readonly handlePattern?: string;
+  readonly domain?: string;
+  readonly titlePattern?: string;
+  readonly externalThreadId?: string;
+  readonly priority?: number;
+}
+
+export interface ClientConfig {
+  readonly id: string;
+  readonly name: string;
+  readonly slug?: string | null;
+  readonly repoPath?: string | null;
+  readonly rules: readonly RoutingRuleConfig[];
+}
+
+export interface ChannelConfig {
+  readonly enabled: boolean;
+  readonly allowSends: boolean;
+  readonly allowGroupSends?: boolean;
+  readonly hostAffinity?: HostAffinity;
+  readonly pollIntervalMs?: number;
+  /**
+   * How a channel connects. Built-ins keep their own modes. Any channel may also use
+   * "matrix", "http-bridge", "webhook", "plugin" or "edge" (see docs/plugins-and-bridges.md).
+   */
+  readonly mode?: string;
+  /** For `mode: "edge"`: the worker id that owns this channel. Defaults to the channel id. */
+  readonly edgeId?: string;
+  /** For `mode: "plugin"`: module path or package name exporting `createAdapter`. */
+  readonly module?: string;
+  readonly displayName?: string;
+  readonly transport?: AdapterTransport;
+  readonly displayMeta?: AdapterDisplayMeta;
+  readonly [key: string]: unknown;
+}
+
+export const ADAPTER_TRANSPORTS: readonly AdapterTransport[] = [
+  "official-api", "unofficial-bridge", "matrix-bridge", "http-bridge", "webhook", "edge", "plugin",
+];
+
+const EDGE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/** Edge ids the built-in Mac and Upwork edge workers already use. */
+export function isReservedEdgeId(edgeId: string): boolean {
+  return ["cloud", "mac", "mac-edge", "upwork", "upwork-edge"].includes(edgeId) || edgeId.startsWith("mac-edge:");
+}
+
+function validateChannelExtras(id: string, ch: Readonly<Record<string, unknown>>): void {
+  for (const key of ["mode", "edgeId", "module", "displayName"]) {
+    if (ch[key] !== undefined && typeof ch[key] !== "string") {
+      throw new Error(`Invalid config: channels.${id}.${key} must be a string`);
+    }
+  }
+  if (ch.transport !== undefined && !ADAPTER_TRANSPORTS.includes(ch.transport as AdapterTransport)) {
+    throw new Error(`Invalid config: channels.${id}.transport must be one of ${ADAPTER_TRANSPORTS.join(", ")}`);
+  }
+  if (ch.displayMeta !== undefined) {
+    const meta = ch.displayMeta;
+    if (!meta || typeof meta !== "object" || Array.isArray(meta) ||
+        Object.values(meta).some(value => typeof value !== "string")) {
+      throw new Error(`Invalid config: channels.${id}.displayMeta must be an object of strings`);
+    }
+  }
+  if (ch.mode === "edge" && id !== "upwork" && ch.hostAffinity !== "mac") {
+    const edgeId = typeof ch.edgeId === "string" && ch.edgeId.trim() ? ch.edgeId.trim() : id;
+    if (!EDGE_ID_RE.test(edgeId) || isReservedEdgeId(edgeId)) {
+      throw new Error(
+        `Invalid config: channels.${id}.edgeId "${edgeId}" must be 1-64 letters, digits, ".", "_" or "-" ` +
+        "and must not be a built-in edge id",
+      );
+    }
+  }
+}
+
+export interface DecisionConfig {
+  readonly enabled?: boolean;
+  readonly provider?: "none" | "anthropic" | "openrouter" | "openai-compatible";
+  readonly baseUrl?: string;
+  readonly apiKeyEnv?: string;
+  readonly model?: string;
+  readonly policyVersion?: string;
+  readonly concurrency?: number;
+  readonly timeoutMs?: number;
+  readonly maxMessagesContext?: number;
+  readonly autoApplyHighConfidence?: boolean;
+}
+
+export interface WebhooksConfig {
+  /** Lets outbound webhooks target loopback, private and link-local addresses (self-hosted LAN). */
+  readonly allowPrivateUrls: boolean;
+}
+
+export interface CommsHubConfig {
+  readonly webhooks: WebhooksConfig;
+  readonly voice?: VoiceConfig;
+  readonly style?: StyleConfig;
+  readonly decision?: DecisionConfig;
+  readonly version: string;
+  readonly server: ServerConfig;
+  readonly auth: AuthConfig;
+  readonly policy: PolicyConfig;
+  readonly media: MediaConfig;
+  readonly clients: readonly ClientConfig[];
+  readonly channels: Readonly<Record<string, ChannelConfig>>;
+  readonly ownerNames?: readonly string[];
+  readonly mentionHandles?: readonly string[];
+  readonly selfHandles?: readonly string[];
+  readonly mutedHandles?: readonly string[];
+}
+
+export interface CommsHubConfigInput {
+  readonly webhooks?: Partial<WebhooksConfig>;
+  readonly voice?: VoiceConfig;
+  readonly style?: StyleConfig;
+  readonly decision?: DecisionConfig;
+  readonly version?: string;
+  readonly server?: Partial<ServerConfig>;
+  readonly auth?: Omit<Partial<AuthConfig>, "cloudflareAccess"> & {
+    readonly cloudflareAccess?: Partial<CloudflareAccessConfig>;
+  };
+  readonly policy?: Omit<Partial<PolicyConfig>, "quietHours"> & {
+    readonly quietHours?: Partial<QuietHoursConfig>;
+  };
+  readonly media?: Partial<MediaConfig>;
+  readonly clients?: readonly ClientConfig[];
+  readonly channels?: Readonly<Record<string, Partial<ChannelConfig>>>;
+  readonly ownerNames?: readonly string[];
+  readonly mentionHandles?: readonly string[];
+  readonly selfHandles?: readonly string[];
+  readonly mutedHandles?: readonly string[];
+}
+
+export const HUB_VERSION = "0.1.0";
+
+const DEFAULT_CHANNELS: Readonly<Record<string, ChannelConfig>> = {
+  instagram: {
+    enabled: false,
+    allowSends: false,
+    allowGroupSends: false,
+    hostAffinity: "cloud",
+    pollIntervalMs: 30000,
+  },
+  whatsapp: {
+    enabled: false,
+    allowSends: false,
+    allowGroupSends: false,
+    hostAffinity: "cloud",
+    pollIntervalMs: 5000,
+  },
+  slack: {
+    enabled: false,
+    allowSends: false,
+    allowGroupSends: false,
+    hostAffinity: "cloud",
+    pollIntervalMs: 5000,
+  },
+  gmail: {
+    enabled: false,
+    allowSends: false,
+    allowGroupSends: false,
+    hostAffinity: "cloud",
+    pollIntervalMs: 15000,
+  },
+  upwork: {
+    enabled: false,
+    allowSends: false,
+    allowGroupSends: false,
+    hostAffinity: "cloud",
+    pollIntervalMs: 30000,
+  },
+  imessage: {
+    enabled: false,
+    allowSends: false,
+    allowGroupSends: false,
+    hostAffinity: "mac",
+    pollIntervalMs: 4000,
+  },
+};
+
+function parseGateMode(raw: unknown): GateMode {
+  if (raw === "report" || raw === "enforce") return raw;
+
+  return "enforce";
+}
+
+function asNonNegativeInt(raw: unknown, fallback: number, name: string): number {
+  if (raw === undefined) return fallback;
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0) {
+    throw new Error(`Invalid config: ${name} must be a non-negative integer`);
+  }
+  return raw;
+}
+
+function asPositiveInt(raw: unknown, fallback: number, name: string): number {
+  if (raw === undefined) return fallback;
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw <= 0) {
+    throw new Error(`Invalid config: ${name} must be a positive integer`);
+  }
+  return raw;
+}
+
+function asHour(raw: unknown, fallback: number, name: string): number {
+  if (raw === undefined) return fallback;
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0 || raw > 23) {
+    throw new Error(`Invalid config: ${name} must be an integer between 0 and 23`);
+  }
+  return raw;
+}
+
+function asStringList(raw: unknown, name: string): string[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw) || raw.some(value => typeof value !== "string")) {
+    throw new Error(`Invalid config: ${name} must be an array of strings`);
+  }
+  return [...new Set(raw.map((value: string) => value.trim()).filter(Boolean))];
+}
+
+function ensureUnsortedClient(clients: readonly ClientConfig[]): ClientConfig[] {
+  const list = clients.map((c) => ({
+    id: c.id,
+    name: c.name,
+    slug: c.slug ?? null,
+    repoPath: c.repoPath ?? null,
+    rules: Array.isArray(c.rules) ? [...c.rules] : [],
+  }));
+  if (!list.some((c) => c.id === "unsorted")) {
+    list.push({
+      id: "unsorted",
+      name: "Unsorted",
+      slug: "unsorted",
+      repoPath: null,
+      rules: [],
+    });
+  }
+  return list;
+}
+
+export function createDefaultConfig(overrides: CommsHubConfigInput = {}): CommsHubConfig {
+  return validateConfig(overrides, {});
+}
+
+export function validateConfig(
+  raw: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): CommsHubConfig {
+  if (raw !== null && raw !== undefined && typeof raw !== "object") {
+    throw new Error("Invalid config: root must be an object");
+  }
+  const input = (raw ?? {}) as CommsHubConfigInput;
+
+  const port = asNonNegativeInt(input.server?.port, 4740, "server.port");
+  if (port > 65535) {
+    throw new Error("Invalid config: server.port must be <= 65535");
+  }
+  const server: ServerConfig = {
+    host: input.server?.host ?? "127.0.0.1",
+    port,
+    dbPath: input.server?.dbPath ?? ":memory:",
+    mediaDir: input.server?.mediaDir ?? ":memory:",
+    insecureTestMode: Boolean(input.server?.insecureTestMode ?? false),
+  };
+
+  const bearerTokenEnv = input.auth?.bearerTokenEnv ?? "COMMS_HUB_TOKEN";
+  const edgeTokenEnv = input.auth?.edgeTokenEnv ?? "COMMS_HUB_EDGE_TOKEN";
+  const resolvedBearer =
+    input.auth?.bearerToken ??
+    (bearerTokenEnv ? env[bearerTokenEnv]?.trim() || undefined : undefined);
+  const resolvedEdge =
+    input.auth?.edgeToken ??
+    (edgeTokenEnv ? env[edgeTokenEnv]?.trim() || undefined : undefined);
+
+  const webhookSecretEnv = input.auth?.webhookSecretEnv ?? "COMMS_HUB_WEBHOOK_SECRET";
+  const auth: AuthConfig = {
+    webhookSecretEnv,
+    webhookSecret: (input.auth?.webhookSecret ?? env[webhookSecretEnv])?.trim(),
+    bearerToken: resolvedBearer,
+    bearerTokenEnv,
+    edgeToken: resolvedEdge,
+    edgeTokenEnv,
+    tailscaleAllowedLogins: Array.isArray(input.auth?.tailscaleAllowedLogins)
+      ? input.auth.tailscaleAllowedLogins.map((s) => String(s).trim().toLowerCase()).filter(Boolean)
+      : [],
+    cloudflareAccess: {
+      enabled: Boolean(input.auth?.cloudflareAccess?.enabled ?? false),
+      teamDomain: String(input.auth?.cloudflareAccess?.teamDomain ?? "").trim(),
+      audience: String(input.auth?.cloudflareAccess?.audience ?? "").trim(),
+    },
+  };
+
+  const quietHours: QuietHoursConfig = {
+    enabled: Boolean(input.policy?.quietHours?.enabled ?? false),
+    timezone: String(input.policy?.quietHours?.timezone ?? "UTC").trim() || "UTC",
+    startHour: asHour(input.policy?.quietHours?.startHour, 22, "policy.quietHours.startHour"),
+    endHour: asHour(input.policy?.quietHours?.endHour, 7, "policy.quietHours.endHour"),
+  };
+
+  const policy: PolicyConfig = {
+    mode: parseGateMode(input.policy?.mode ?? "enforce"),
+    duplicateWindowSeconds: asPositiveInt(
+      input.policy?.duplicateWindowSeconds,
+      86400,
+      "policy.duplicateWindowSeconds",
+    ),
+    duplicateShortWindowSeconds: asPositiveInt(
+      input.policy?.duplicateShortWindowSeconds,
+      600,
+      "policy.duplicateShortWindowSeconds",
+    ),
+    duplicateShortMaxChars: asPositiveInt(
+      input.policy?.duplicateShortMaxChars,
+      15,
+      "policy.duplicateShortMaxChars",
+    ),
+    maxWords: asPositiveInt(input.policy?.maxWords, 160, "policy.maxWords"),
+    maxChars:
+      input.policy?.maxChars !== undefined
+        ? asPositiveInt(input.policy.maxChars, 4000, "policy.maxChars")
+        : undefined,
+    draftTtlMs: asPositiveInt(input.policy?.draftTtlMs, 15 * 60 * 1000, "policy.draftTtlMs"),
+    doNotContact: Array.isArray(input.policy?.doNotContact) ? [...input.policy.doNotContact] : [],
+    neverTellTerms: Array.isArray(input.policy?.neverTellTerms)
+      ? input.policy.neverTellTerms.map((t) => String(t)).filter(Boolean)
+      : [],
+    developers: Array.isArray(input.policy?.developers) ? [...input.policy.developers] : [],
+    quietHours,
+  };
+
+  const media: MediaConfig = {
+    maxAttachmentBytes: asPositiveInt(
+      input.media?.maxAttachmentBytes,
+      26_214_400,
+      "media.maxAttachmentBytes",
+    ),
+    whisperUrl: String(input.media?.whisperUrl ?? "").trim(),
+    ttsUrl: String(input.media?.ttsUrl ?? "").trim(),
+  };
+
+  const voice: VoiceConfig = {
+    tts: input.voice?.tts ?? (media.ttsUrl ? { provider: "http-custom", ttsUrl: media.ttsUrl } : { provider: "none" }),
+    stt: input.voice?.stt ?? (media.whisperUrl ? { provider: "http-whisper", whisperUrl: media.whisperUrl } : { provider: "none" }),
+    presets: input.voice?.presets ?? [],
+  };
+  const style = input.style ?? {};
+  const decision: DecisionConfig = {
+    enabled: Boolean(input.decision?.enabled ?? false),
+    provider: input.decision?.provider ?? "none",
+    baseUrl: input.decision?.baseUrl?.trim() || undefined,
+    apiKeyEnv: input.decision?.apiKeyEnv?.trim() || undefined,
+    model: input.decision?.model?.trim() || undefined,
+    policyVersion: input.decision?.policyVersion?.trim() || "v1",
+    concurrency:
+      input.decision?.concurrency !== undefined
+        ? asPositiveInt(input.decision.concurrency, 4, "decision.concurrency")
+        : 4,
+    timeoutMs:
+      input.decision?.timeoutMs !== undefined
+        ? asPositiveInt(input.decision.timeoutMs, 15_000, "decision.timeoutMs")
+        : 15_000,
+    maxMessagesContext:
+      input.decision?.maxMessagesContext !== undefined
+        ? asPositiveInt(input.decision.maxMessagesContext, 5, "decision.maxMessagesContext")
+        : 5,
+    autoApplyHighConfidence: Boolean(input.decision?.autoApplyHighConfidence ?? false),
+  };
+  if (!["none", "anthropic", "openrouter", "openai-compatible"].includes(decision.provider!)) {
+    throw new Error("Invalid config: unsupported decision provider");
+  }
+  if (!["none", "http-custom", "elevenlabs", "openai-compatible"].includes(voice.tts!.provider) ||
+      !["none", "http-whisper", "openai-compatible"].includes(voice.stt!.provider) ||
+      (style.rewriter && !["none", "anthropic", "openrouter", "openai-compatible"].includes(style.rewriter.provider))) {
+    throw new Error("Invalid config: unsupported voice or style provider");
+  }
+  const ids = new Set<string>();
+  for (const preset of voice.presets ?? []) {
+    if (!preset.id?.trim() || ids.has(preset.id) || !preset.label?.trim() || typeof preset.supportsExpressive !== "boolean") {
+      throw new Error("Invalid config: invalid or duplicate voice preset");
+    }
+    ids.add(preset.id);
+  }
+
+  const clients = ensureUnsortedClient(
+    Array.isArray(input.clients) ? input.clients : [],
+  );
+
+  const channels: Record<string, ChannelConfig> = {};
+  for (const [id, def] of Object.entries(DEFAULT_CHANNELS)) {
+    channels[id] = { ...def };
+  }
+  if (input.channels && typeof input.channels === "object") {
+    for (const [id, rawCh] of Object.entries(input.channels)) {
+      if (!rawCh || typeof rawCh !== "object") continue;
+      const base = channels[id] ?? {
+        enabled: false,
+        allowSends: false,
+        allowGroupSends: false,
+        hostAffinity: "cloud" as HostAffinity,
+        pollIntervalMs: 10000,
+      };
+      validateChannelExtras(id, { ...base, ...rawCh });
+      channels[id] = {
+        ...base,
+        ...rawCh,
+        enabled: Boolean(rawCh.enabled ?? base.enabled),
+        allowSends: Boolean(rawCh.allowSends ?? base.allowSends),
+        allowGroupSends: Boolean(rawCh.allowGroupSends ?? base.allowGroupSends ?? false),
+        hostAffinity: rawCh.hostAffinity ?? base.hostAffinity ?? "cloud",
+        pollIntervalMs:
+          rawCh.pollIntervalMs !== undefined
+            ? asPositiveInt(rawCh.pollIntervalMs, base.pollIntervalMs ?? 5000, `channels.${id}.pollIntervalMs`)
+            : base.pollIntervalMs,
+      };
+    }
+  }
+
+  const selfHandles = Array.isArray(input.selfHandles)
+    ? input.selfHandles.map((s) => String(s).trim()).filter(Boolean)
+    : [];
+  const mutedHandles = Array.isArray(input.mutedHandles)
+    ? input.mutedHandles.map((s) => String(s).trim()).filter(Boolean)
+    : [];
+
+  return {
+    voice,
+    style,
+    decision,
+    version: input.version ?? HUB_VERSION,
+    server,
+    auth,
+    policy,
+    media,
+    webhooks: { allowPrivateUrls: input.webhooks?.allowPrivateUrls === true },
+    clients,
+    channels,
+    ownerNames: asStringList(input.ownerNames, "ownerNames"),
+    mentionHandles: asStringList(input.mentionHandles, "mentionHandles"),
+    selfHandles,
+    mutedHandles,
+  };
+}
+
+export function loadConfig(
+  configPath?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): CommsHubConfig {
+  const target = configPath ?? env.COMMS_HUB_CONFIG;
+  if (!target) {
+    return validateConfig({}, env);
+  }
+  if (!existsSync(target)) {
+    throw new Error(`Config file not found: ${target}`);
+  }
+  const text = readFileSync(target, "utf8");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    throw new Error(
+      `Failed to parse config file ${target}: ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err },
+    );
+  }
+  return validateConfig(parsed, env);
+}

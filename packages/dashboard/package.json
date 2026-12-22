@@ -1,0 +1,21 @@
+{
+  "name": "@comms-hub/dashboard",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Zero-dependency reference web dashboard and BFF starter for comms-hub",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "bin": {
+    "comms-dashboard": "./src/main.ts"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "start": "node ./src/main.ts",
+    "dev": "node --watch ./src/main.ts",
+    "test": "node --test test/dashboard.test.ts"
+  }
+}

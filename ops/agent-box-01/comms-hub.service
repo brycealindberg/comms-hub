@@ -1,0 +1,20 @@
+[Unit]
+Description=Comms Hub headless omnichannel backend (agent-box-01, port 4740)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/opt/comms-hub
+Environment=NODE_ENV=production
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=COMMS_HUB_CONFIG=%h/.config/comms-hub/comms.config.json
+EnvironmentFile=-%h/.config/comms-hub/env
+ExecStart=/usr/bin/node src/main.ts
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

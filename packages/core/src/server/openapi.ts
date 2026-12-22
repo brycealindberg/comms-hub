@@ -1,0 +1,513 @@
+import {
+  CONTACT_ROLES,
+  DECISION_ACTIONS,
+  NOISE_KINDS,
+  THREAD_ACTIONS,
+  WEBHOOK_EVENT_TYPES,
+  type OpenApiDocument,
+} from "@comms-hub/contracts";
+
+type Schema = Readonly<Record<string, unknown>>;
+
+const str: Schema = { type: "string" };
+const bool: Schema = { type: "boolean" };
+const int: Schema = { type: "integer" };
+const num: Schema = { type: "number" };
+const epochMs: Schema = { type: "integer", description: "Epoch milliseconds." };
+const anyObject: Schema = { type: "object", additionalProperties: true };
+const ref = (name: string): Schema => ({ $ref: `#/components/schemas/${name}` });
+const list = (items: Schema): Schema => ({ type: "array", items });
+const nullable = (type: string): Schema => ({ type: [type, "null"] });
+const oneOf = (values: readonly string[]): Schema => ({ type: "string", enum: values });
+const orNull = (schema: Schema): Schema => ({ oneOf: [schema, { type: "null" }] });
+const counts: Schema = { type: "object", additionalProperties: int };
+
+/** Properties ending in `?` are optional. Responses may gain fields, so extra properties stay allowed. */
+function obj(properties: Readonly<Record<string, Schema>>): Schema {
+  const names = Object.keys(properties);
+  const required = names.filter((name) => !name.endsWith("?"));
+  return {
+    type: "object",
+    properties: Object.fromEntries(names.map((name) => [name.replace(/\?$/, ""), properties[name]])),
+    ...(required.length > 0 && { required }),
+  };
+}
+
+const webhookEvents = list(oneOf(["*", ...WEBHOOK_EVENT_TYPES]));
+
+const SCHEMAS: Readonly<Record<string, Schema>> = {
+  Error: obj({ code: str, message: str, "details?": anyObject }),
+  Attachment: obj({
+    id: str, "externalId?": nullable("string"), "name?": nullable("string"), "mime?": nullable("string"),
+    "size?": nullable("integer"), "transcript?": nullable("string"), transcriptStatus: str,
+    "url?": nullable("string"),
+  }),
+  Message: obj({
+    id: str, externalId: str, threadId: str, channel: str, sender: str, "senderId?": nullable("string"),
+    isFromMe: bool, ts: epochMs, text: str, "subject?": nullable("string"),
+    "replyTo?": orNull(obj({ id: nullable("string"), "text?": nullable("string") })),
+    edits: list(obj({ ts: nullable("integer"), text: str })), deleted: bool,
+    reactions: list(obj({ key: str, "emoji?": str, sender: str, "senderId?": nullable("string"), "ts?": epochMs })),
+    attachments: list(ref("Attachment")), truncated: bool, "more?": nullable("string"), "extra?": anyObject,
+  }),
+  ThreadDecision: obj({
+    threadId: str, evaluatedMessageId: str, policyVersion: str,
+    tier: oneOf(["deterministic", "fast_model", "deep_model"]), action: oneOf(DECISION_ACTIONS),
+    priority: { type: "integer", minimum: 0, maximum: 3 }, confidence: num,
+    owner: oneOf(["bryce", "agent", "team", "other", "none"]), reason: str, signals: list(str),
+    "suggestedReplyIntent?": nullable("string"), "followUpAt?": nullable("integer"),
+    "modelId?": nullable("string"), latencyMs: num, createdAt: epochMs, "updatedAt?": epochMs,
+  }),
+  Thread: obj({
+    id: str, channel: str, accountId: str, externalId: str, clientId: str, "clientName?": nullable("string"),
+    title: str, isGroup: bool, participantHandles: list(str), lastMessageAt: epochMs, lastMessagePreview: str,
+    lastMessageSender: str, lastMessageFromMe: bool, needsReply: bool, unreadCount: int,
+    snoozedUntil: nullable("integer"), muted: bool, pendingOutboxCount: int, "labels?": list(str),
+    "noiseKind?": orNull(oneOf(NOISE_KINDS)), "contactRole?": orNull(oneOf(CONTACT_ROLES)),
+    "contactRoleTitle?": nullable("string"), "decision?": orNull(ref("ThreadDecision")),
+  }),
+  ThreadResponse: obj({ thread: ref("Thread") }),
+  ChannelHealth: obj({
+    channel: str, hostAffinity: oneOf(["cloud", "mac"]),
+    status: oneOf(["connected", "degraded", "offline", "paused", "unconfigured"]),
+    allowSends: bool, allowGroupSends: bool, lastSyncAt: nullable("integer"), lastError: nullable("string"),
+    queueDepth: int, capabilities: { type: "object", additionalProperties: bool }, "details?": anyObject,
+    "displayName?": str, "transport?": str, "displayMeta?": anyObject,
+  }),
+  Health: obj({
+    ok: bool, version: str, now: epochMs, dbMode: { const: "sqlite" }, macEdgeConnected: bool,
+    macEdgeLastSeenAt: nullable("integer"), channels: list(ref("ChannelHealth")), "features?": anyObject,
+  }),
+  Client: obj({ id: str, name: str, "slug?": nullable("string"), "repoPath?": nullable("string") }),
+  ThreadList: obj({
+    threads: list(ref("Thread")), nextCursor: nullable("string"), clients: list(ref("Client")),
+    totalUnread: int, totalNeedsReply: int, "noiseCount?": int,
+  }),
+  OutboxRecord: obj({
+    draftId: str, clientRequestId: nullable("string"), threadId: str, channel: str, targetHost: str,
+    state: oneOf(["prepared", "queued", "dispatching", "sent", "uncertain", "failed_before_send", "denied"]),
+    text: str, textHash: str, externalMessageId: nullable("string"), error: nullable("string"),
+    createdAt: epochMs, updatedAt: epochMs,
+  }),
+  ThreadMessages: obj({
+    thread: ref("Thread"), messages: list(ref("Message")), pendingOutbox: list(ref("OutboxRecord")),
+    complete: bool, truncated: bool, more: nullable("string"),
+  }),
+  UpdateThreadRequest: obj({
+    "unreadCount?": int, "snoozedUntil?": nullable("integer"), "clientId?": str, "muted?": bool,
+    "labels?": list(str), "noiseKind?": orNull(oneOf(NOISE_KINDS)), "clearManualOverride?": bool,
+  }),
+  ThreadActionRequest: obj({
+    action: oneOf(THREAD_ACTIONS), "label?": str, "subject?": str, "text?": str, "to?": list(str),
+    "replyToId?": str,
+  }),
+  ThreadActionResponse: obj({
+    ok: bool, action: str, threadId: str, "externalDraftId?": str, "applied?": anyObject,
+  }),
+  GateVerdict: obj({
+    mode: oneOf(["enforce", "report"]), allow: bool, wouldAllow: bool, hardBlocked: bool,
+    requiredConfirmations: list(str),
+    findings: list(obj({
+      stage: str, severity: oneOf(["hard_block", "confirm_required", "advisory", "error"]), code: str,
+      message: str, "confirmation?": str, "details?": anyObject,
+    })),
+  }),
+  PrepareMessageRequest: obj({
+    threadId: str, text: str, "subject?": nullable("string"), "cc?": list(str), "replyToId?": nullable("string"),
+    "attachmentIds?": list(str), "sinceMessageId?": nullable("string"), "kind?": oneOf(["text", "voice"]),
+    "voicePreset?": str, "expressive?": bool, "profileId?": str,
+    "replyMode?": oneOf(["reply", "reply_all", "forward_draft"]), "excludeRecipients?": list(str), "source?": str,
+  }),
+  PrepareMessageResponse: obj({
+    draftId: str, threadId: str, channel: str, textHash: str, expiresAt: epochMs, verdict: ref("GateVerdict"),
+    "kind?": oneOf(["text", "voice"]), "profileId?": str, "styleFindings?": list(anyObject),
+    "previewAttachmentId?": nullable("string"), "audioAttachmentId?": str, "audioSha256?": str,
+    "audioMimeType?": str, "durationMs?": num, "waveform?": list(num), "threadHeadSeq?": int,
+  }),
+  SendMessageRequest: obj({
+    draftId: str, clientRequestId: { type: "string", format: "uuid", description: "Idempotency key." },
+    textHash: { type: "string", description: "Exact SHA-256 textHash returned by prepare." },
+    "audioSha256?": str, "threadHeadSeq?": int, "overrideStyleReason?": str,
+    "confirmations?": obj({
+      "moneyOk?": bool, "devOk?": bool, "resendOk?": bool, "raceOk?": bool, "overrideReason?": str, "typedYes?": str,
+    }),
+  }),
+  SendMessageResponse: obj({ outbox: ref("OutboxRecord"), deduplicated: bool }),
+  RewriteMessageRequest: obj({ threadId: str, text: str, "profileId?": str, "instruction?": str }),
+  RewriteMessageResponse: obj({
+    ok: bool, profileId: str, rewrittenText: str, usedLlm: bool, styleFindings: list(anyObject),
+  }),
+  ReactionRequest: obj({ emoji: str, "remove?": bool }),
+  EditMessageRequest: obj({ text: str }),
+  MessageMutationResponse: obj({ ok: bool, message: ref("Message") }),
+  SearchResponse: obj({
+    query: str, hits: list(obj({ message: ref("Message"), threadTitle: str, clientId: str, snippet: str })),
+  }),
+  DigestItem: obj({
+    hubThreadId: str, channel: str, subchannel: str, workspace: nullable("string"), account: nullable("string"),
+    target: str, label: str, sender: str, clientId: str, project: nullable("string"), ts: epochMs, text: str,
+    unreadCount: int, isGroup: bool, isMention: bool, category: oneOf(["direct", "group", "alert"]),
+    "decision?": orNull(ref("ThreadDecision")), needsReply: bool, money: bool, dnc: bool,
+  }),
+  Digest: obj({
+    generatedAt: epochMs, windowHours: num,
+    channels: {
+      type: "object",
+      additionalProperties: obj({
+        status: oneOf(["connected", "degraded", "error", "disconnected"]), lastSyncAt: nullable("integer"),
+        checked: int, stale: bool, error: nullable("string"), accounts: list(str),
+      }),
+    },
+    items: list(ref("DigestItem")), alerts: list(ref("DigestItem")), groups: list(ref("DigestItem")),
+    groupCount: int, skipped: obj({ automated: int, quiet_rooms: int }),
+  }),
+  DecisionFeedbackRequest: obj({
+    actualAction: oneOf(DECISION_ACTIONS), "note?": nullable("string"), "source?": str,
+    "snoozeUntil?": nullable("integer"), "applyToThread?": bool,
+  }),
+  DecisionFeedbackResponse: obj({
+    ok: { const: true }, decision: ref("ThreadDecision"), thread: ref("Thread"),
+    feedback: obj({
+      id: str, threadId: str, messageId: nullable("string"), predictedAction: nullable("string"),
+      actualAction: str, source: str, note: nullable("string"), createdAt: epochMs,
+    }),
+  }),
+  RecomputeDecisionsRequest: obj({
+    "channel?": str, "limit?": int, "onlyUnscored?": bool, "runModel?": bool, "includeNoise?": bool,
+  }),
+  RecomputeDecisionsResponse: obj({
+    ok: { const: true }, evaluated: int, modelScored: int, deterministicOnly: int, errors: int, byAction: counts,
+  }),
+  DecisionStats: obj({
+    ok: { const: true }, totalDecisions: int, byAction: counts, byTier: counts, feedbackCount: int,
+    feedbackOverrides: int, agreementRate: nullable("number"),
+  }),
+  SyncRequest: obj({ "channel?": str }),
+  SyncResponse: obj({
+    ok: { const: true }, ingested: counts,
+    "timedOut?": { ...list(str), description: "Slow channels whose sync continues in the background." },
+  }),
+  BackfillRequest: obj({
+    "channels?": list(str), "humanOnly?": bool, "maxThreads?": int, "maxPagesPerThread?": int, "pageSize?": int,
+    "concurrency?": int, "accountIds?": list(str), "query?": str,
+  }),
+  BackfillResponse: obj({
+    ok: { const: true },
+    results: list(obj({
+      channel: str, ingested: int, threadsProcessed: int, threadsSkipped: int, durationMs: num,
+      error: nullable("string"),
+    })),
+  }),
+  ContactIdentity: obj({
+    channel: str, handle: str, "accountId?": nullable("string"), "displayName?": nullable("string"),
+  }),
+  Contact: obj({
+    id: str, displayName: str, "clientId?": nullable("string"), "clientIds?": list(str),
+    "role?": orNull(oneOf(CONTACT_ROLES)), "roleTitle?": nullable("string"), doNotContact: bool, vipHold: bool,
+    identities: list(ref("ContactIdentity")), updatedAt: epochMs,
+  }),
+  UpsertContactRequest: obj({
+    "id?": str, displayName: str, "clientId?": nullable("string"), "clientIds?": list(str),
+    "role?": orNull(oneOf(CONTACT_ROLES)), "roleTitle?": nullable("string"), "doNotContact?": bool,
+    "vipHold?": bool, identities: list(ref("ContactIdentity")),
+  }),
+  UpsertClientRequest: obj({
+    id: str, name: str, "slug?": nullable("string"), "repoPath?": nullable("string"), rules: list(anyObject),
+  }),
+  OrganizeRequest: obj({
+    "force?": bool, "selfHandles?": list(str), "mutedHandles?": list(str),
+    "clients?": list(ref("UpsertClientRequest")), "contacts?": list(ref("UpsertContactRequest")),
+  }),
+  OrganizeResponse: obj({
+    ok: { const: true }, threadsProcessed: int, clientsUpdated: int, titlesUpdated: int, noiseMarked: int,
+    noiseCleared: int, labelsUpdated: int, byClient: counts, byNoiseKind: counts,
+  }),
+  ProfileList: obj({
+    profiles: list(obj({
+      id: str, name: str, "description?": str, channels: list(str), "isDefault?": bool, "hasRewriter?": bool,
+    })),
+  }),
+  AttachmentUploadRequest: obj({
+    bytesBase64: { type: "string", contentEncoding: "base64" }, "name?": str, "mime?": str, "messageId?": str,
+  }),
+  Webhook: obj({
+    id: str, url: { type: "string", format: "uri" }, events: webhookEvents, enabled: bool,
+    description: nullable("string"), hasSecret: bool, createdAt: epochMs, updatedAt: epochMs,
+  }),
+  CreateWebhookRequest: obj({
+    url: { type: "string", format: "uri" }, "events?": { ...webhookEvents, minItems: 1, default: ["*"] },
+    "secret?": { type: "string", minLength: 8, maxLength: 512, description: "Generated when omitted." },
+    "enabled?": { type: "boolean", default: true }, "description?": nullable("string"),
+  }),
+  UpdateWebhookRequest: obj({
+    "url?": { type: "string", format: "uri" }, "events?": { ...webhookEvents, minItems: 1 },
+    "secret?": { type: "string", minLength: 8, maxLength: 512 }, "enabled?": bool,
+    "description?": nullable("string"),
+  }),
+  WebhookDelivery: obj({
+    id: str, webhookId: str, eventType: oneOf([...WEBHOOK_EVENT_TYPES, "webhook.test"]),
+    statusCode: nullable("integer"), ok: bool, attempts: int, error: nullable("string"), deliveredAt: epochMs,
+    durationMs: int,
+  }),
+  WebhookPayload: obj({
+    id: str, type: oneOf([...WEBHOOK_EVENT_TYPES, "webhook.test"]), timestamp: epochMs, data: anyObject,
+  }),
+  HubEvent: obj({
+    seq: int, ts: epochMs,
+    kind: oneOf([
+      "hello", "heartbeat", "message.created", "message.updated", "thread.updated", "outbox.updated",
+      "channel.health", "decision.updated",
+    ]),
+  }),
+  JsonRpcMessage: obj({
+    jsonrpc: { const: "2.0" }, "id?": { type: ["string", "number", "null"] }, "method?": str, "params?": anyObject,
+    "result?": {}, "error?": obj({ code: int, message: str, "data?": {} }),
+  }),
+};
+
+const ok = obj({ ok: { const: true } });
+const json = (schema: Schema): Schema => ({ "application/json": { schema } });
+const body = (schema: Schema, required = true): Schema => ({ required, content: json(schema) });
+const query = (name: string, schema: Schema, required = false): Schema => ({ name, in: "query", required, schema });
+const header = (name: string, description: string): Schema => ({ name, in: "header", description, schema: str });
+const failure = (description: string): Schema => ({ description, content: json(ref("Error")) });
+
+interface OperationOptions {
+  readonly params?: readonly Schema[];
+  readonly body?: Schema;
+  readonly status?: number;
+  readonly description?: string;
+  readonly responses?: Readonly<Record<string, Schema>>;
+  readonly security?: readonly Schema[];
+}
+
+type Operation = readonly [
+  method: string, path: string, operationId: string, tag: string, summary: string, response: Schema | null,
+  options?: OperationOptions,
+];
+
+const EDGE: OperationOptions = { security: [{ edgeToken: [] }] };
+const batchOf = (schema: Schema): Schema => ({ oneOf: [schema, { type: "array", items: schema, minItems: 1 }] });
+const MCP: OperationOptions = {
+  description:
+    "Stateless MCP Streamable HTTP transport. Supports initialize, ping, tools/list, tools/call, resources/list " +
+    "and resources/read. Notifications return 202.",
+  body: body(batchOf(ref("JsonRpcMessage"))),
+  responses: {
+    202: { description: "Notification accepted." }, 403: { description: "Cross-origin request." },
+    415: { description: "Content-Type is not application/json." },
+  },
+};
+
+const OPERATIONS: readonly Operation[] = [
+  ["get", "/api/health", "getHealth", "System", "Hub and channel health", ref("Health")],
+  ["get", "/api/openapi.json", "getOpenApi", "System", "This document", anyObject],
+  ["get", "/api/events", "streamEvents", "Events", "Live event stream (Server-Sent Events)", null, {
+    params: [
+      query("since", int), header("Last-Event-ID", "Resume after this sequence number when since is not set."),
+    ],
+    responses: {
+      200: {
+        description: "Each data line holds one HubEvent.",
+        content: { "text/event-stream": { schema: ref("HubEvent") } },
+      },
+    },
+  }],
+  ["get", "/api/threads", "listThreads", "Threads", "List inbox threads", ref("ThreadList"), {
+    params: [
+      query("channel", str), query("clientId", str), query("needsReply", bool), query("unreadOnly", bool),
+      query("includeSnoozed", bool), query("excludeNoise", bool), query("cursor", str), query("limit", int),
+    ],
+  }],
+  ["patch", "/api/threads/{threadId}", "updateThread", "Threads", "Update thread state", ref("ThreadResponse"), {
+    body: body(ref("UpdateThreadRequest")),
+  }],
+  ["get", "/api/threads/{threadId}/messages", "getThreadMessages", "Threads", "Read a thread", ref("ThreadMessages"), {
+    params: [query("limit", int), query("before", str)],
+  }],
+  ["post", "/api/threads/{threadId}/read", "markThreadRead", "Threads", "Mark a thread as read", ref("ThreadResponse")],
+  ["post", "/api/threads/{threadId}/actions", "performThreadAction", "Threads", "Apply a mailbox action",
+    ref("ThreadActionResponse"), { body: body(ref("ThreadActionRequest")) }],
+  ["post", "/api/messages/prepare", "prepareMessage", "Messages", "Check a draft against the outbound policy",
+    ref("PrepareMessageResponse"), {
+      description: "Never sends. Returns the draftId and textHash that send requires.",
+      body: body(ref("PrepareMessageRequest")),
+    }],
+  ["post", "/api/messages/send", "sendMessage", "Messages", "Send a prepared draft", ref("SendMessageResponse"), {
+    description: "Fails closed: the policy runs again, and the textHash must match the prepared draft.",
+    body: body(ref("SendMessageRequest")),
+    responses: {
+      403: failure("Denied by the outbound policy."),
+      409: failure("Hash mismatch, reused request ID or consumed draft."), 410: failure("Draft expired."),
+    },
+  }],
+  ["post", "/api/messages/rewrite", "rewriteMessage", "Messages", "Rewrite a draft without sending",
+    ref("RewriteMessageResponse"), { body: body(ref("RewriteMessageRequest")) }],
+  ["post", "/api/messages/{messageId}/reactions", "reactToMessage", "Messages", "Add or remove a reaction",
+    ref("MessageMutationResponse"), { body: body(ref("ReactionRequest")) }],
+  ["patch", "/api/messages/{messageId}", "editMessage", "Messages", "Edit a sent message",
+    ref("MessageMutationResponse"), { body: body(ref("EditMessageRequest")) }],
+  ["delete", "/api/messages/{messageId}", "deleteMessage", "Messages", "Delete a sent message",
+    ref("MessageMutationResponse")],
+  ["get", "/api/profiles", "listProfiles", "Messages", "List writing profiles", ref("ProfileList")],
+  ["get", "/api/search", "search", "Search", "Full-text message search", ref("SearchResponse"), {
+    params: [query("q", str, true), query("channel", str), query("clientId", str), query("limit", int)],
+  }],
+  ["get", "/api/digest", "getDigest", "Search", "Conversations that need attention", ref("Digest"), {
+    params: [
+      query("hours", num), query("since", epochMs), query("limit", int),
+      query("channels", { type: "string", description: "Comma-separated channel ids." }),
+      query("includeGroups", bool), query("includeAnswered", bool),
+    ],
+  }],
+  ["post", "/api/threads/{threadId}/decision/feedback", "submitDecisionFeedback", "Decisions",
+    "Record the correct triage action", ref("DecisionFeedbackResponse"),
+    { body: body(ref("DecisionFeedbackRequest")) }],
+  ["post", "/api/decisions/recompute", "recomputeDecisions", "Decisions", "Re-run triage decisions",
+    ref("RecomputeDecisionsResponse"), { body: body(ref("RecomputeDecisionsRequest"), false) }],
+  ["get", "/api/decisions/stats", "getDecisionStats", "Decisions", "Triage statistics", ref("DecisionStats")],
+  ["post", "/api/sync", "syncNow", "Sync", "Fetch new messages now", ref("SyncResponse"), {
+    body: body(ref("SyncRequest"), false),
+  }],
+  ["post", "/api/backfill", "backfill", "Sync", "Import message history", ref("BackfillResponse"), {
+    body: body(ref("BackfillRequest"), false),
+  }],
+  ["get", "/api/contacts", "listContacts", "Contacts", "List contacts", obj({ contacts: list(ref("Contact")) })],
+  ["post", "/api/contacts", "upsertContacts", "Contacts", "Create or update one or many contacts", ok, {
+    body: body({ oneOf: [ref("UpsertContactRequest"), obj({ contacts: list(ref("UpsertContactRequest")) })] }),
+  }],
+  ["post", "/api/clients", "upsertClients", "Contacts", "Create or update one or many client routes", ok, {
+    body: body({ oneOf: [ref("UpsertClientRequest"), obj({ clients: list(ref("UpsertClientRequest")) })] }),
+  }],
+  ["post", "/api/organize", "organize", "Contacts", "Re-route and re-label stored threads", ref("OrganizeResponse"), {
+    body: body(ref("OrganizeRequest"), false),
+  }],
+  ["post", "/api/attachments", "uploadAttachment", "Attachments", "Upload an attachment",
+    obj({ attachment: ref("Attachment") }), {
+      status: 201,
+      params: [
+        query("name", str), query("messageId", str),
+        header("X-Attachment-Name", "File name for a raw upload."), header("X-Message-Id", "Message to attach to."),
+      ],
+      body: {
+        required: true,
+        content: { ...json(ref("AttachmentUploadRequest")), "application/octet-stream": { schema: {} } },
+      },
+      responses: { 413: failure("Attachment is too large.") },
+    }],
+  ["get", "/api/attachments/{attachmentId}", "downloadAttachment", "Attachments", "Download an attachment", null, {
+    params: [header("Range", "One bytes range.")],
+    responses: {
+      200: { description: "The file.", content: { "application/octet-stream": { schema: {} } } },
+      206: { description: "Requested range.", content: { "application/octet-stream": { schema: {} } } },
+      416: { description: "Range is not satisfiable." },
+    },
+  }],
+  ["get", "/api/webhooks", "listWebhooks", "Webhooks", "List outbound webhooks",
+    obj({ webhooks: list(ref("Webhook")) })],
+  ["post", "/api/webhooks", "createWebhook", "Webhooks", "Create an outbound webhook",
+    obj({ webhook: ref("Webhook"), secret: { type: "string", description: "Signing secret, shown only once." } }),
+    { status: 201, body: body(ref("CreateWebhookRequest")) }],
+  ["patch", "/api/webhooks/{webhookId}", "updateWebhook", "Webhooks", "Update an outbound webhook",
+    obj({ webhook: ref("Webhook") }), { body: body(ref("UpdateWebhookRequest")) }],
+  ["delete", "/api/webhooks/{webhookId}", "deleteWebhook", "Webhooks", "Delete an outbound webhook",
+    obj({ ok: { const: true }, id: str })],
+  ["post", "/api/webhooks/{webhookId}/test", "testWebhook", "Webhooks", "Send a signed webhook.test event",
+    obj({ ok: bool, delivery: ref("WebhookDelivery") })],
+  ["get", "/api/webhooks/{webhookId}/deliveries", "listWebhookDeliveries", "Webhooks", "Recent deliveries",
+    obj({ deliveries: list(ref("WebhookDelivery")) }),
+    { params: [query("limit", { type: "integer", minimum: 1, maximum: 200, default: 50 })] }],
+  ["post", "/api/webhooks/{webhookId}", "receiveChannelWebhook", "Inbound", "Push events into a channel",
+    obj({ ok: { const: true }, ingested: int }), {
+      description: "Inbound only. Here the path value is the channel id, not an outbound webhook ID.",
+      body: body({}), security: [{ inboundWebhookSecret: [] }],
+    }],
+  ["post", "/api/mcp", "mcp", "MCP", "MCP over Streamable HTTP", batchOf(ref("JsonRpcMessage")), MCP],
+  ["post", "/mcp", "mcpAlias", "MCP", "MCP over Streamable HTTP (alias)", batchOf(ref("JsonRpcMessage")), MCP],
+  ["get", "/api/auth/google/status", "googleAuthStatus", "Auth", "List Google OAuth presets and connected accounts", anyObject],
+  ["post", "/api/auth/google/start", "googleAuthStart", "Auth", "Start a Google OAuth PKCE sign-in flow", anyObject, { body: body(anyObject) }],
+  ["get", "/api/auth/google/callback", "googleAuthCallback", "Auth", "Handle Google OAuth browser callback", null, {
+    security: [],
+    params: [query("code", str), query("state", str), query("error", str)],
+    responses: { 200: { description: "HTML completion page." } },
+  }],
+  ["delete", "/api/auth/google/accounts/{email}", "googleAuthDisconnect", "Auth", "Disconnect a managed Google account", ok],
+  ["get", "/api/channels/catalog", "channelCatalog", "Channels", "List modular channel adapters and setup status", anyObject],
+  ["post", "/api/edge/inbound", "edgeInbound", "Edge", "Push events from an edge worker",
+    obj({ ok: { const: true }, ingested: int }), { ...EDGE, body: body(anyObject) }],
+  ["post", "/api/edge/pull", "edgePull", "Edge", "Claim queued outbound messages",
+    obj({ items: list(anyObject) }), { ...EDGE, body: body(anyObject) }],
+  ["post", "/api/edge/ack", "edgeAck", "Edge", "Report an outbound result",
+    obj({ outbox: ref("OutboxRecord") }), { ...EDGE, body: body(anyObject) }],
+  ["post", "/api/edge/contacts", "edgeContacts", "Edge", "Sync contacts from an edge worker", ok,
+    { ...EDGE, body: body(anyObject) }],
+];
+
+function buildPaths(): OpenApiDocument["paths"] {
+  const paths: Record<string, Record<string, unknown>> = {};
+  for (const [method, path, operationId, tag, summary, response, options = {}] of OPERATIONS) {
+    const pathParams = [...path.matchAll(/\{(\w+)\}/g)]
+      .map((match) => ({ name: match[1], in: "path", required: true, schema: str }));
+    const parameters = [...pathParams, ...options.params ?? []];
+    (paths[path] ??= {})[method] = {
+      operationId, summary, tags: [tag],
+      ...(options.description && { description: options.description }),
+      ...(options.security && { security: options.security }),
+      ...(parameters.length > 0 && { parameters }),
+      ...(options.body && { requestBody: options.body }),
+      responses: {
+        ...(response && { [options.status ?? 200]: { description: "Success", content: json(response) } }),
+        ...(options.body && { 400: failure("Invalid request.") }),
+        401: failure("Missing or invalid credentials."),
+        ...(pathParams.length > 0 && { 404: failure("Not found.") }),
+        ...options.responses,
+      },
+    };
+  }
+  return paths;
+}
+
+export function buildOpenApiDocument(version: string): OpenApiDocument {
+  return {
+    openapi: "3.1.0",
+    info: {
+      title: "Comms Hub API",
+      version,
+      description: "One API for every connected channel. Outbound messages always go through prepare, then send.",
+    },
+    jsonSchemaDialect: "https://json-schema.org/draft/2020-12/schema",
+    servers: [{ url: "/" }],
+    security: [{ bearerAuth: [] }, { cloudflareAccess: [] }, { tailscaleLogin: [] }],
+    paths: buildPaths(),
+    webhooks: {
+      event: {
+        post: {
+          operationId: "onWebhookEvent",
+          summary: "Event delivered to your webhook URL",
+          description:
+            "Verify X-Comms-Hub-Signature-256 as sha256= plus the hex HMAC-SHA256 of the raw body, keyed with the " +
+            "signing secret. The body repeats the delivery ID and timestamp, so the signature covers both. Network " +
+            "errors and 5xx responses are retried, up to 3 attempts with the same delivery ID.",
+          security: [],
+          parameters: [
+            header("X-Comms-Hub-Signature-256", "sha256=<hex>"), header("X-Comms-Hub-Event", "Event type."),
+            header("X-Comms-Hub-Delivery", "Delivery ID."),
+            header("X-Comms-Hub-Timestamp", "Event time in epoch milliseconds."),
+          ],
+          requestBody: body(ref("WebhookPayload")),
+          responses: { "2XX": { description: "Accepted." } },
+        },
+      },
+    },
+    components: {
+      securitySchemes: {
+        bearerAuth: { type: "http", scheme: "bearer" },
+        cloudflareAccess: { type: "apiKey", in: "header", name: "Cf-Access-Jwt-Assertion" },
+        tailscaleLogin: { type: "apiKey", in: "header", name: "Tailscale-User-Login" },
+        edgeToken: { type: "apiKey", in: "header", name: "X-Comms-Edge-Token" },
+        inboundWebhookSecret: { type: "apiKey", in: "header", name: "X-Comms-Webhook-Secret" },
+      },
+      schemas: SCHEMAS,
+    },
+  };
+}

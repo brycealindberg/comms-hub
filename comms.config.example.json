@@ -1,0 +1,138 @@
+{
+  "_readme": [
+    "Copy to comms.config.json. Secrets never go in this file: the *Env keys name environment variables.",
+    "Modular channels: each entry under channels is off until enabled is true. Sends need allowSends, group sends also allowGroupSends.",
+    "Sync speed: pollIntervalMs is per channel. Lower is fresher and makes more upstream requests.",
+    "Auth: bearerTokenEnv guards the API, webhookSecretEnv guards inbound POST /api/webhooks/:channel, edgeTokenEnv guards edge workers.",
+    "Outbound webhooks are added at runtime through the dashboard or POST /api/webhooks. See docs/integrations.md."
+  ],
+  "ownerNames": ["Alex"],
+  "mentionHandles": ["alex"],
+  "server": {
+    "host": "127.0.0.1",
+    "port": 4740,
+    "dbPath": "./data/comms-hub.sqlite",
+    "mediaDir": "./data/media"
+  },
+  "auth": {
+    "bearerTokenEnv": "COMMS_HUB_TOKEN",
+    "webhookSecretEnv": "COMMS_HUB_WEBHOOK_SECRET",
+    "edgeTokenEnv": "COMMS_HUB_EDGE_TOKEN",
+    "tailscaleAllowedLogins": [],
+    "cloudflareAccess": {
+      "enabled": false,
+      "teamDomain": "",
+      "audience": ""
+    }
+  },
+  "policy": {
+    "mode": "enforce",
+    "duplicateWindowSeconds": 86400,
+    "duplicateShortWindowSeconds": 600,
+    "duplicateShortMaxChars": 15,
+    "maxWords": 160,
+    "doNotContact": [],
+    "neverTellTerms": [],
+    "quietHours": {
+      "enabled": false,
+      "timezone": "UTC",
+      "startHour": 22,
+      "endHour": 7
+    }
+  },
+  "webhooks": {
+    "allowPrivateUrls": false
+  },
+  "media": {
+    "maxAttachmentBytes": 26214400,
+    "whisperUrl": "",
+    "ttsUrl": ""
+  },
+  "voice": {
+    "tts": {
+      "provider": "none",
+      "ttsUrl": "",
+      "apiKeyEnv": "COMMS_TTS_KEY",
+      "voiceIdEnv": "COMMS_VOICE_ID"
+    },
+    "stt": {
+      "provider": "none",
+      "whisperUrl": "",
+      "apiKeyEnv": "COMMS_STT_KEY"
+    },
+    "presets": []
+  },
+  "style": {
+    "profilesDir": "~/.config/comms-hub/profiles",
+    "defaultProfileId": "off",
+    "rewriter": {
+      "provider": "none",
+      "apiKeyEnv": "COMMS_REWRITER_KEY"
+    }
+  },
+  "clients": [
+    {
+      "id": "unsorted",
+      "name": "Unsorted",
+      "rules": []
+    }
+  ],
+  "channels": {
+    "whatsapp": {
+      "enabled": false,
+      "allowSends": false,
+      "allowGroupSends": false,
+      "shimBaseUrl": "http://127.0.0.1:3100",
+      "apiKeyEnv": "WA_SHIM_API_KEY",
+      "pollIntervalMs": 5000,
+      "mode": "wa-shim",
+      "homeserverUrl": "https://matrix.example.com",
+      "accessTokenEnv": "WHATSAPP_MATRIX_TOKEN",
+      "managementRoomEnv": "WHATSAPP_MATRIX_ROOM",
+      "botEnv": "WHATSAPP_MATRIX_BOT",
+      "selfUsersEnv": "WHATSAPP_MATRIX_SELF_USERS"
+    },
+    "slack": {
+      "enabled": false,
+      "allowSends": false,
+      "bridgeBaseUrl": "http://127.0.0.1:3200",
+      "apiKeyEnv": "SLACK_BRIDGE_API_KEY",
+      "pollIntervalMs": 5000
+    },
+    "gmail": {
+      "enabled": false,
+      "allowSends": false,
+      "accounts": [],
+      "pollIntervalMs": 15000
+    },
+    "upwork": {
+      "enabled": false,
+      "allowSends": false,
+      "bridgeCommand": "mcp-bridge",
+      "pollIntervalMs": 30000,
+      "mode": "native"
+    },
+    "imessage": {
+      "enabled": false,
+      "allowSends": false,
+      "hostAffinity": "mac",
+      "imsgBinary": "imsg",
+      "pollIntervalMs": 4000,
+      "backend": "edge-mac",
+      "baseUrl": "http://127.0.0.1:4745",
+      "tokenEnv": "IMESSAGE_RS_TOKEN"
+    },
+    "instagram": {
+      "enabled": false,
+      "mode": "matrix",
+      "homeserverUrl": "https://matrix.example.com",
+      "accessTokenEnv": "INSTAGRAM_MATRIX_TOKEN",
+      "managementRoomEnv": "INSTAGRAM_MATRIX_ROOM",
+      "userEnv": "INSTAGRAM_MATRIX_USER",
+      "botEnv": "INSTAGRAM_MATRIX_BOT",
+      "allowSends": false,
+      "allowGroupSends": false,
+      "pollIntervalMs": 30000
+    }
+  }
+}

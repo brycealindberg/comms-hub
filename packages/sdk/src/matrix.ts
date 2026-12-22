@@ -1,0 +1,778 @@
+import { readFile } from "node:fs/promises";
+import { request as httpsRequest } from "node:https";
+import { isIP } from "node:net";
+import type {
+  AdapterDisplayMeta, AdapterHealth, AdapterManifest, AttachmentDownloadResult, BackfillOptions, ChannelId, AdapterSendRequest,
+  AdapterSendResult, ChannelAdapter, CommsAttachment, CommsMessage, FullReadEnvelope, HistoryOptions, InboundEvent, InboundThreadUpsert,
+} from "@comms-hub/contracts";
+import { MSGSCHEMA_VERSION } from "@comms-hub/contracts";
+import { createHealthSnapshot } from "./helpers.ts";
+
+export interface MatrixOptions {
+  homeserverUrl: string;
+  homeserverAddress?: string;
+  accessToken: string;
+  managementRoom: string;
+  user?: string;
+  bot?: string;
+  selfUsers?: string[];
+  allowSends?: boolean;
+  allowGroupSends?: boolean;
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+  /** Human label for the channel. Defaults to the built-in name or the channel id. */
+  displayName?: string;
+  /** Bridge protocol id in `m.bridge` state events. Defaults to the channel id. */
+  protocolId?: string;
+  /** Matrix user ids of bridge bots or ghost puppets to leave out of participants. */
+  botPattern?: RegExp | string;
+  displayMeta?: AdapterDisplayMeta;
+  /** How long `syncSince` may wait on the homeserver for new events. Defaults to 0 (return at once). */
+  syncTimeoutMs?: number;
+  /** Enable background Matrix `/sync` long-polling for near-instant message delivery. */
+  realtime?: boolean;
+}
+
+const REQUEST_TIMEOUT_MS = 30_000;
+const MEDIA_TIMEOUT_MS = 120_000;
+const MAX_MEDIA_BYTES = 100 * 1024 * 1024;
+const MEDIA_TYPES = new Set(["m.image", "m.audio", "m.video", "m.file"]);
+const MXC = /^mxc:\/\/((?:[A-Za-z0-9][A-Za-z0-9.-]*|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?)\/([A-Za-z0-9_-]+)$/;
+
+const BUILT_IN_NAMES: Readonly<Record<string, string>> = { whatsapp: "WhatsApp", instagram: "Instagram" };
+const BUILT_IN_BOTS = /^@(whatsappbot|instagrambot|metabot):/;
+
+function toPattern(raw: RegExp | string | undefined): RegExp | null {
+  if (raw === undefined || raw === "") return null;
+  // WARNING: Global and sticky flags make RegExp.test stateful.
+  return typeof raw === "string" ? new RegExp(raw) : new RegExp(raw.source, raw.flags.replace(/[gy]/g, ""));
+}
+
+interface Content {
+  name?: string;
+  displayname?: string;
+  membership?: string;
+  protocol?: { id?: string };
+  channel?: { id?: string; displayname?: string };
+  body?: string;
+  filename?: string;
+  url?: string;
+  info?: { mimetype?: string; size?: number; duration?: number };
+  "org.matrix.msc3245.voice"?: Record<string, never>;
+  "org.matrix.msc1767.audio"?: { duration?: number };
+  msgtype?: string;
+  status?: string;
+  error?: string;
+  message?: string;
+  reason?: string;
+  "m.mentions"?: { user_ids?: string[] };
+  "m.new_content"?: { msgtype: string; body: string };
+  "m.relates_to"?: { key?: string; rel_type?: string; event_id?: string; "m.in_reply_to"?: { event_id?: string } };
+}
+
+export interface MatrixEvent {
+  type: string;
+  sender: string;
+  event_id: string;
+  origin_server_ts: number;
+  state_key?: string;
+  content: Content;
+  redacts?: string;
+}
+
+interface RoomDelta {
+  state?: { events?: MatrixEvent[] };
+  timeline?: { events?: MatrixEvent[]; limited?: boolean };
+  unread_notifications?: { notification_count?: number };
+}
+
+interface SyncResponse {
+  next_batch: string;
+  rooms?: { join?: Record<string, RoomDelta>; leave?: Record<string, unknown> };
+}
+
+interface Portal {
+  protocol?: string;
+  jid?: string;
+  name?: string;
+  bridgeName?: string;
+  members: Map<string, string>;
+  unread: number;
+}
+
+type Bytes = Uint8Array<ArrayBuffer>;
+
+interface HttpInit {
+  method: string;
+  headers: Record<string, string>;
+  body?: string | Bytes;
+  signal: AbortSignal;
+  maxBytes?: number;
+}
+
+interface OutboundMedia {
+  bytes: Bytes;
+  mime: string;
+  name: string;
+  voice: boolean;
+  durationMs?: number;
+}
+
+function isMedia(c: Content): c is Content & { url: string } {
+  return MEDIA_TYPES.has(c.msgtype ?? "") && typeof c.url === "string" && MXC.test(c.url);
+}
+
+function isMessage(e: MatrixEvent): boolean {
+  return e.type === "m.room.message" && e.content["m.relates_to"]?.rel_type !== "m.replace"
+    && (!!e.content.body || isMedia(e.content)) && !!e.event_id && Number.isFinite(e.origin_server_ts);
+}
+
+function messageType(mime: string): string {
+  const kind = mime.split("/")[0]!.toLowerCase();
+  return ["image", "video", "audio"].includes(kind) ? "m." + kind : "m.file";
+}
+
+async function loadMedia(req: AdapterSendRequest): Promise<OutboundMedia[]> {
+  const voice = !!req.voiceNote || req.kind === "voice";
+  const media: OutboundMedia[] = [];
+  if (voice && req.audioBytes) {
+    media.push({
+      bytes: Uint8Array.from(req.audioBytes), mime: req.audioMimeType?.trim() || "audio/ogg; codecs=opus",
+      name: "voice-note.ogg", voice, durationMs: req.durationMs,
+    });
+  }
+  for (const att of req.attachments ?? []) {
+    if (!att.bytesBase64 && !att.localPath) throw new Error("Attachment has no content");
+    const isVoice = voice && !media.length;
+    media.push({
+      bytes: Uint8Array.from(att.bytesBase64 ? Buffer.from(att.bytesBase64, "base64") : await readFile(att.localPath!)),
+      mime: att.mime || "application/octet-stream", name: att.name || "file",
+      voice: isVoice, ...(isVoice && { durationMs: req.durationMs }),
+    });
+  }
+  if (media.some(m => !m.bytes.byteLength) || (voice && messageType(media[0]?.mime ?? "") !== "m.audio")) {
+    throw new Error("Invalid attachment content");
+  }
+  return media;
+}
+
+async function readLimited(response: Response, maxBytes: number): Promise<Bytes> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of response.body ?? []) {
+    size += chunk.byteLength;
+    if (size > maxBytes) throw new Error("Matrix media is too large");
+    chunks.push(chunk);
+  }
+  return Uint8Array.from(Buffer.concat(chunks));
+}
+
+function roomPath(id: string): string {
+  return "/rooms/" + encodeURIComponent(id);
+}
+
+function matrixHttps(url: string, address: string, init: HttpInit): Promise<Response> {
+  const family = isIP(address);
+  if (!family || new URL(url).protocol !== "https:") throw new Error("Invalid Matrix HTTPS address");
+  const { method, headers, body, signal, maxBytes = Infinity } = init;
+  return new Promise((resolve, reject) => {
+    const request = httpsRequest(url, {
+      method, headers, family, signal,
+      lookup: (_host, _opts, done) => done(null, address, family),
+    }, response => {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      response.on("data", (chunk: Buffer) => {
+        size += chunk.byteLength;
+        if (size > maxBytes) response.destroy(new Error("Matrix media is too large"));
+        else chunks.push(chunk);
+      });
+      response.on("error", reject);
+      response.on("end", () => {
+        const status = response.statusCode ?? 502;
+        const bytes = [204, 205, 304].includes(status) ? null : Buffer.concat(chunks);
+        const type = response.headers["content-type"];
+        resolve(new Response(bytes, { status, headers: type ? { "Content-Type": type } : {} }));
+      });
+    });
+    request.on("error", reject);
+    request.end(body);
+  });
+}
+
+export class MatrixAdapter implements ChannelAdapter {
+  readonly manifest: AdapterManifest;
+  protected readonly options: MatrixOptions;
+  protected readonly now: () => number;
+  protected readonly self = new Set<string>();
+  private readonly rooms = new Map<string, Portal>();
+  private nextBatch?: string;
+  private lastSyncAt: number | null = null;
+  private error: string | null = null;
+  private managementJoined = false;
+  private botPresent = false;
+  private sending = false;
+  private readonly protocolId: string;
+  private readonly botPattern: RegExp | null;
+
+  constructor(channel: ChannelId, opts: MatrixOptions) {
+    this.options = opts;
+    this.now = opts.now ?? Date.now;
+    this.protocolId = opts.protocolId?.trim() || channel;
+    this.botPattern = toPattern(opts.botPattern);
+    for (const id of opts.selfUsers ?? []) if (id) this.self.add(id);
+    this.manifest = {
+      id: channel, displayName: opts.displayName?.trim() || BUILT_IN_NAMES[channel] || channel,
+      hostAffinity: "cloud", version: "0.1.0", transport: "matrix-bridge",
+      ...(opts.displayMeta && { displayMeta: opts.displayMeta }),
+      capabilities: {
+        reply: true, react: true, edit: true, delete: true, markRead: false,
+        attachments: true, voiceNotes: true, subject: false, threads: true,
+        realtime: !!opts.realtime, groupSend: !!opts.allowGroupSends,
+      },
+    };
+  }
+
+  private async fetchMatrix(path: string, init: {
+    method: string; contentType?: string; body?: string | Bytes; timeoutMs?: number; signal?: AbortSignal; maxBytes?: number;
+  }): Promise<Response> {
+    const { homeserverUrl, homeserverAddress, accessToken, fetchImpl = fetch } = this.options;
+    if (!accessToken || !homeserverUrl) throw new Error("Missing Matrix configuration");
+    const url = homeserverUrl.replace(/\/+$/, "") + "/_matrix" + path;
+    const { method, contentType, body, maxBytes } = init;
+    const headers: Record<string, string> = {
+      Authorization: "Bearer " + accessToken, ...(contentType && { "Content-Type": contentType }),
+    };
+    const timeout = AbortSignal.timeout(init.timeoutMs ?? REQUEST_TIMEOUT_MS);
+    const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+    return homeserverAddress ? matrixHttps(url, homeserverAddress, { method, headers, body, signal, maxBytes }) :
+      fetchImpl(url, { method, headers, redirect: "error", signal, body });
+  }
+
+  private async request<T>(path: string, body?: Content, wait?: { timeoutMs: number; signal?: AbortSignal }): Promise<T> {
+    const result = await this.fetchMatrix("/client/v3" + path, {
+      method: body ? "PUT" : "GET", contentType: "application/json", body: body && JSON.stringify(body), ...wait,
+    });
+    if (!result.ok) {
+      if (body) this.checkRestriction(await result.text(), result.status);
+      throw new Error("Matrix HTTP " + result.status);
+    }
+    try {
+      return await result.json() as T;
+    } catch {
+      throw new Error("Invalid Matrix response");
+    }
+  }
+
+  private async uploadMedia(media: OutboundMedia): Promise<string> {
+    const result = await this.fetchMatrix("/media/v3/upload?filename=" + encodeURIComponent(media.name), {
+      method: "POST", contentType: media.mime, body: media.bytes, timeoutMs: MEDIA_TIMEOUT_MS,
+    });
+    if (!result.ok) throw new Error("Matrix HTTP " + result.status);
+    const { content_uri: uri } = await result.json() as { content_uri?: string };
+    if (!uri || !MXC.test(uri)) throw new Error("Invalid Matrix media receipt");
+    return uri;
+  }
+
+  async downloadAttachment(
+    attachment: Pick<CommsAttachment, "id" | "externalId" | "name" | "mime">,
+    _accountId?: string,
+  ): Promise<AttachmentDownloadResult> {
+    const match = MXC.exec(attachment.externalId ?? attachment.id);
+    if (!match) throw new Error("Invalid Matrix media URI");
+    const path = `/${encodeURIComponent(match[1]!)}/${match[2]!}`;
+    const init = { method: "GET", timeoutMs: MEDIA_TIMEOUT_MS, maxBytes: MAX_MEDIA_BYTES };
+    let result = await this.fetchMatrix("/client/v1/media/download" + path, init);
+    if (result.status === 404) {
+      await result.body?.cancel();
+      result = await this.fetchMatrix("/media/v3/download" + path, init);
+    }
+    if (!result.ok) throw new Error("Matrix HTTP " + result.status);
+    const type = result.headers.get("content-type");
+    return {
+      bytes: await readLimited(result, MAX_MEDIA_BYTES),
+      mime: !type || type.startsWith("application/octet-stream") ? attachment.mime || "application/octet-stream" : type,
+      name: attachment.name || match[2]!,
+    };
+  }
+
+  protected checkRestriction(_reason: string, _status?: number): void {}
+  protected async beforeSend(): Promise<void> {}
+  protected observe(_event: MatrixEvent): void {}
+
+  protected messages(id: string, limit: number, before?: string | null) {
+    const params = new URLSearchParams({ dir: "b", limit: String(limit) });
+    if (before) params.set("from", before);
+    return this.request<{ chunk: MatrixEvent[]; end?: string }>(roomPath(id) + "/messages?" + params);
+  }
+
+  protected async putMessage(id: string, transaction: string, content: Content) {
+    const result = await this.request<{ event_id?: string }>(
+      roomPath(id) + "/send/m.room.message/" + encodeURIComponent(transaction), content);
+    if (!result.event_id) throw new Error("No Matrix receipt");
+    return result.event_id;
+  }
+
+  private updateRoom(id: string, delta: RoomDelta): Portal | undefined {
+    const room: Portal = this.rooms.get(id) ?? { members: new Map(), unread: 0 };
+    for (const e of [...delta.state?.events ?? [], ...delta.timeline?.events ?? []]) {
+      const c = e.content;
+      if (e.type === "m.bridge" || e.type === "uk.half-shot.bridge") {
+        room.protocol = c.protocol?.id;
+        room.jid = c.channel?.id;
+        room.bridgeName = c.channel?.displayname;
+      }
+      if (e.type === "m.room.name") room.name = c.name;
+      if (e.type === "m.room.member" && e.state_key) {
+        if (c.membership === "join") room.members.set(e.state_key, c.displayname || e.state_key);
+        else room.members.delete(e.state_key);
+      }
+    }
+    const match = room.protocol ? room.protocol === this.protocolId :
+      this.manifest.id === "whatsapp" && (/@(g\.us|s\.whatsapp\.net|lid|newsletter|broadcast)$/.test(room.jid ?? "")
+        || [...room.members.keys()].some(user => user.startsWith("@whatsapp_")));
+    if (!match) {
+      this.rooms.delete(id);
+      return;
+    }
+    room.unread = delta.unread_notifications?.notification_count ?? room.unread;
+    this.rooms.set(id, room);
+    return room;
+  }
+
+  private describe(id: string, room: Portal): InboundThreadUpsert {
+    const peers = [...room.members.keys()].filter(k => !this.self.has(k) && k !== this.options.bot
+      && !BUILT_IN_BOTS.test(k) && !this.botPattern?.test(k));
+    const direct = /@(s\.whatsapp\.net|lid)$/.test(room.jid ?? "");
+    const group = /@(g\.us|newsletter|broadcast)$/.test(room.jid ?? "");
+    const handles = new Set(peers);
+    if (room.jid) handles.add(room.jid);
+    if (room.jid?.endsWith("@s.whatsapp.net")) handles.add("+" + room.jid.split("@")[0]);
+    return {
+      externalId: id, accountId: "default",
+      title: room.name || room.bridgeName || peers.map(k => room.members.get(k)).join(", ") || room.jid || id,
+      isGroup: group || (!direct && peers.length > 1),
+      participantHandles: [...handles], unreadCount: room.unread,
+    };
+  }
+
+  private mapAttachments(e: MatrixEvent): CommsAttachment[] {
+    const c = e.content;
+    if (!isMedia(c)) return [];
+    const audio = c.msgtype === "m.audio";
+    const { mimetype, size } = c.info ?? {};
+    const mime = typeof mimetype === "string" && mimetype ? mimetype : audio ? "audio/ogg" : null;
+    return [{
+      id: `${this.manifest.id}:${e.event_id}:media`, externalId: c.url,
+      name: c.filename || c.body || null, mime, size: Number.isFinite(size) ? size! : null,
+      transcriptStatus: audio || mime?.startsWith("audio/") ? "pending" : "none",
+      ...(c["org.matrix.msc3245.voice"] && { isVoiceNote: true }),
+    }];
+  }
+
+  private mapMessage(e: MatrixEvent, room: Portal, thread: InboundThreadUpsert): CommsMessage {
+    const mine = this.self.has(e.sender);
+    const reply = e.content["m.relates_to"]?.["m.in_reply_to"]?.event_id;
+    const body = e.content.body ?? "";
+    return {
+      id: this.manifest.id + ":" + e.event_id, externalId: e.event_id,
+      channel: this.manifest.id, threadId: thread.externalId,
+      sender: mine ? "Me" : room.members.get(e.sender) || (thread.isGroup ? e.sender : thread.title),
+      senderId: e.sender, isFromMe: mine, ts: e.origin_server_ts,
+      text: reply ? body.replace(/^(?:>[^\n]*\n)+\n/, "") : body,
+      replyTo: reply ? { id: reply } : null,
+      edits: [], deleted: false, reactions: [], attachments: this.mapAttachments(e), truncated: false,
+      extra: {
+        isMention: e.content["m.mentions"]?.user_ids?.some(k => this.self.has(k)) ?? false,
+        isAlert: /@(newsletter|broadcast)$/.test(room.jid ?? ""),
+      },
+    };
+  }
+
+  async *syncSince(_cursor: string | null): AsyncIterable<InboundEvent> {
+    yield* this.trackedSync(this.options.syncTimeoutMs ?? 0);
+  }
+
+  /** Waits up to `timeoutMs` for new events. Call it in a loop for realtime delivery; aborting `signal` ends it quietly. */
+  async *syncLongPoll(timeoutMs = 30_000, signal?: AbortSignal): AsyncIterable<InboundEvent> {
+    if (!signal?.aborted) yield* this.trackedSync(timeoutMs, signal);
+  }
+
+  /** Starts a background `/sync` long-poll loop when `realtime: true` is configured. Returns a stop function. */
+  startRealtime(onEvents: (events: InboundEvent[]) => Promise<void>): () => void {
+    if (!this.options.realtime) return () => {};
+    const controller = new AbortController();
+    const timeoutMs = Math.max(1_000, this.options.syncTimeoutMs ?? 25_000);
+    const loop = async (): Promise<void> => {
+      let failures = 0;
+      while (!controller.signal.aborted) {
+        try {
+          const batch: InboundEvent[] = [];
+          for await (const ev of this.syncLongPoll(timeoutMs, controller.signal)) {
+            if (controller.signal.aborted) return;
+            batch.push(ev);
+          }
+          failures = 0;
+          if (batch.length > 0 && !controller.signal.aborted) {
+            await onEvents(batch);
+          }
+        } catch {
+          if (controller.signal.aborted) return;
+          failures += 1;
+          const backoffMs = Math.min(30_000, 1_000 * 2 ** Math.min(failures - 1, 5));
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, backoffMs);
+            timer.unref?.();
+            controller.signal.addEventListener("abort", () => {
+              clearTimeout(timer);
+              resolve();
+            }, { once: true });
+          });
+        }
+      }
+    };
+    void loop();
+    return () => {
+      controller.abort();
+    };
+  }
+
+  private async *trackedSync(timeoutMs: number, signal?: AbortSignal): AsyncIterable<InboundEvent> {
+    try {
+      yield* this.sync(timeoutMs, signal);
+    } catch (error) {
+      if (signal?.aborted) return;
+      this.error = "Matrix sync failed";
+      if (!this.nextBatch) this.rooms.clear();
+      throw error;
+    }
+  }
+
+  private async messagesWithRetry(
+    id: string,
+    limit: number,
+    before?: string | null,
+    maxRetries = 4,
+  ): Promise<{ chunk: MatrixEvent[]; end?: string }> {
+    let attempt = 0;
+    while (true) {
+      try {
+        return await this.messages(id, limit, before);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const retryable = /Matrix HTTP (429|5\d\d)/.test(msg) || /timeout|aborted|ECONNRESET/i.test(msg);
+        if (!retryable || attempt >= maxRetries) throw err;
+        attempt += 1;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(10_000, 400 * 2 ** (attempt - 1))));
+      }
+    }
+  }
+
+  async *backfill(opts: BackfillOptions = {}): AsyncIterable<InboundEvent> {
+    if (!this.rooms.size) {
+      for await (const ev of this.sync()) {
+        yield { ...ev, cursor: undefined };
+      }
+    }
+    const pageSize = Math.max(1, Math.min(100, Math.floor(opts.pageSize ?? 100)));
+    const maxPages = Math.max(1, Math.floor(opts.maxPagesPerThread ?? 200));
+    const maxRooms =
+      typeof opts.maxThreads === "number" && opts.maxThreads > 0
+        ? Math.floor(opts.maxThreads)
+        : this.rooms.size;
+
+    let threadsProcessed = 0;
+    let threadsSkipped = 0;
+    let messagesEmitted = 0;
+
+    for (const [id, room] of this.rooms.entries()) {
+      if (threadsProcessed >= maxRooms) break;
+      if (id === this.options.managementRoom) {
+        threadsSkipped += 1;
+        continue;
+      }
+      if (room.jid?.toLowerCase() === "status@broadcast") {
+        threadsSkipped += 1;
+        continue;
+      }
+
+      let from: string | undefined;
+      for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
+        const page = await this.messagesWithRetry(id, pageSize, from);
+        const chunk = Array.isArray(page.chunk) ? page.chunk : [];
+        if (chunk.length === 0) break;
+
+        for (const ev of this.events(id, room, [...chunk].reverse())) {
+          if (ev.kind === "message.upserted") messagesEmitted += 1;
+          yield { ...ev, cursor: undefined };
+        }
+
+        if (!page.end || page.end === from || chunk.length < pageSize) {
+          break;
+        }
+        from = page.end;
+      }
+
+      threadsProcessed += 1;
+      opts.onProgress?.({
+        channel: this.manifest.id,
+        threadsProcessed,
+        threadsSkipped,
+        messagesEmitted,
+        detail: room.name || room.jid || id,
+      });
+    }
+  }
+
+  private async *sync(timeoutMs = 0, signal?: AbortSignal): AsyncIterable<InboundEvent> {
+    if (!this.nextBatch) {
+      const me = await this.request<{ user_id: string }>("/account/whoami");
+      if (!me.user_id || (this.options.user && me.user_id !== this.options.user)) {
+        throw new Error("Matrix account mismatch");
+      }
+      this.self.add(me.user_id);
+    }
+    const wait = this.nextBatch ? Math.max(0, Math.floor(timeoutMs)) : 0;
+    const params = new URLSearchParams({
+      timeout: String(wait), set_presence: "offline",
+      filter: JSON.stringify({ presence: { not_types: ["*"] }, account_data: { not_types: ["*"] }, room: {
+        account_data: { not_types: ["*"] },
+        state: { types: ["m.room.name", "m.room.member", "m.bridge", "uk.half-shot.bridge"] },
+        timeline: { limit: 20 }, ephemeral: { types: [] },
+      } }),
+    });
+    if (this.nextBatch) params.set("since", this.nextBatch);
+    const data = await this.request<SyncResponse>("/sync?" + params, undefined, {
+      timeoutMs: REQUEST_TIMEOUT_MS + wait, signal,
+    });
+    if (!data.next_batch) throw new Error("Missing Matrix sync checkpoint");
+    const management = this.options.managementRoom;
+    for (const id of Object.keys(data.rooms?.leave ?? {})) {
+      this.rooms.delete(id);
+      if (id === management) this.managementJoined = this.botPresent = false;
+    }
+    const joined = data.rooms?.join ?? {};
+    if (joined[management]) {
+      this.managementJoined = true;
+      for (const e of [...joined[management].state?.events ?? [], ...joined[management].timeline?.events ?? []]) {
+        if (e.type === "m.room.member" && e.state_key === this.options.bot) this.botPresent = e.content.membership === "join";
+        if (e.sender === this.options.bot) this.observe(e);
+      }
+    }
+    const missing: { id: string; room: Portal; events: MatrixEvent[] }[] = [];
+    for (const [id, delta] of Object.entries(joined)) {
+      if (id === management) continue;
+      const fresh = !this.rooms.has(id);
+      const room = this.updateRoom(id, delta);
+      if (!room) continue;
+      const events = delta.timeline?.events ?? [];
+      for (const event of events) {
+        if (event.sender === this.options.bot) this.observe(event);
+      }
+      if ((fresh || delta.timeline?.limited) && !events.some(e => isMessage(e) && e.sender !== this.options.bot)) {
+        missing.push({ id, room, events });
+      } else {
+        yield* this.events(id, room, events);
+      }
+    }
+    for (let i = 0; i < missing.length; i += 6) {
+      const pages = await Promise.all(missing.slice(i, i + 6).map(async entry => {
+        const page = await this.messages(entry.id, 50);
+        return { ...entry, events: page.chunk.reverse() };
+      }));
+      for (const entry of pages) yield* this.events(entry.id, entry.room, entry.events);
+    }
+    this.nextBatch = data.next_batch;
+    this.lastSyncAt = this.now();
+    this.error = !this.rooms.size ? "No joined portals. Check bridge login" :
+      management && !this.managementJoined ? "Matrix management room unavailable" : null;
+  }
+
+  private *events(id: string, room: Portal, events: MatrixEvent[]): Iterable<InboundEvent> {
+    const thread = this.describe(id, room);
+    const common = { channel: this.manifest.id, accountId: thread.accountId };
+    let emitted = false;
+    for (const e of events) {
+      if (e.type === "m.room.redaction" && e.redacts) {
+        yield { kind: "message.deleted", ...common, externalThreadId: id, externalMessageId: e.redacts };
+      }
+      if (!isMessage(e) || e.sender === this.options.bot) continue;
+      const { id: _id, threadId: _thread, ...message } = this.mapMessage(e, room, thread);
+      yield { kind: "message.upserted", ...common, thread, message };
+      emitted = true;
+    }
+    if (!emitted) yield { kind: "thread.read", ...common, externalThreadId: id, unreadCount: room.unread };
+  }
+
+  async health(): Promise<AdapterHealth> {
+    return createHealthSnapshot(this.manifest, {
+      allowSends: !!this.options.allowSends, allowGroupSends: !!this.options.allowGroupSends,
+      status: this.error || !this.lastSyncAt ? "degraded" : "connected",
+      lastSyncAt: this.lastSyncAt, lastError: this.error, details: { portals: this.rooms.size },
+    });
+  }
+
+  async fetchThreadHistory(id: string, opts: HistoryOptions = {}): Promise<FullReadEnvelope> {
+    const room = this.rooms.get(id);
+    if (!room) throw new Error("Unknown Matrix portal");
+    const thread = this.describe(id, room);
+    const page = await this.messages(id, Math.min(500, opts.limit ?? 50), opts.before);
+    const reactions = new Map<string, CommsMessage["reactions"]>();
+    const redacted = new Set(page.chunk.filter(e => e.type === "m.room.redaction").map(e => e.redacts));
+    for (const event of page.chunk) {
+      const rel = event.content["m.relates_to"];
+      if (event.type !== "m.reaction" || redacted.has(event.event_id) ||
+          rel?.rel_type !== "m.annotation" || !rel.event_id || !rel.key) continue;
+      const mine = this.self.has(event.sender);
+      const senderId = mine ? "me" : event.sender;
+      const list = reactions.get(rel.event_id) ?? [];
+      if (list.some(r => r.senderId === senderId && r.key === rel.key)) continue;
+      reactions.set(rel.event_id, [...list, {
+        key: rel.key, emoji: rel.key, ts: event.origin_server_ts, senderId,
+        sender: mine ? "Me" : room.members.get(event.sender) ?? event.sender,
+      }]);
+    }
+    const messages = page.chunk.filter(e => isMessage(e) && e.sender !== this.options.bot)
+      .reverse().map(e => ({ ...this.mapMessage(e, room, thread), reactions: reactions.get(e.event_id) ?? [] }));
+    return {
+      channel: this.manifest.id, schema: MSGSCHEMA_VERSION, thread, messages, count: messages.length,
+      complete: !page.end, truncated: !!page.end, more: page.end || null,
+    };
+  }
+
+  private readonly reactionIds = new Map<string, string>();
+
+  private async mutate(id: string, operation: () => Promise<void>) {
+    const room = this.rooms.get(id);
+    if (!this.options.allowSends || !room || !this.managementJoined || !this.botPresent || !this.options.bot ||
+        this.error || this.sending || !this.lastSyncAt || this.now() - this.lastSyncAt > 600_000 ||
+        (this.describe(id, room).isGroup && !this.options.allowGroupSends) ||
+        /@(newsletter|broadcast)$/.test(room.jid ?? "")) return { ok: false, error: "Matrix mutation unavailable" };
+    this.sending = true;
+    try {
+      await this.beforeSend();
+      await operation();
+      return { ok: true };
+    } catch {
+      return { ok: false, error: "Matrix mutation failed" };
+    } finally {
+      this.sending = false;
+    }
+  }
+
+  private async sendEvent(room: string, path: string, content: Content) {
+    const receipt = await this.request<{ event_id?: string }>(
+      `${roomPath(room)}/${path}/${crypto.randomUUID()}`, content);
+    if (!receipt.event_id) throw new Error("Missing Matrix receipt");
+    return receipt.event_id;
+  }
+
+  async react(room: string, eventId: string, emoji: string, opts?: { remove?: boolean; accountId?: string }) {
+    const key = `${room}:${eventId}:${emoji}`;
+    const previous = this.reactionIds.get(key);
+    if (opts?.remove) {
+      if (!previous) return { ok: false, error: "Unknown Matrix reaction" };
+      const result = await this.deleteMessage(room, previous);
+      if (result.ok) this.reactionIds.delete(key);
+      return result;
+    }
+    return this.mutate(room, async () => {
+      if (previous) return;
+      const id = await this.sendEvent(room, "send/m.reaction", {
+        "m.relates_to": { rel_type: "m.annotation", event_id: eventId, key: emoji },
+      });
+      this.reactionIds.set(key, id);
+    });
+  }
+
+  editMessage(room: string, eventId: string, text: string, _opts?: { accountId?: string }) {
+    return this.mutate(room, async () => {
+      await this.putMessage(room, crypto.randomUUID(), {
+        msgtype: "m.text", body: "* " + text, "m.new_content": { msgtype: "m.text", body: text },
+        "m.relates_to": { rel_type: "m.replace", event_id: eventId },
+      });
+    });
+  }
+
+  deleteMessage(room: string, eventId: string, _opts?: { accountId?: string }) {
+    return this.mutate(room, async () => {
+      await this.sendEvent(room, "redact/" + encodeURIComponent(eventId), {});
+    });
+  }
+
+  private outboundContents(req: AdapterSendRequest, media: OutboundMedia[]): Content[] {
+    const voice = media.some(m => m.voice);
+    // WARNING: WhatsApp drops audio captions, and other bridges may drop any caption, so that text goes out as its own event.
+    const caption = !voice && !!req.text.trim() && this.protocolId === "whatsapp" &&
+      !!media[0] && messageType(media[0].mime) !== "m.audio";
+    const contents: Content[] = media.map((m, i) => ({
+      msgtype: messageType(m.mime), body: caption && i === 0 ? req.text : m.name, filename: m.name,
+      info: { mimetype: m.mime, size: m.bytes.byteLength, ...(m.durationMs ? { duration: m.durationMs } : {}) },
+      ...(m.voice && {
+        "org.matrix.msc3245.voice": {}, "org.matrix.msc1767.audio": { duration: m.durationMs ?? 0 },
+      }),
+    }));
+    if (!voice && !caption && req.text.trim()) contents.push({ msgtype: "m.text", body: req.text });
+    if (contents[0] && req.replyToExternalId) {
+      contents[0]["m.relates_to"] = { "m.in_reply_to": { event_id: req.replyToExternalId } };
+    }
+    return contents;
+  }
+
+  async send(req: AdapterSendRequest): Promise<AdapterSendResult> {
+    const id = req.externalThreadId;
+    const room = this.rooms.get(id);
+    const blocked = (error: string): AdapterSendResult => ({ outcome: "failed_before_send", error });
+    const voice = !!req.voiceNote || req.kind === "voice";
+    const hasMedia = !!req.attachments?.length || (voice && !!req.audioBytes?.byteLength);
+    if (!this.options.allowSends || !room || !this.managementJoined || !this.botPresent || !this.options.bot ||
+        this.error || this.sending || !this.lastSyncAt || this.now() - this.lastSyncAt > 600_000 ||
+        req.isGroup !== this.describe(id, room).isGroup || (req.isGroup && !this.options.allowGroupSends) ||
+        (voice ? !hasMedia : !hasMedia && !req.text.trim()) || !req.clientRequestId ||
+        /@(newsletter|broadcast)$/.test(room.jid ?? "")) return blocked("Matrix send unavailable");
+    this.sending = true;
+    let attempted = false;
+    let failure = "Attachment could not be read";
+    try {
+      const media = await loadMedia(req);
+      const contents = this.outboundContents(req, media);
+      // WARNING: Instagram pacing counts one event per send. Several events would bypass its 20 s gap and daily cap.
+      if (this.manifest.id === "instagram" && contents.length > 1) {
+        return blocked("Instagram sends one attachment or text at a time");
+      }
+      failure = "Bridge safety check failed";
+      await this.beforeSend();
+      failure = "Matrix media upload failed";
+      for (const [i, item] of media.entries()) contents[i]!.url = await this.uploadMedia(item);
+      attempted = true;
+      const pending = new Set<string>();
+      let eventId = "";
+      for (const [i, content] of contents.entries()) {
+        eventId = await this.putMessage(id, req.clientRequestId + (i ? ":" + i : ""), content);
+        pending.add(eventId);
+      }
+      const seconds = media.length ? 30 : 10;
+      for (const delay of [0, 250, 500, ...Array<number>(seconds).fill(1000)]) {
+        if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+        const { chunk } = await this.messages(id, 30);
+        let failed: MatrixEvent | undefined;
+        for (const sent of pending) {
+          const status = chunk.find(e => e.type === "com.beeper.message_send_status" &&
+            e.sender === this.options.bot && e.content["m.relates_to"]?.event_id === sent);
+          if (status?.content.status === "SUCCESS") pending.delete(sent);
+          else if (status?.content.status?.startsWith("FAIL")) failed = status;
+        }
+        if (failed) {
+          this.checkRestriction(JSON.stringify(failed.content));
+          break;
+        }
+        if (!pending.size) return { outcome: "sent", externalMessageId: eventId };
+      }
+    } catch {
+      if (!attempted) return blocked(failure);
+    } finally {
+      this.sending = false;
+    }
+    return { outcome: "uncertain", error: "Bridge did not confirm delivery" };
+  }
+}

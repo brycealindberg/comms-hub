@@ -1,0 +1,80 @@
+# comms-hub
+
+Modular, self-hostable, headless omnichannel communications hub with a typed REST + SSE API, fail-closed outbound safety engine, Mac Edge Worker for macOS-bound channels (iMessage), and pluggable channel adapters.
+
+Built to power **BT3 Mobile & Web**, custom frontends/dashboards, and AI agent CLIs/MCP servers over one unified contract (`@comms-hub/contracts`).
+
+## Architecture
+
+- **`@comms-hub/contracts`**: Zero-dependency, Hermes/React-Native-safe TypeScript wire contract (`msgschema/2`, `ChannelAdapter`, `GateVerdict`, REST + SSE client, client-grouping & "Needs You" helpers).
+- **`@comms-hub/adapter-sdk`**: Plugin authoring utilities (backoff, phone/email normalization, cursor store, reusable `runAdapterConformanceSuite`), a generic `MatrixAdapter` for any bridged protocol, and the config-only `HttpBridgeAdapter`.
+- **`@comms-hub/core`**: Lightweight Node 22+ daemon using built-in `node:sqlite` (WAL + FTS5), central fail-closed Outbound Policy Engine, contact/client router, media/Whisper pipeline, Tailscale/Cloudflare Access auth, and SSE event broker.
+- **`packages/adapters/*`**: Strictly isolated adapters for **WhatsApp** (`mautrix`/`wa-shim`), **Instagram** (Matrix), **Slack** (session bridge), **Gmail** (multi-account OAuth API), **Upwork** (rooms/stories), and **iMessage** (Mac Edge pinned `imsg` or optional `imessage-rs`).
+- **`packages/edge-mac`**: Single macOS LaunchAgent hosting Mac-affinity adapters (iMessage) with durable outbox pull and offline queuing.
+- **`packages/cli`**: Thin `comms-hub` CLI + stdio MCP server over the Hub API.
+- **`packages/react`**: Headless React 19 hooks (`CommsHubProvider`, resumable SSE, optimistic reactions/edits/deletes, fail-closed `useComposer`).
+- **`packages/web`**: Composable **Base UI (`@base-ui/react`) + shadcn/ui** web inbox and reusable component blocks (`src/components/comms/`) supporting dynamic channels, emoji reactions, inline edits/deletes, voice notes, Gmail actions, and offline `?demo=1` mode.
+- **`packages/dashboard`**: Same-origin BFF that serves `@comms-hub/web` (or any custom SPA via `--public-dir <dir> --spa`) while keeping Hub bearer credentials server-side.
+
+## Quickstart
+
+```bash
+npm ci
+cp comms.config.example.json comms.config.json
+export COMMS_HUB_TOKEN="$(openssl rand -hex 32)"
+COMMS_HUB_CONFIG=comms.config.json npm run start
+```
+
+Verify a change with `npm run lint && npm run typecheck && npm test`. CI also type-checks and builds the web app.
+
+## Use only what you need
+
+Every channel is off until you enable it in `comms.config.json`, and sending stays off until `allowSends` is `true`. [docs/integrations.md](docs/integrations.md) covers channel selection, Google permissions, fast sync, MCP, REST and OpenAPI, webhooks, custom frontends and the Mac dashboard service (`ops/mac/install-dashboard.sh`).
+
+### Build a custom dashboard or frontend
+
+Run the built-in Base UI + shadcn web app or build your own UI on `@comms-hub/react` and `@comms-hub/contracts`:
+
+```bash
+npm --prefix packages/web ci && npm run web:build
+npm run web:dev   # offline demo at http://localhost:5173/?demo=1
+npm run web:serve # serve dist/ behind @comms-hub/dashboard BFF
+```
+
+See [docs/custom-frontends.md](docs/custom-frontends.md) for CSS-variable theming, composable UI blocks, headless `@comms-hub/react` hooks, and `--public-dir` SPA serving.
+
+## Cached digest
+
+Use the normal hub bearer credential for `GET /api/digest` or call `client.digest()`. The endpoint reads SQLite thread summaries, latest messages and stored channel health. It makes no upstream requests. `Server-Timing` reports digest processing in milliseconds.
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `hours` | 24 | Look back this many hours, up to 8760 |
+| `channels` | All enabled | Comma-separated channel IDs |
+| `since` | 0 | Only include messages newer than this epoch millisecond within the window |
+| `includeGroups` | false | Expand group chatter. The response always includes the full group count |
+| `includeAnswered` | false | Include conversations where the owner sent the last message |
+| `limit` | 100 | Maximum per section, from 1 through 1000 |
+
+`items` contains direct conversations, mentions and asks. `alerts` contains automated notices. The digest excludes muted, snoozed and deleted conversations. Channel counts cover the window before filtering. The item timestamp uses epoch seconds. The cursor and health timestamps use epoch milliseconds. A disconnected adapter or a sync older than ten minutes sets `stale`.
+
+## Channel setup
+
+1. Set WhatsApp `mode` to `matrix` or keep `wa-shim`. Set the Matrix homeserver URL and the environment references in [the example](comms.config.example.json). Configure the management room, bot Matrix ID and comma-separated self puppet IDs. For hosts without private DNS, `homeserverAddress` selects a private IP while HTTPS verifies the original hostname.
+2. Enable Instagram after the owner signs in through the bridge. The hub reads joined Instagram portals without typing indicators or read receipts. It reports a degraded state if there are no portals. Keep sends disabled unless the hub is the sole writer. Gated sends check the bot login, reserve one of 40 writes per rolling day, enforce a 20-second gap and persist restriction holds for 24 hours in `instagram-guard.json` beside the database.
+3. Add each Gmail mailbox to `channels.gmail.accounts` with `email`, a stable `accountId`, `clientIdEnv`, `clientSecretEnv` and `refreshTokenEnv`. Store the referenced values in a private environment file.
+4. For Upwork on a separate host, set `mode` to `edge`. Install the persistent user service from [ops/agent-box-01](ops/agent-box-01) beside a checkout at `~/.local/opt/comms-hub-upwork` with production dependencies. Set `COMMS_HUB_URL` and `COMMS_HUB_EDGE_TOKEN` (and `UPWORK_ALLOW_SENDS=1` / `UPWORK_ALLOW_GROUP_SENDS=1` when outbound sends are enabled) in a mode-600 `~/.config/comms-hub/upwork.env`. The worker polls the Upwork outbox every 2.5s using a crash-safe ledger and direct `mcp2cli` streamable sends against the box OAuth lane, and reads the 100 most recent rooms through `mcp-bridge` each minute without signaling Mac Edge connectivity.
+5. Keep `edge-mac` until the Rust daemon is ready. Set its credential and change `channels.imessage.backend` to `imessage-rs` to route reads and gated sends to the daemon. It accepts bearer-authenticated `GET /health`, `GET /chats?limit=N`, `GET /chats/:chatId/messages?limit=N&since=MS` and `POST /send`. The runner accepts imsg-style chat and message arrays or wrapped lists. Sends use `chatId`, `text` and `clientRequestId` and require a positive acknowledgment.
+
+## Connect any other platform
+
+Any other channel id can connect through a Matrix bridge (`mode: "matrix"`), an HTTP bridge in any language (`"http-bridge"`), push webhooks (`"webhook"`), a remote edge worker (`"edge"`) or an in-process JS/TS plugin (`"plugin"`). Each channel reports `displayName`, `transport` and `displayMeta` in `/api/health`, so frontends can render it without a hard-coded channel list. See [docs/plugins-and-bridges.md](docs/plugins-and-bridges.md) for the config and the HTTP contract.
+
+## Watchdog
+
+Install [the watchdog units](ops/core-ops-01) in the hub user's systemd directory. Run `systemctl --user daemon-reload` and `systemctl --user enable --now comms-hub-watchdog.timer`. It checks the loopback health endpoint every five minutes and writes `health.json` and transition-only `watchdog.log` under `~/.local/state/comms-hub`. It restarts an unreachable hub or one with every local cloud poll stalled for more than ten minutes. Restarts are at least 30 minutes apart and limited to two in six hours. An authorization failure or a sleeping edge alone never triggers a restart.
+
+## License
+
+[MIT](LICENSE)
+
