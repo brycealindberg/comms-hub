@@ -166,6 +166,7 @@ export function MessageRow({
   const hasAttachments = m.attachments.length > 0;
   const formatted = useMemo(
     () =>
+      m.formatted ??
       formatMessage({
         text: m.text,
         channel: m.channel,
@@ -173,7 +174,7 @@ export function MessageRow({
         mentionNames,
         hasAttachments,
       }),
-    [m.text, m.channel, m.extra, mentionNames, hasAttachments],
+    [m.formatted, m.text, m.channel, m.extra, mentionNames, hasAttachments],
   );
   useEffect(() => {
     if (copied) {
