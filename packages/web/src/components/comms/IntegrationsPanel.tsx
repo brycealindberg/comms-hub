@@ -20,7 +20,10 @@ import {
   GoogleAuthDialog,
   hubRequest,
   HubRequestError,
+  isGooglePresetId,
   useGoogleAuth,
+  type GoogleAccount,
+  type GooglePresetId,
   type HubConnection,
 } from "./GoogleAuthDialog";
 
@@ -135,10 +138,23 @@ function ChannelsOverview({ channels }: { channels: readonly AdapterHealth[] }) 
 function GoogleSection({ hub, onConnected }: { hub: HubConnection; onConnected?: () => void }) {
   const google = useGoogleAuth(hub);
   const [open, setOpen] = useState(false);
-  const [email, setEmail] = useState("");
+  const [target, setTarget] = useState<{
+    email: string;
+    preset: GooglePresetId | null;
+    scopes?: readonly string[];
+  }>({ email: "", preset: null });
 
-  const openFor = (address: string) => {
-    setEmail(address);
+  const openForAccount = (account: GoogleAccount) => {
+    setTarget({
+      email: account.email,
+      preset: isGooglePresetId(account.preset) ? account.preset : null,
+      scopes: account.scopes,
+    });
+    setOpen(true);
+  };
+
+  const openNew = () => {
+    setTarget({ email: "", preset: null });
     setOpen(true);
   };
 
@@ -146,13 +162,13 @@ function GoogleSection({ hub, onConnected }: { hub: HubConnection; onConnected?:
     <Card size="sm">
       <CardHeader>
         <CardTitle>Google Permissions</CardTitle>
-        <CardDescription>Connect or re-authorize Gmail and, optionally, the rest of Workspace.</CardDescription>
+        <CardDescription>Connect or change permissions for Gmail and Google Workspace.</CardDescription>
       </CardHeader>
       <CardContent className="flex min-w-0 flex-col items-start gap-3">
         <div className="w-full min-w-0">
-          <GoogleAccountList google={google} onReauthorize={(account) => openFor(account.email)} />
+          <GoogleAccountList google={google} onReauthorize={openForAccount} />
         </div>
-        <Button type="button" onClick={() => openFor("")}>
+        <Button type="button" onClick={openNew}>
           <KeyRoundIcon />
           Connect Google account
         </Button>
@@ -162,7 +178,9 @@ function GoogleSection({ hub, onConnected }: { hub: HubConnection; onConnected?:
         onOpenChange={setOpen}
         hub={hub}
         google={google}
-        initialEmail={email}
+        initialEmail={target.email}
+        initialPreset={target.preset}
+        initialScopes={target.scopes}
         onConnected={onConnected}
       />
     </Card>
