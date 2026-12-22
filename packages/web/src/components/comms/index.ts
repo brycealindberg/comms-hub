@@ -14,6 +14,7 @@ export {
   type SidebarConnectionState,
 } from "./CommsSidebar.tsx";
 export { ThreadList, type ThreadListProps } from "./ThreadList.tsx";
+export { ClientsView, type ClientsViewProps } from "./ClientsView.tsx";
 export { CommandSearch, type CommandSearchProps } from "./CommandSearch.tsx";
 export { DigestView, type DigestViewProps } from "./DigestView.tsx";
 export { ChannelHealthPanel, type ChannelHealthPanelProps } from "./ChannelHealthPanel.tsx";
