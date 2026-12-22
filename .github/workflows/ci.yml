@@ -28,9 +28,9 @@ jobs:
             package-lock.json
             packages/web/package-lock.json
       - run: npm ci
+      - run: npm --prefix packages/web ci
       - run: npm run lint
       - run: npm run typecheck
       - run: npm test
-      - run: npm --prefix packages/web ci
       - run: npm run web:typecheck
       - run: npm run web:build
