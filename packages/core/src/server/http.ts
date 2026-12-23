@@ -11,6 +11,7 @@ import {
   type ServerResponse,
 } from "node:http";
 import type { AddressInfo } from "node:net";
+import { constants as zlibConstants, gzip } from "node:zlib";
 import {
   DECISION_ACTIONS,
   type BackfillRequest,
@@ -189,14 +190,47 @@ async function readJsonBody<T>(req: IncomingMessage, maxBytes: number): Promise<
   }
 }
 
+const GZIP_MIN_BYTES = 1024;
+
+function canGzip(res: ServerResponse): boolean {
+  if (!res.req || res.req.method === "HEAD") return false;
+  const quality = new Map<string, number>();
+  for (const entry of (getHeader(res.req, "accept-encoding") ?? "").toLowerCase().split(",")) {
+    const [coding = "", ...params] = entry.split(";").map((part) => part.trim());
+    const q = params.find((param) => param.startsWith("q="));
+    quality.set(coding, q ? Number(q.slice(2)) : 1);
+  }
+  return (quality.get("gzip") ?? quality.get("*") ?? 0) > 0;
+}
+
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   const body = JSON.stringify(payload);
-  res.writeHead(status, {
+  const byteLength = Buffer.byteLength(body);
+  const headers = {
     "content-type": "application/json; charset=utf-8",
-    "content-length": Buffer.byteLength(body),
+    "content-length": byteLength,
     "cache-control": "no-store",
+  };
+  if (byteLength <= GZIP_MIN_BYTES || !canGzip(res)) {
+    res.writeHead(status, headers);
+    res.end(body);
+    return;
+  }
+  gzip(body, { level: zlibConstants.Z_BEST_SPEED }, (err, compressed) => {
+    if (res.destroyed || res.headersSent) return;
+    if (err) {
+      res.writeHead(status, headers);
+      res.end(body);
+      return;
+    }
+    res.writeHead(status, {
+      ...headers,
+      "content-encoding": "gzip",
+      "content-length": compressed.byteLength,
+      vary: "Accept-Encoding",
+    });
+    res.end(compressed);
   });
-  res.end(body);
 }
 
 function parseBoolParam(val: string | null): boolean | undefined {
