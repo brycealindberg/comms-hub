@@ -429,7 +429,44 @@ export const WEBHOOK_EVENT_TYPES = [
 export type WebhookEventType = typeof WEBHOOK_EVENT_TYPES[number];
 export type WebhookEventFilter = "*" | WebhookEventType;
 
-export interface OutboundWebhook {
+export const WEBHOOK_FILTER_LISTS = [
+  "channels", "accountIds", "clientIds", "threadIds", "senderIds", "keywords",
+] as const;
+export const WEBHOOK_FILTER_FLAGS = ["isGroup", "hasAttachments"] as const;
+
+/** All supplied fields must match. Lists match any entry. An empty object clears filters. */
+export type WebhookFilters =
+  Partial<Record<typeof WEBHOOK_FILTER_LISTS[number], readonly string[]>> &
+  Partial<Record<typeof WEBHOOK_FILTER_FLAGS[number], boolean>>;
+
+export interface WebhookOptions {
+  readonly filters?: WebhookFilters;
+  /** Existing integrations default to full. Metadata contains only routing IDs. */
+  readonly payloadMode?: "metadata" | "full";
+}
+
+export interface ReceiptQuery {
+  /** Omit to take a checkpoint without reading earlier messages. */
+  readonly after?: number;
+  readonly channel?: string;
+  readonly limit?: number;
+}
+
+export interface InboundReceipt {
+  readonly seq: number;
+  readonly channel: string;
+  readonly threadId: string;
+  readonly messageId: string;
+  readonly receivedAt: number;
+}
+
+export interface ReceiptsResponse {
+  readonly cursor: number;
+  readonly hasMore: boolean;
+  readonly receipts: readonly InboundReceipt[];
+}
+
+export interface OutboundWebhook extends WebhookOptions {
   readonly id: string;
   readonly url: string;
   readonly events: readonly WebhookEventFilter[];
@@ -440,7 +477,7 @@ export interface OutboundWebhook {
   readonly updatedAt: number;
 }
 
-export interface CreateWebhookRequest {
+export interface CreateWebhookRequest extends WebhookOptions {
   readonly url: string;
   /** Defaults to `["*"]`. */
   readonly events?: readonly WebhookEventFilter[];
@@ -456,7 +493,7 @@ export interface CreateWebhookResponse {
   readonly secret: string;
 }
 
-export interface UpdateWebhookRequest {
+export interface UpdateWebhookRequest extends WebhookOptions {
   readonly url?: string;
   readonly events?: readonly WebhookEventFilter[];
   readonly secret?: string;
@@ -464,7 +501,7 @@ export interface UpdateWebhookRequest {
   readonly description?: string | null;
 }
 
-export interface ListWebhooksResponse { readonly webhooks: readonly OutboundWebhook[] }
+export interface ListWebhooksResponse { readonly supportsFilters?: boolean; readonly webhooks: readonly OutboundWebhook[] }
 export interface WebhookResponse { readonly webhook: OutboundWebhook }
 export interface DeleteWebhookResponse { readonly ok: true; readonly id: string }
 

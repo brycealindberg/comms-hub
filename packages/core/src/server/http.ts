@@ -430,6 +430,18 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
       return;
     }
 
+    if (path === "/api/receipts" && method === "GET") {
+      const integer = (name: string) => {
+        const value = url.searchParams.get(name);
+        if (value === null) return undefined;
+        if (!/^[0-9]+$/.test(value)) throw new HubError(400, "invalid_request", `Invalid ${name}`);
+        return Number(value);
+      };
+      sendJson(res, 200, hub.store.listReceipts({
+        after: integer("after"), limit: integer("limit"), channel: url.searchParams.get("channel") ?? undefined,
+      }));
+      return;
+    }
     if (path === "/api/webhooks" && method === "GET") {
       sendJson(res, 200, hub.webhooks.list());
       return;

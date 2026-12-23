@@ -4,6 +4,7 @@ import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { BlockList, isIP, type LookupFunction } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import {
   WEBHOOK_EVENT_TYPES,
   type CommsHubEvent,
@@ -22,6 +23,7 @@ import {
   type WebhookPayload,
   type WebhookResponse,
 } from "@comms-hub/contracts";
+import { eventContext, matches, metadata, parseFilters, parsePayloadMode } from "./filters.ts";
 import { HubError } from "../errors.ts";
 import type { EventBroker } from "../events/broker.ts";
 import type { SqliteStore, StoredWebhook } from "../store/sqliteStore.ts";
@@ -150,6 +152,7 @@ function publicOutbox(o: OutboxRecord): OutboxRecord {
 function toWebhookEvent(ev: CommsHubEvent): { type: WebhookEventType; data: Record<string, unknown> } | null {
   switch (ev.kind) {
     case "message.created":
+      if (ev.message.deleted) return null;
       return {
         type: ev.message.isFromMe ? "message.sent" : "message.received",
         data: { thread: ev.thread, message: ev.message },
@@ -166,6 +169,14 @@ function toWebhookEvent(ev: CommsHubEvent): { type: WebhookEventType; data: Reco
       return { type: "channel.status", data: { channel: ev.health.channel, health: ev.health } };
     default:
       return null;
+  }
+}
+
+function validateFields(request: unknown): void {
+  const allowed = ["url", "events", "secret", "enabled", "description", "filters", "payloadMode"];
+  if (!request || typeof request !== "object" || Array.isArray(request) ||
+      Object.keys(request).some(key => !allowed.includes(key))) {
+    throw new HubError(400, "invalid_request", "Expected a webhook object with known fields");
   }
 }
 
@@ -202,15 +213,10 @@ function toPublic(hook: StoredWebhook): OutboundWebhook {
   return { ...rest, hasSecret: secret.length > 0 };
 }
 
-interface Job {
-  readonly type: WebhookEventType;
-  readonly timestamp: number;
-  readonly data: Record<string, unknown>;
-}
-
 interface Queue {
-  readonly jobs: Job[];
-  active: number;
+  readonly active: Set<string>;
+  readonly controller: AbortController;
+  scheduled: boolean;
   dropped: number;
 }
 
@@ -247,19 +253,25 @@ export class WebhookDispatcher {
     this.nowFn = opts.nowFn ?? (() => Date.now());
     this.timeoutMs = opts.timeoutMs ?? 10_000;
     this.retryBaseMs = opts.retryBaseMs ?? 1000;
-    for (const hook of this.store.listWebhooks()) this.hooks.set(hook.id, hook);
+    for (const hook of this.store.listWebhooks()) {
+      this.hooks.set(hook.id, hook);
+      if (hook.enabled) this.schedule(hook.id);
+    }
     this.unsubscribe = opts.broker.subscribe(undefined, (ev) => this.onEvent(ev)).unsubscribe;
   }
 
   list(): ListWebhooksResponse {
-    return { webhooks: [...this.hooks.values()].map(toPublic) };
+    return { supportsFilters: true, webhooks: [...this.hooks.values()].map(toPublic) };
   }
 
   create(req: CreateWebhookRequest): CreateWebhookResponse {
+    validateFields(req);
     const now = this.nowFn();
     const hook: StoredWebhook = {
       id: `wh_${randomUUID()}`,
       url: validateWebhookUrl(req?.url, this.allowPrivateUrls),
+      filters: req.filters === undefined ? {} : parseFilters(req.filters),
+      payloadMode: req.payloadMode === undefined ? "full" : parsePayloadMode(req.payloadMode),
       events: req.events === undefined ? ["*"] : parseEvents(req.events),
       secret: req.secret === undefined ? `whsec_${randomBytes(32).toString("base64url")}` : parseSecret(req.secret),
       enabled: req.enabled === undefined ? true : parseEnabled(req.enabled),
@@ -273,8 +285,11 @@ export class WebhookDispatcher {
 
   update(id: string, patch: UpdateWebhookRequest): WebhookResponse {
     const current = this.require(id);
+    validateFields(patch);
     const hook: StoredWebhook = {
       ...current,
+      ...(patch?.filters !== undefined && { filters: parseFilters(patch.filters) }),
+      ...(patch?.payloadMode !== undefined && { payloadMode: parsePayloadMode(patch.payloadMode) }),
       ...(patch?.url !== undefined && { url: validateWebhookUrl(patch.url, this.allowPrivateUrls) }),
       ...(patch?.events !== undefined && { events: parseEvents(patch.events) }),
       ...(patch?.secret !== undefined && { secret: parseSecret(patch.secret) }),
@@ -282,7 +297,15 @@ export class WebhookDispatcher {
       ...(patch?.description !== undefined && { description: parseDescription(patch.description) }),
       updatedAt: this.nowFn(),
     };
-    this.save(hook);
+    const routingChanged = hook.url !== current.url || hook.enabled !== current.enabled ||
+      hook.secret !== current.secret || (hook.payloadMode ?? "full") !== (current.payloadMode ?? "full") ||
+      !isDeepStrictEqual(hook.events, current.events) || !isDeepStrictEqual(hook.filters ?? {}, current.filters ?? {});
+    this.store.inTransaction(() => {
+      this.store.saveWebhook(hook);
+      if (routingChanged) this.store.clearPendingWebhooks(id);
+    });
+    this.hooks.set(id, hook);
+    if (routingChanged) this.cancel(id);
     return { webhook: toPublic(hook) };
   }
 
@@ -290,14 +313,15 @@ export class WebhookDispatcher {
     this.require(id);
     this.store.deleteWebhook(id);
     this.hooks.delete(id);
-    this.queues.delete(id);
+    this.cancel(id);
     return { ok: true, id };
   }
 
   async test(id: string): Promise<TestWebhookResponse> {
     const hook = this.require(id);
     const delivery = await this.track(this.deliver(
-      hook, "webhook.test", this.nowFn(), { webhookId: id, message: "Comms Hub test event" }, 1,
+      hook, { id: `whd_${randomUUID()}`, type: "webhook.test", timestamp: this.nowFn(),
+        data: { webhookId: id, message: "Comms Hub test event" } }, 1, this.closing.signal,
     ));
     return { ok: delivery.ok, delivery };
   }
@@ -307,7 +331,7 @@ export class WebhookDispatcher {
     return { deliveries: this.store.listWebhookDeliveries(id, limit) };
   }
 
-  /** Stops accepting events and cancels pending retries. Queued events are not kept for the next start. */
+  /** Leave unacknowledged jobs in SQLite for the next process, including their original delivery IDs. */
   async close(): Promise<void> {
     this.unsubscribe();
     this.queues.clear();
@@ -339,16 +363,17 @@ export class WebhookDispatcher {
     if (hooks.length === 0) return;
     const event = toWebhookEvent(ev);
     if (!event || this.isRepeat(ev)) return;
+    const context = eventContext(ev, this.store);
     for (const hook of hooks) {
       if (!hook.events.includes("*") && !hook.events.includes(event.type)) continue;
-      let queue = this.queues.get(hook.id);
-      if (!queue) this.queues.set(hook.id, queue = { jobs: [], active: 0, dropped: 0 });
-      if (queue.jobs.length >= MAX_QUEUED_PER_WEBHOOK) {
-        queue.dropped += 1;
-        continue;
-      }
-      queue.jobs.push({ ...event, timestamp: ev.ts });
-      if (queue.jobs.length === 1) setImmediate(() => this.pump(hook.id));
+      if (hook.filters && !matches(hook.filters, context)) continue;
+      const payload = {
+        id: `whd_${randomUUID()}`, type: event.type, timestamp: ev.ts,
+        data: hook.payloadMode === "metadata" ? metadata(context) : event.data,
+      };
+      const queued = this.store.enqueueWebhook(hook.id, payload, MAX_QUEUED_PER_WEBHOOK);
+      const queue = this.schedule(hook.id);
+      if (!queued) queue.dropped += 1;
     }
   }
 
@@ -387,24 +412,46 @@ export class WebhookDispatcher {
     return changed;
   }
 
-  private pump(id: string): void {
-    const queue = this.queues.get(id);
-    while (queue && queue.active < MAX_CONCURRENT_PER_WEBHOOK && queue.jobs.length > 0) {
-      const job = queue.jobs.shift()!;
-      const hook = this.hooks.get(id);
-      if (!hook?.enabled) continue;
-      queue.active += 1;
+  private cancel(id: string): void {
+    this.queues.get(id)?.controller.abort(new Error("Webhook configuration changed"));
+    this.queues.delete(id);
+  }
+
+  private schedule(id: string): Queue {
+    let queue = this.queues.get(id);
+    if (!queue) {
+      queue = { active: new Set(), controller: new AbortController(), scheduled: false, dropped: 0 };
+      this.queues.set(id, queue);
+    }
+    if (!queue.scheduled && queue.active.size < MAX_CONCURRENT_PER_WEBHOOK) {
+      queue.scheduled = true;
+      setImmediate(() => this.pump(id, queue));
+    }
+    return queue;
+  }
+
+  private pump(id: string, queue: Queue): void {
+    if (this.queues.get(id) !== queue) return;
+    queue.scheduled = false;
+    const hook = this.hooks.get(id);
+    if (!hook?.enabled) return;
+    const signal = AbortSignal.any([this.closing.signal, queue.controller.signal]);
+    // Active jobs remain in SQLite until their result and removal commit together.
+    for (const job of this.store.pendingWebhooks(id, MAX_CONCURRENT_PER_WEBHOOK)) {
+      if (queue.active.has(job.id) || queue.active.size >= MAX_CONCURRENT_PER_WEBHOOK) continue;
+      queue.active.add(job.id);
       const finished = (): void => {
-        queue.active -= 1;
+        queue.active.delete(job.id);
+        if (signal.aborted) return;
         this.logDropped(id, queue, job.type);
-        if (this.queues.get(id) === queue) this.pump(id);
+        this.schedule(id);
       };
-      void this.track(this.deliver(hook, job.type, job.timestamp, job.data, MAX_ATTEMPTS))
-        .then(finished, finished);
+      void this.track(this.deliver(hook, job, MAX_ATTEMPTS, signal))
+        .then(finished, () => queue.active.delete(job.id));
     }
   }
 
-  private logDropped(id: string, queue: Queue, eventType: WebhookEventType): void {
+  private logDropped(id: string, queue: Queue, eventType: WebhookPayload["type"]): void {
     if (queue.dropped === 0 || this.closing.signal.aborted) return;
     const error = `Dropped ${queue.dropped} events because the delivery queue was full`;
     queue.dropped = 0;
@@ -416,13 +463,12 @@ export class WebhookDispatcher {
 
   private async deliver(
     hook: StoredWebhook,
-    type: WebhookPayload["type"],
-    timestamp: number,
-    data: Record<string, unknown>,
+    payload: WebhookPayload,
     maxAttempts: number,
+    cancelled: AbortSignal,
   ): Promise<WebhookDelivery> {
-    const id = `whd_${randomUUID()}`;
-    const body = JSON.stringify({ id, type, timestamp, data } satisfies WebhookPayload);
+    const { id, type, timestamp } = payload;
+    const body = JSON.stringify(payload);
     const headers = {
       "content-type": "application/json",
       "user-agent": "comms-hub-webhooks/1",
@@ -440,7 +486,7 @@ export class WebhookDispatcher {
       let retryable: boolean;
       try {
         const url = validateWebhookUrl(hook.url, this.allowPrivateUrls);
-        const signal = AbortSignal.any([this.closing.signal, AbortSignal.timeout(this.timeoutMs)]);
+        const signal = AbortSignal.any([cancelled, AbortSignal.timeout(this.timeoutMs)]);
         statusCode = await untilAborted(this.transport(url, { headers, body, signal }), signal);
         error = statusCode >= 200 && statusCode < 300 ? null : `HTTP ${statusCode}`;
         retryable = statusCode >= 500;
@@ -449,16 +495,16 @@ export class WebhookDispatcher {
         error = describeError(err);
         retryable = !(err instanceof BlockedAddressError) && !(err instanceof HubError);
       }
-      if (error === null || !retryable || attempts >= maxAttempts || this.closing.signal.aborted) break;
-      await delay(this.retryBaseMs * 2 ** (attempts - 1), undefined, { signal: this.closing.signal })
+      if (error === null || !retryable || attempts >= maxAttempts || cancelled.aborted) break;
+      await delay(this.retryBaseMs * 2 ** (attempts - 1), undefined, { signal: cancelled })
         .catch(() => undefined);
-      if (this.closing.signal.aborted) break;
+      if (cancelled.aborted) break;
     }
     const delivery: WebhookDelivery = {
       id, webhookId: hook.id, eventType: type, statusCode, ok: error === null, attempts, error,
       deliveredAt: this.nowFn(), durationMs: Math.round(performance.now() - startedAt),
     };
-    this.store.insertWebhookDelivery(delivery);
+    if (!cancelled.aborted) this.store.insertWebhookDelivery(delivery);
     return delivery;
   }
 }
