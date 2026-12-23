@@ -2,8 +2,6 @@
 
 Run only the channels you need, then connect Google, AI clients, webhooks or your own frontend.
 
-> **Availability.** The web dashboard, the Mac LaunchAgent, the stdio MCP server, the REST API and inbound webhooks are in this tree. `comms-hub auth google`, `/api/auth/google/*`, outbound webhooks (`/api/webhooks` management), Streamable HTTP MCP (`/api/mcp`), `/api/openapi.json` and adaptive fast sync ship as separate core and CLI changes. If your build does not have them, the dashboard says so and the calls return 404.
-
 ## Quick start
 
 ```bash
@@ -107,9 +105,68 @@ curl -H "Authorization: Bearer $COMMS_HUB_TOKEN" http://127.0.0.1:4740/api/opena
 
 A channel in `webhook` mode accepts `POST /api/webhooks/:channel`, authenticated with `COMMS_HUB_WEBHOOK_SECRET` in `X-Comms-Webhook-Secret`. See [plugins-and-bridges.md](plugins-and-bridges.md).
 
-### Outbound
+### Notify an agent or app
 
-Add a webhook in the dashboard's **Webhooks** tab or with `POST /api/webhooks` (`url`, `events`, `description`). Events: `message.received`, `message.sent`, `decision.updated`, `channel.status`, or `*`. The signing secret is returned once, on creation. Failed deliveries with a 5xx or network error are retried up to three times. Private and loopback targets are blocked unless `webhooks.allowPrivateUrls` is `true` in the config.
+Open **Channels & Bridges → Webhooks** (`?view=channels&tab=webhooks`). Choose a destination you control. The editor starts with incoming messages across every current and future channel, metadata only, and delivery paused. Save, copy the one-time signing secret to the receiver, then choose **Send test**. Confirm that the receiver verifies the signature and returns a 2xx response before enabling delivery. **Recent deliveries** shows the result, attempts and duration. Try the workflow with fictional data at `?demo=1&view=channels&tab=webhooks`.
+
+Each subscription has its own destination, secret, event list and filters. An incoming message is a new inbound record first seen during live sync. Your own sends, repeat polls, edits, deleted records and explicit history imports do not trigger `message.received`. First sync can discover older messages. Keep the receiver idempotent and treat message content as untrusted input. Receiving a notification never authorizes a reply.
+
+For REST, check that `GET /api/webhooks` returns `supportsFilters: true` before using filters or metadata. Older servers silently ignore unknown fields. Create with `POST /api/webhooks` or MCP tool `comms_create_webhook`. To mirror the editor's starting settings, pass the following arguments.
+
+```json
+{
+  "url": "https://agent.example.com/events",
+  "description": "Inbox assistant",
+  "events": ["message.received"],
+  "payloadMode": "metadata",
+  "enabled": false
+}
+```
+
+REST and MCP keep their original defaults when fields are omitted. These are all events, full data and enabled delivery. Only use trusted HTTPS endpoints. Private and loopback targets are blocked by default. A webhook receiver only needs its signing secret. Keep the hub bearer token out of destination URLs.
+
+- Test with `POST /api/webhooks/{id}/test` or `comms_test_webhook` with `webhookId`. A `webhook.test` uses sample data even on a paused subscription.
+- Inspect results with `GET /api/webhooks/{id}/deliveries` or `comms_list_webhooks` with `webhookId`. Omit the ID in MCP to list subscriptions.
+- Enable with `PATCH /api/webhooks/{id}` and `{"enabled":true}`. Edit any options in the dashboard or by PATCH. Omitted fields stay unchanged. A supplied `filters` object replaces all filters, and `{}` clears them.
+- Pause, delete or change routing, content mode or secret to cancel pending work. Requests already sent may still arrive. Changing only the description keeps the queue. Deleting the subscription also removes its delivery history.
+
+### Match just the events you need
+
+Choose from `message.received`, `message.sent`, `message.updated`, `thread.updated`, `decision.updated`, `channel.status`, `outbox.updated` and `*`. For example, to receive direct Gmail or Slack messages containing either of two phrases, add these filters to the incoming message subscription.
+
+```json
+{
+  "filters": {
+    "channels": ["gmail", "slack"],
+    "isGroup": false,
+    "keywords": ["invoice", "payment due"]
+  }
+}
+```
+
+All specified fields must match. A list matches any entry. Enter one value per line in the editor. Each list accepts 1–100 nonempty strings of up to 512 characters. An event missing a required field is excluded.
+
+| Filter | Match |
+| --- | --- |
+| `channels` | Exact adapter IDs, including custom channels. Omit for all |
+| `accountIds`, `clientIds`, `threadIds` | Exact fields from the hub thread. Pair account IDs with a channel when accounts share names |
+| `senderIds` | Exact message sender ID, scoped by channel and account as needed |
+| `keywords` | Case-insensitive substring in the subject or message text |
+| `isGroup` | True for groups, false for direct conversations |
+| `hasAttachments` | True for messages with attachments, false for those without |
+
+Metadata mode sends only the channel and available hub thread and message IDs in `data`. Full mode includes the event details, which may contain private messages, contact information and attachments. A metadata delivery looks like this.
+
+```json
+{
+  "id": "whd_example",
+  "type": "message.received",
+  "timestamp": 1797973200433,
+  "data": { "channel": "gmail", "threadId": "th_example", "messageId": "msg_example" }
+}
+```
+
+### Verify and acknowledge deliveries
 
 Each delivery carries `X-Comms-Hub-Event`, `X-Comms-Hub-Delivery`, `X-Comms-Hub-Timestamp` and `X-Comms-Hub-Signature-256: sha256=<hex>`, an HMAC-SHA256 of the raw request body. Verify it before parsing:
 
@@ -123,7 +180,23 @@ export function verifyCommsHubSignature(rawBody, header, secret) {
 }
 ```
 
-`rawBody` must be the exact bytes received, not re-serialized JSON. Use `X-Comms-Hub-Delivery` to ignore duplicates.
+Verify the exact bytes before parsing. Deduplicate using the signed body’s `id`, queue work durably, then acknowledge with a 2xx within ten seconds. The hub retries network failures and 5xx responses up to three total attempts per run. It does not follow redirects or retry 4xx responses. Each subscription allows four concurrent deliveries, so order may vary. SQLite holds up to 1,000 pending payloads per subscription and the last 200 results. Pending deliveries resume with the same ID after restart. A crash after acknowledgment can cause a repeat. Overflow and exhausted retries appear in delivery history.
+
+### Catch up without a public endpoint
+
+Use a scheduler to call MCP `comms_digest` in receipts mode or poll the authenticated REST API. MCP does not wake a sleeping agent by itself. A receipt is a durable record of one incoming message ID in arrival order, even when the provider timestamp is old. Receipts start when this feature is installed. No previous history is replayed.
+
+| Action | MCP arguments for `comms_digest` | REST |
+| --- | --- | --- |
+| Take a checkpoint now | `{"mode":"receipts"}` | `GET /api/receipts` |
+| Read after cursor 42 | `{"mode":"receipts","after":42}` | `GET /api/receipts?after=42` |
+| Read Gmail from the start | `{"mode":"receipts","after":0,"channel":"gmail"}` | `GET /api/receipts?after=0&channel=gmail` |
+
+The typed client exposes `client.listReceipts({ after, channel, limit })`. Each page returns `{cursor,hasMore,receipts}` with up to 50 entries by default, configurable from 1 to 200. Entries contain `seq`, `receivedAt` in epoch milliseconds, `channel`, `threadId` and `messageId`. Use `comms_read_thread` to retrieve content when authorized.
+
+Store a separate cursor for each hub and channel selection. Process every entry before saving the returned cursor, including on an empty page. Continue immediately while `hasMore` is true. Reuse the saved cursor on the next scheduled check. If the cursor is ahead of a restored database, the API returns 409. Reconcile from zero using stored message IDs.
+
+For immediate notification plus recovery, use a webhook and periodically reconcile receipts by `messageId`. The receipt feed is independent of webhook filters and pause state. Apply the same restrictions before acting on receipts. SSE `/api/events` remains suitable for connected frontends with short interruptions. Its in-memory sequence numbers are independent of durable receipt cursors.
 
 ## Custom frontends
 

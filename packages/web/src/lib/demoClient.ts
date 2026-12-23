@@ -39,6 +39,8 @@ import {
   type PrepareMessageRequest,
   type PrepareMessageResponse,
   type ReactMessageRequest,
+  type ReceiptQuery,
+  type ReceiptsResponse,
   type ReactMessageResponse,
   type RecomputeDecisionsRequest,
   type RecomputeDecisionsResponse,
@@ -573,6 +575,7 @@ export class DemoCommsHubClient implements CommsHubClientLike {
   private readonly subscribers = new Set<Subscriber>();
   private readonly uploadedAttachments = new Map<string, string>();
   private readonly lastSyncedOverride = new Map<string, number>();
+  private nextWebhookId = 1;
   private readonly webhooks = new Map<string, OutboundWebhook>();
   private readonly webhookDeliveries = new Map<string, WebhookDelivery[]>();
   private readonly bootedAt: number;
@@ -1497,19 +1500,27 @@ export class DemoCommsHubClient implements CommsHubClientLike {
     };
   }
 
+  async listReceipts(_query: ReceiptQuery = {}, signal?: AbortSignal): Promise<ReceiptsResponse> {
+    checkAbort(signal);
+    // Demo messages are seeded history. No live deliveries arrive here.
+    return { cursor: 0, hasMore: false, receipts: [] };
+  }
+
   async listWebhooks(signal?: AbortSignal): Promise<ListWebhooksResponse> {
     checkAbort(signal);
-    return { webhooks: [...this.webhooks.values()] };
+    return { supportsFilters: true, webhooks: [...this.webhooks.values()] };
   }
 
   async createWebhook(req: CreateWebhookRequest, signal?: AbortSignal): Promise<CreateWebhookResponse> {
     checkAbort(signal);
     const now = Date.now();
-    const id = `wh_demo_${this.webhooks.size + 1}`;
+    const id = `wh_demo_${this.nextWebhookId++}`;
     const webhook: OutboundWebhook = {
       id,
       url: req.url,
       events: req.events && req.events.length > 0 ? [...req.events] : ["*"],
+      filters: req.filters ?? {},
+      payloadMode: req.payloadMode ?? "full",
       enabled: req.enabled ?? true,
       description: req.description ?? null,
       hasSecret: true,
@@ -1532,6 +1543,8 @@ export class DemoCommsHubClient implements CommsHubClientLike {
       ...existing,
       url: patch.url ?? existing.url,
       events: patch.events ? [...patch.events] : existing.events,
+      filters: patch.filters ?? existing.filters,
+      payloadMode: patch.payloadMode ?? existing.payloadMode,
       enabled: patch.enabled ?? existing.enabled,
       description: patch.description !== undefined ? patch.description : existing.description,
       updatedAt: Date.now(),

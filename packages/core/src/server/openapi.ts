@@ -1,4 +1,5 @@
 import {
+  WEBHOOK_FILTER_SCHEMA, WEBHOOK_PAYLOAD_MODE_SCHEMA,
   CONTACT_ROLES,
   DECISION_ACTIONS,
   NOISE_KINDS,
@@ -230,16 +231,26 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
   AttachmentUploadRequest: obj({
     bytesBase64: { type: "string", contentEncoding: "base64" }, "name?": str, "mime?": str, "messageId?": str,
   }),
+  InboundReceipt: obj({
+    seq: int, channel: str, threadId: str, messageId: str, receivedAt: epochMs,
+  }),
+  ReceiptsResponse: obj({
+    cursor: int, hasMore: bool, receipts: list(ref("InboundReceipt")),
+  }),
+  WebhookFilters: WEBHOOK_FILTER_SCHEMA,
   Webhook: obj({
+    "filters?": ref("WebhookFilters"), "payloadMode?": WEBHOOK_PAYLOAD_MODE_SCHEMA,
     id: str, url: { type: "string", format: "uri" }, events: webhookEvents, enabled: bool,
     description: nullable("string"), hasSecret: bool, createdAt: epochMs, updatedAt: epochMs,
   }),
   CreateWebhookRequest: obj({
+    "filters?": ref("WebhookFilters"), "payloadMode?": { ...WEBHOOK_PAYLOAD_MODE_SCHEMA, default: "full" },
     url: { type: "string", format: "uri" }, "events?": { ...webhookEvents, minItems: 1, default: ["*"] },
     "secret?": { type: "string", minLength: 8, maxLength: 512, description: "Generated when omitted." },
     "enabled?": { type: "boolean", default: true }, "description?": nullable("string"),
   }),
   UpdateWebhookRequest: obj({
+    "filters?": ref("WebhookFilters"), "payloadMode?": WEBHOOK_PAYLOAD_MODE_SCHEMA,
     "url?": { type: "string", format: "uri" }, "events?": { ...webhookEvents, minItems: 1 },
     "secret?": { type: "string", minLength: 8, maxLength: 512 }, "enabled?": bool,
     "description?": nullable("string"),
@@ -250,7 +261,11 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     durationMs: int,
   }),
   WebhookPayload: obj({
-    id: str, type: oneOf([...WEBHOOK_EVENT_TYPES, "webhook.test"]), timestamp: epochMs, data: anyObject,
+    id: str, type: oneOf([...WEBHOOK_EVENT_TYPES, "webhook.test"]), timestamp: epochMs,
+    data: {
+      ...anyObject,
+      description: "Metadata deliveries contain only the available channel, threadId and messageId. Test events use synthetic data.",
+    },
   }),
   HubEvent: obj({
     seq: int, ts: epochMs,
@@ -311,6 +326,21 @@ const OPERATIONS: readonly Operation[] = [
         description: "Each data line holds one HubEvent.",
         content: { "text/event-stream": { schema: ref("HubEvent") } },
       },
+    },
+  }],
+  ["get", "/api/receipts", "listReceipts", "Events", "Check for individual incoming messages", ref("ReceiptsResponse"), {
+    description:
+      "Omit after to obtain the current cursor with no earlier messages. Pass that cursor as after to poll, " +
+      "or use 0 for all recorded arrivals. Keep a separate cursor for each channel selection. Save it after " +
+      "processing each page and continue while hasMore is true. These cursors are independent of SSE sequences.",
+    params: [
+      query("after", { ...int, minimum: 0, maximum: Number.MAX_SAFE_INTEGER }),
+      query("channel", { ...str, minLength: 1 }),
+      query("limit", { ...int, minimum: 1, maximum: 200, default: 50 }),
+    ],
+    responses: {
+      400: failure("Invalid cursor, channel or page size."),
+      409: failure("The cursor is ahead of this hub."),
     },
   }],
   ["get", "/api/threads", "listThreads", "Threads", "List inbox threads", ref("ThreadList"), {
@@ -404,7 +434,9 @@ const OPERATIONS: readonly Operation[] = [
     },
   }],
   ["get", "/api/webhooks", "listWebhooks", "Webhooks", "List outbound webhooks",
-    obj({ webhooks: list(ref("Webhook")) })],
+    obj({ webhooks: list(ref("Webhook")), "supportsFilters?": {
+      type: "boolean", description: "Require true before configuring filters or metadata delivery on older hubs.",
+    } })],
   ["post", "/api/webhooks", "createWebhook", "Webhooks", "Create an outbound webhook",
     obj({ webhook: ref("Webhook"), secret: { type: "string", description: "Signing secret, shown only once." } }),
     { status: 201, body: body(ref("CreateWebhookRequest")) }],

@@ -643,7 +643,7 @@ export class CommsHub {
       });
       ev = { ...ev, message: { ...ev.message, attachments } };
     }
-    const res = this.store.ingestEvent(ev);
+    const res = this.store.ingestEvent(ev, { live: true });
     const decision =
       res.thread && (res.kind === "created" || res.kind === "updated" || res.kind === "deleted")
         ? this.decisions.evaluateThreadOnEvent(res.thread, { enqueueModel: true })

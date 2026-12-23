@@ -224,7 +224,10 @@ export function ChannelHealthPanel({
         <div className="shrink-0 overflow-x-auto px-4 pt-3 pb-1">
           <TabsList>
             <TabsTrigger value="channels">Channels</TabsTrigger>
-            <TabsTrigger value="google">Google Permissions</TabsTrigger>
+            <TabsTrigger value="google" aria-label="Google Permissions">
+              <span className="sm:hidden">Google</span>
+              <span className="hidden sm:inline">Google Permissions</span>
+            </TabsTrigger>
             <TabsTrigger value="webhooks">Webhooks</TabsTrigger>
             <TabsTrigger value="mcp">MCP &amp; API</TabsTrigger>
           </TabsList>
@@ -309,7 +312,7 @@ export function ChannelHealthPanel({
           <IntegrationsPanel section="google" hub={hub} onGoogleConnected={onGoogleConnected} />
         </TabsContent>
         <TabsContent value="webhooks" keepMounted className="min-h-0 overflow-y-auto p-4">
-          <IntegrationsPanel section="webhooks" hub={hub} />
+          <IntegrationsPanel section="webhooks" hub={hub} channels={channels} />
         </TabsContent>
         <TabsContent value="mcp" className="min-h-0 overflow-y-auto p-4">
           <IntegrationsPanel section="mcp" hub={hub} />
