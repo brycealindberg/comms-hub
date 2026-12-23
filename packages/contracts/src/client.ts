@@ -16,6 +16,8 @@ import type {
   ListProfilesResponse,
   ListWebhooksResponse,
   OpenApiDocument,
+  ReceiptQuery,
+  ReceiptsResponse,
   RecomputeDecisionsRequest,
   RecomputeDecisionsResponse,
   RewriteMessageRequest,
@@ -33,6 +35,7 @@ import type {
   UpdateWebhookRequest,
   UpsertContactRequest,
   WebhookDeliveriesResponse,
+  WebhookOptions,
   WebhookResponse,
 } from "./api.ts";
 import type { CommsThread } from "./msgschema.ts";
@@ -288,15 +291,29 @@ export class CommsHubClient {
     return this.requestJson("GET", "/decisions/stats", { signal });
   }
 
+  listReceipts(query: ReceiptQuery = {}, signal?: AbortSignal): Promise<ReceiptsResponse> {
+    return this.requestJson("GET", "/receipts", { query: { ...query }, signal });
+  }
+
   listWebhooks(signal?: AbortSignal): Promise<ListWebhooksResponse> {
     return this.requestJson("GET", "/webhooks", { signal });
   }
 
-  createWebhook(req: CreateWebhookRequest, signal?: AbortSignal): Promise<CreateWebhookResponse> {
+  // Older hubs silently ignore new request fields and would send unrestricted full events.
+  private async checkWebhookOptions(options: WebhookOptions, signal?: AbortSignal): Promise<void> {
+    if ((options.filters !== undefined || options.payloadMode === "metadata") &&
+        (await this.listWebhooks(signal)).supportsFilters !== true) {
+      throw new CommsHubApiError(409, "unsupported_webhook_options", "Update the hub to use filters or metadata.");
+    }
+  }
+
+  async createWebhook(req: CreateWebhookRequest, signal?: AbortSignal): Promise<CreateWebhookResponse> {
+    await this.checkWebhookOptions(req, signal);
     return this.requestJson("POST", "/webhooks", { body: req, signal });
   }
 
-  updateWebhook(webhookId: string, patch: UpdateWebhookRequest, signal?: AbortSignal): Promise<WebhookResponse> {
+  async updateWebhook(webhookId: string, patch: UpdateWebhookRequest, signal?: AbortSignal): Promise<WebhookResponse> {
+    await this.checkWebhookOptions(patch, signal);
     return this.requestJson("PATCH", `/webhooks/${encodeURIComponent(webhookId)}`, { body: patch, signal });
   }
 

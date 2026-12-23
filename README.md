@@ -31,6 +31,10 @@ Verify a change with `npm run lint && npm run typecheck && npm test`. CI also ty
 
 Every channel is off until you enable it in `comms.config.json`, and sending stays off until `allowSends` is `true`. [docs/integrations.md](docs/integrations.md) covers channel selection, Google permissions, fast sync, MCP, REST and OpenAPI, webhooks, custom frontends and the Mac dashboard service (`ops/mac/install-dashboard.sh`).
 
+### Notify agents and apps
+
+Use **Channels & Bridges → Webhooks** to [subscribe to incoming messages](docs/integrations.md#notify-an-agent-or-app) across all channels or filter by channel, account, client, thread, sender, conversation type, attachment or keyword. Test a paused subscription with sample data. Agents without a public URL can [poll individual message receipts](docs/integrations.md#catch-up-without-a-public-endpoint) through MCP or REST and resume after downtime.
+
 ### Build a custom dashboard or frontend
 
 Run the built-in Base UI + shadcn web app or build your own UI on `@comms-hub/react` and `@comms-hub/contracts`:

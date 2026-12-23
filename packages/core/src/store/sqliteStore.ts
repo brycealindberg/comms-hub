@@ -45,12 +45,17 @@ import type {
   ThreadMessagesResponse,
   TranscriptStatus,
   UpdateThreadStateRequest,
+  ReceiptQuery,
+  ReceiptsResponse,
+  WebhookOptions,
+  WebhookPayload,
   WebhookDelivery,
   WebhookEventFilter,
 } from "@comms-hub/contracts";
 import { formatMessage, formatMessagePreview, stripInvisiblePreheaderNoise, truncatePreview } from "@comms-hub/contracts";
 import { normalizeEmail, normalizePhoneE164 } from "@comms-hub/adapter-sdk";
 import type { ClientConfig } from "../config.ts";
+import { HubError } from "../errors.ts";
 import { classifyThread } from "./classifier.ts";
 
 export interface StoredAttachmentRecord {
@@ -161,7 +166,7 @@ export interface IngestResult {
   readonly message?: CommsMessage;
 }
 
-export interface StoredWebhook {
+export interface StoredWebhook extends WebhookOptions {
   readonly id: string;
   readonly url: string;
   readonly events: readonly WebhookEventFilter[];
@@ -413,6 +418,14 @@ CREATE TABLE IF NOT EXISTS decision_feedback (
 
 CREATE INDEX IF NOT EXISTS idx_decision_feedback_thread ON decision_feedback(thread_id, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS inbound_receipts (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  message_id TEXT NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
+  channel TEXT NOT NULL,
+  received_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_receipts_channel ON inbound_receipts(channel, seq);
+
 CREATE TABLE IF NOT EXISTS outbound_webhooks (
   id TEXT PRIMARY KEY,
   url TEXT NOT NULL,
@@ -423,6 +436,13 @@ CREATE TABLE IF NOT EXISTS outbound_webhooks (
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS webhook_pending (
+  id TEXT PRIMARY KEY,
+  webhook_id TEXT NOT NULL REFERENCES outbound_webhooks(id) ON DELETE CASCADE,
+  payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_pending_hook ON webhook_pending(webhook_id);
 
 CREATE TABLE IF NOT EXISTS webhook_deliveries (
   id TEXT PRIMARY KEY,
@@ -585,6 +605,9 @@ export class SqliteStore {
     this.db.exec("PRAGMA cache_size = -32000;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec(SCHEMA_SQL);
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('outbound_webhooks') WHERE name = 'options_json'").get()) {
+      this.db.exec("ALTER TABLE outbound_webhooks ADD COLUMN options_json TEXT NOT NULL DEFAULT '{}'");
+    }
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('outbox') WHERE name = 'options_json'").get()) {
       this.db.exec("ALTER TABLE outbox ADD COLUMN options_json TEXT NOT NULL DEFAULT '{}'");
     }
@@ -1261,7 +1284,7 @@ export class SqliteStore {
     return contacts;
   }
 
-  ingestEvent(ev: InboundEvent): IngestResult {
+  ingestEvent(ev: InboundEvent, options?: { live: boolean }): IngestResult {
     return this.withTransaction(() => {
       if (ev.cursor) {
         this.setCursorInternal(ev.channel, ev.accountId, ev.cursor);
@@ -1422,6 +1445,12 @@ export class SqliteStore {
               ev.message.extra ? JSON.stringify(ev.message.extra) : null,
               msgId,
             );
+        }
+
+        // History imports use the same upsert but must never wake proactive consumers.
+        if (options?.live && created && !ev.message.isFromMe && !ev.message.deleted) {
+          this.db.prepare("INSERT INTO inbound_receipts(message_id, channel, received_at) VALUES (?, ?, ?)")
+            .run(msgId, ev.channel, now);
         }
 
         const nextTranscripts = (ev.message.attachments ?? [])
@@ -3268,12 +3297,55 @@ export class SqliteStore {
     };
   }
 
+  listReceipts({ after, channel, limit = 50 }: ReceiptQuery = {}): ReceiptsResponse {
+    if ((after !== undefined && (!Number.isSafeInteger(after) || after < 0)) ||
+        !Number.isInteger(limit) || limit < 1 || limit > 200 ||
+        (channel !== undefined && (typeof channel !== "string" || !channel.trim()))) {
+      throw new HubError(400, "invalid_request", "Expected a nonnegative cursor, limit 1–200 and optional channel");
+    }
+    const head = Number(this.db.prepare("SELECT COALESCE(MAX(seq), 0) AS head FROM inbound_receipts").get()!.head);
+    if (after === undefined) return { cursor: head, hasMore: false, receipts: [] };
+    if (after > head) throw new HubError(409, "cursor_ahead", "Receipt cursor is ahead of this hub");
+    const rows = this.db.prepare(
+      `SELECT r.seq, r.channel, r.message_id, r.received_at, m.thread_id
+       FROM inbound_receipts r JOIN messages m ON m.id = r.message_id
+       WHERE r.seq > ? AND r.seq <= ? ${channel === undefined ? "" : "AND r.channel = ?"}
+       ORDER BY r.seq LIMIT ?`,
+    ).all(after, head, ...(channel === undefined ? [] : [channel]), limit + 1);
+    const receipts = rows.slice(0, limit).map(row => ({
+      seq: Number(row.seq), channel: String(row.channel), messageId: String(row.message_id),
+      threadId: String(row.thread_id), receivedAt: Number(row.received_at),
+    }));
+    const hasMore = rows.length > limit;
+    return { cursor: hasMore ? receipts.at(-1)!.seq : head, hasMore, receipts };
+  }
+
+  enqueueWebhook(webhookId: string, payload: WebhookPayload, capacity: number): boolean {
+    const result = this.db.prepare(
+      `INSERT INTO webhook_pending(id, webhook_id, payload_json)
+       SELECT ?, ?, ? WHERE (SELECT COUNT(*) FROM webhook_pending WHERE webhook_id = ?) < ?`,
+    ).run(payload.id, webhookId, JSON.stringify(payload), webhookId, capacity);
+    return Number(result.changes) === 1;
+  }
+
+  pendingWebhooks(id: string, limit: number): WebhookPayload[] {
+    const rows = this.db.prepare(
+      "SELECT payload_json FROM webhook_pending WHERE webhook_id = ? ORDER BY rowid LIMIT ?",
+    ).all(id, limit);
+    return rows.map(row => JSON.parse(String(row.payload_json)) as WebhookPayload);
+  }
+
+  clearPendingWebhooks(id: string): void {
+    this.db.prepare("DELETE FROM webhook_pending WHERE webhook_id = ?").run(id);
+  }
+
   listWebhooks(): StoredWebhook[] {
     const rows = this.db.prepare("SELECT * FROM outbound_webhooks ORDER BY created_at, rowid").all() as SqlRow[];
     return rows.map((r) => ({
       id: String(r.id),
       url: String(r.url),
       events: safeJsonParse<WebhookEventFilter[]>(r.events_json, []),
+      ...JSON.parse(String(r.options_json)) as WebhookOptions,
       secret: String(r.secret),
       enabled: Number(r.enabled) === 1,
       description: r.description == null ? null : String(r.description),
@@ -3285,11 +3357,12 @@ export class SqliteStore {
   saveWebhook(hook: StoredWebhook): void {
     this.db
       .prepare(
-        `INSERT INTO outbound_webhooks (id, url, events_json, secret, enabled, description, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO outbound_webhooks (id, url, events_json, secret, enabled, description, created_at, updated_at, options_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            url = excluded.url,
            events_json = excluded.events_json,
+           options_json = excluded.options_json,
            secret = excluded.secret,
            enabled = excluded.enabled,
            description = excluded.description,
@@ -3297,7 +3370,7 @@ export class SqliteStore {
       )
       .run(
         hook.id, hook.url, JSON.stringify(hook.events), hook.secret, hook.enabled ? 1 : 0,
-        hook.description, hook.createdAt, hook.updatedAt,
+        hook.description, hook.createdAt, hook.updatedAt, JSON.stringify({ filters: hook.filters, payloadMode: hook.payloadMode }),
       );
   }
 
@@ -3318,6 +3391,7 @@ export class SqliteStore {
           d.webhookId,
         );
       if (Number(inserted.changes) === 0) return;
+      this.db.prepare("DELETE FROM webhook_pending WHERE id = ? AND webhook_id = ?").run(d.id, d.webhookId);
       this.db
         .prepare(
           `DELETE FROM webhook_deliveries WHERE webhook_id = ? AND rowid NOT IN (

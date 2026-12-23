@@ -1,21 +1,17 @@
 import type { AdapterHealth } from "@comms-hub/contracts";
-import { InfoIcon, KeyRoundIcon, Trash2Icon, WebhookIcon } from "lucide-react";
-import { useCallback, useEffect, useState, type SyntheticEvent } from "react";
+import { InfoIcon, KeyRoundIcon } from "lucide-react";
+import { lazy, Suspense, useEffect, useState } from "react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Skeleton } from "@/components/ui/skeleton";
-import { Switch } from "@/components/ui/switch";
 
 import { formatStatusLabel } from "./channelMeta";
 import {
   CodeSnippet,
-  errorMessage,
   GoogleAccountList,
   GoogleAuthDialog,
   hubRequest,
@@ -26,6 +22,8 @@ import {
   type GooglePresetId,
   type HubConnection,
 } from "./GoogleAuthDialog";
+
+const WebhooksSection = lazy(async () => ({ default: (await import("./WebhooksSection")).WebhooksSection }));
 
 export type IntegrationSection = "channels" | "google" | "webhooks" | "mcp";
 
@@ -187,315 +185,6 @@ function GoogleSection({ hub, onConnected }: { hub: HubConnection; onConnected?:
   );
 }
 
-const WEBHOOK_EVENTS = ["message.received", "message.sent", "decision.updated", "channel.status", "*"] as const;
-
-interface Webhook {
-  readonly id: string;
-  readonly url: string;
-  readonly events: readonly string[];
-  readonly enabled: boolean;
-  readonly description?: string | null;
-}
-
-interface Delivery {
-  readonly id?: string;
-  readonly eventType?: string;
-  readonly statusCode?: number | null;
-  readonly ok?: boolean;
-  readonly attempts?: number;
-  readonly error?: string | null;
-  readonly deliveredAt?: number;
-  readonly durationMs?: number;
-}
-
-type WebhookList =
-  | { readonly kind: "loading" }
-  | { readonly kind: "unavailable" }
-  | { readonly kind: "error"; readonly message: string }
-  | { readonly kind: "ready"; readonly webhooks: readonly Webhook[] };
-
-function deliverySummary(delivery: Delivery): string {
-  const outcome = delivery.ok ? "Delivered" : "Failed";
-  const code = delivery.statusCode ? ` · HTTP ${delivery.statusCode}` : "";
-  const duration = delivery.durationMs !== undefined ? ` · ${delivery.durationMs} ms` : "";
-  const error = !delivery.ok && delivery.error ? ` · ${delivery.error}` : "";
-  return `${outcome}${code}${duration}${error}`;
-}
-
-function WebhookRow({ hub, webhook, onChanged }: { hub: HubConnection; webhook: Webhook; onChanged: () => Promise<void> }) {
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState<string | null>(null);
-  const [deliveries, setDeliveries] = useState<readonly Delivery[] | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState(false);
-  const path = `/webhooks/${encodeURIComponent(webhook.id)}`;
-
-  const run = async (task: () => Promise<void>) => {
-    setBusy(true);
-    setMessage(null);
-    try {
-      await task();
-    } catch (err) {
-      setMessage(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const loadDeliveries = async () => {
-    const res = await hubRequest<{ deliveries?: Delivery[] } | Delivery[]>(hub, "GET", `${path}/deliveries`);
-    setDeliveries(Array.isArray(res) ? res : (res?.deliveries ?? []));
-  };
-
-  const test = () =>
-    run(async () => {
-      const res = await hubRequest<Delivery & { delivery?: Delivery }>(hub, "POST", `${path}/test`, {});
-      setMessage(`Test: ${deliverySummary(res?.delivery ?? res ?? {})}`);
-      if (deliveries) await loadDeliveries();
-    });
-
-  return (
-    <li className="flex min-w-0 flex-col gap-2 rounded-lg border border-border px-3 py-2">
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <span className="min-w-0 flex-1 truncate font-mono text-xs">{webhook.url}</span>
-        <Label className="text-xs font-normal">
-          <Switch
-            size="sm"
-            checked={webhook.enabled}
-            disabled={busy}
-            onCheckedChange={(enabled) =>
-              void run(async () => {
-                await hubRequest(hub, "PATCH", path, { enabled });
-                await onChanged();
-              })
-            }
-          />
-          {webhook.enabled ? "Enabled" : "Paused"}
-        </Label>
-      </div>
-      {webhook.description && <span className="text-xs text-muted-foreground">{webhook.description}</span>}
-      <div className="flex flex-wrap gap-1">
-        {webhook.events.map((event) => (
-          <Badge key={event} variant="secondary">
-            {event}
-          </Badge>
-        ))}
-      </div>
-      <div className="flex flex-wrap items-center gap-1">
-        <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => void test()}>
-          Test
-        </Button>
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          disabled={busy}
-          onClick={() => (deliveries ? setDeliveries(null) : void run(loadDeliveries))}
-        >
-          {deliveries ? "Hide deliveries" : "Recent deliveries"}
-        </Button>
-        {confirmDelete ? (
-          <>
-            <Button
-              type="button"
-              variant="destructive"
-              size="sm"
-              disabled={busy}
-              onClick={() =>
-                void run(async () => {
-                  await hubRequest(hub, "DELETE", path);
-                  await onChanged();
-                })
-              }
-            >
-              Confirm delete
-            </Button>
-            <Button type="button" variant="ghost" size="sm" onClick={() => setConfirmDelete(false)}>
-              Cancel
-            </Button>
-          </>
-        ) : (
-          <Button type="button" variant="ghost" size="sm" onClick={() => setConfirmDelete(true)}>
-            <Trash2Icon />
-            Delete
-          </Button>
-        )}
-      </div>
-      {message && (
-        <p className="text-xs break-words text-muted-foreground" aria-live="polite">
-          {message}
-        </p>
-      )}
-      {deliveries && (
-        <ul className="flex flex-col gap-1 text-xs text-muted-foreground">
-          {deliveries.length === 0 && <li>No deliveries yet.</li>}
-          {deliveries.slice(0, 10).map((delivery, index) => (
-            <li key={delivery.id ?? index} className="flex flex-wrap gap-x-2 tabular-nums">
-              {delivery.deliveredAt !== undefined && <span>{new Date(delivery.deliveredAt).toLocaleString()}</span>}
-              <span className="font-mono">{delivery.eventType}</span>
-              <span className={delivery.ok ? undefined : "text-status-danger-foreground"}>
-                {deliverySummary(delivery)}
-              </span>
-            </li>
-          ))}
-        </ul>
-      )}
-    </li>
-  );
-}
-
-function WebhooksSection({ hub }: { hub: HubConnection }) {
-  const { baseUrl, token, demo } = hub;
-  const [list, setList] = useState<WebhookList>({ kind: "loading" });
-  const [url, setUrl] = useState("");
-  const [description, setDescription] = useState("");
-  const [events, setEvents] = useState<readonly string[]>(["message.received"]);
-  const [saving, setSaving] = useState(false);
-  const [formError, setFormError] = useState<string | null>(null);
-  const [secret, setSecret] = useState<string | null>(null);
-
-  const refresh = useCallback(async () => {
-    if (demo) return;
-    try {
-      const res = await hubRequest<{ webhooks?: Webhook[] } | Webhook[]>({ baseUrl, token }, "GET", "/webhooks");
-      setList({ kind: "ready", webhooks: Array.isArray(res) ? res : (res?.webhooks ?? []) });
-    } catch (err) {
-      setList(
-        err instanceof HubRequestError && err.status === 404
-          ? { kind: "unavailable" }
-          : { kind: "error", message: errorMessage(err) },
-      );
-    }
-  }, [baseUrl, token, demo]);
-
-  useEffect(() => {
-    void refresh();
-  }, [refresh]);
-
-  if (demo) {
-    return <Notice title="Demo mode">Webhooks need a running hub. Nothing is sent from the demo.</Notice>;
-  }
-  if (list.kind === "loading") return <Skeleton className="h-48 rounded-xl" />;
-  if (list.kind === "unavailable") {
-    return (
-      <Notice title="Webhooks are not available on this hub">
-        This hub has no /api/webhooks route yet. Update the hub, then reopen this tab.
-      </Notice>
-    );
-  }
-  if (list.kind === "error") {
-    return (
-      <Alert variant="destructive">
-        <AlertTitle>Could not load webhooks</AlertTitle>
-        <AlertDescription>{list.message}</AlertDescription>
-        <Button type="button" variant="outline" size="sm" className="mt-2 w-fit" onClick={() => void refresh()}>
-          Retry
-        </Button>
-      </Alert>
-    );
-  }
-
-  const create = async (event: SyntheticEvent) => {
-    event.preventDefault();
-    setSaving(true);
-    setFormError(null);
-    setSecret(null);
-    try {
-      const res = await hubRequest<{ secret?: string; webhook?: { secret?: string } }>(hub, "POST", "/webhooks", {
-        url: url.trim(),
-        events,
-        ...(description.trim() ? { description: description.trim() } : {}),
-      });
-      setSecret(res?.secret ?? res?.webhook?.secret ?? null);
-      setUrl("");
-      setDescription("");
-      await refresh();
-    } catch (err) {
-      setFormError(errorMessage(err));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  return (
-    <div className="flex min-w-0 flex-col gap-3">
-      {secret && (
-        <Alert variant="warning">
-          <KeyRoundIcon />
-          <AlertTitle>Copy the signing secret now. It is shown only once.</AlertTitle>
-          <AlertDescription className="flex min-w-0 flex-col gap-2">
-            <CodeSnippet value={secret} label="Copy secret" />
-            <Button type="button" variant="outline" size="sm" className="w-fit" onClick={() => setSecret(null)}>
-              I saved it
-            </Button>
-          </AlertDescription>
-        </Alert>
-      )}
-
-      <Card size="sm">
-        <CardHeader>
-          <CardTitle>Add webhook</CardTitle>
-          <CardDescription>The hub POSTs signed JSON events to your URL.</CardDescription>
-        </CardHeader>
-        <CardContent>
-          <form className="flex flex-col gap-3" onSubmit={(event) => void create(event)}>
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="webhook-url">URL</Label>
-              <Input
-                id="webhook-url"
-                type="url"
-                required
-                value={url}
-                placeholder="https://example.com/hooks/comms"
-                onChange={(event) => setUrl(event.target.value)}
-              />
-            </div>
-            <fieldset className="flex flex-wrap gap-x-4 gap-y-2.5">
-              <legend className="mb-2 text-sm font-medium">Events</legend>
-              {WEBHOOK_EVENTS.map((name) => (
-                <Label key={name} className="font-mono text-xs font-normal">
-                  <Checkbox
-                    checked={events.includes(name)}
-                    onCheckedChange={(checked) =>
-                      setEvents((current) => {
-                        if (!checked) return current.filter((e) => e !== name);
-                        return name === "*" ? ["*"] : [...current.filter((e) => e !== "*"), name];
-                      })
-                    }
-                  />
-                  {name === "*" ? "* (all events)" : name}
-                </Label>
-              ))}
-            </fieldset>
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="webhook-description">Description (optional)</Label>
-              <Input
-                id="webhook-description"
-                value={description}
-                onChange={(event) => setDescription(event.target.value)}
-              />
-            </div>
-            {formError && <p className="text-sm text-status-danger-foreground">{formError}</p>}
-            <Button type="submit" className="w-fit" disabled={saving || events.length === 0}>
-              <WebhookIcon />
-              {saving ? "Adding…" : "Add webhook"}
-            </Button>
-          </form>
-        </CardContent>
-      </Card>
-
-      {list.webhooks.length === 0 ? (
-        <p className="text-sm text-muted-foreground">No webhooks yet.</p>
-      ) : (
-        <ul className="flex min-w-0 flex-col gap-2">
-          {list.webhooks.map((webhook) => (
-            <WebhookRow key={webhook.id} hub={hub} webhook={webhook} onChanged={refresh} />
-          ))}
-        </ul>
-      )}
-    </div>
-  );
-}
-
 function defaultHubUrl(baseUrl: string): string {
   const origin = baseUrl || (typeof window === "undefined" ? "" : window.location.origin);
   return origin.replace(/:(4741|5173)$/, ":4740");
@@ -592,6 +281,12 @@ function McpSection({ hub }: { hub: HubConnection }) {
 export function IntegrationsPanel({ section, hub, channels = [], onGoogleConnected }: IntegrationsPanelProps) {
   if (section === "channels") return <ChannelsOverview channels={channels} />;
   if (section === "google") return <GoogleSection hub={hub} onConnected={onGoogleConnected} />;
-  if (section === "webhooks") return <WebhooksSection hub={hub} />;
+  if (section === "webhooks") {
+    return (
+      <Suspense fallback={<p role="status">Loading webhooks…</p>}>
+        <WebhooksSection hub={hub} channels={channels} />
+      </Suspense>
+    );
+  }
   return <McpSection hub={hub} />;
 }

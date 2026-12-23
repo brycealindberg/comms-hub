@@ -25,6 +25,7 @@ import { compareThreadsByDecisionPriority } from "@/components/comms/decisionMet
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { useTheme } from "@/hooks/use-theme";
+import { DemoCommsHubClient } from "@/lib/demoClient";
 import { createHubClient } from "@/lib/hubClient";
 import { cn } from "@/lib/utils";
 
@@ -185,8 +186,12 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
   }, []);
 
   const hubConnection = useMemo(
-    () => ({ baseUrl: typeof window === "undefined" ? "" : window.location.origin, demo: demoMode }),
-    [demoMode],
+    () => ({
+      baseUrl: typeof window === "undefined" ? "" : window.location.origin,
+      demo: demoMode,
+      demoClient: client instanceof DemoCommsHubClient ? client : undefined,
+    }),
+    [client, demoMode],
   );
 
   const handleGoogleConnected = useCallback(() => {

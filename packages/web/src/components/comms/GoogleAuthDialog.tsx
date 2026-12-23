@@ -15,12 +15,14 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
+import type { DemoCommsHubClient } from "@/lib/demoClient";
 import { cn } from "@/lib/utils";
 
 export interface HubConnection {
   readonly baseUrl: string;
   readonly token?: string;
   readonly demo?: boolean;
+  readonly demoClient?: DemoCommsHubClient;
 }
 
 export class HubRequestError extends Error {
