@@ -233,6 +233,7 @@ export class CommsHub {
       store: this.store,
       broker: this.broker,
       allowPrivateUrls: this.config.webhooks.allowPrivateUrls,
+      allowedPrivateUrls: this.config.webhooks.allowedPrivateUrls ?? [],
       fetchImpl: opts.fetchImpl,
       nowFn: this.nowFn,
       ...opts.webhooks,
