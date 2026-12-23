@@ -50,7 +50,9 @@ export function isPrivateAddress(address: string): boolean {
   return family === 0 || PRIVATE_NETWORKS.check(bare, family === 6 ? "ipv6" : "ipv4");
 }
 
-export function validateWebhookUrl(raw: unknown, allowPrivateUrls = false): string {
+export function validateWebhookUrl(
+  raw: unknown, allowPrivateUrls = false, allowedPrivateUrls: readonly string[] = [],
+): string {
   const url = typeof raw === "string" && raw.length <= 2048 ? URL.parse(raw) : null;
   if (!url || (url.protocol !== "http:" && url.protocol !== "https:")) {
     throw new HubError(400, "invalid_webhook_url", "Webhook url must be an absolute http or https URL");
@@ -58,19 +60,19 @@ export function validateWebhookUrl(raw: unknown, allowPrivateUrls = false): stri
   if (url.username || url.password) {
     throw new HubError(400, "invalid_webhook_url", "Webhook url must not contain credentials");
   }
+  url.hash = "";
   if (!allowPrivateUrls) {
     const host = url.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
     const blocked = isIP(host)
       ? isPrivateAddress(host)
       : !host.includes(".") || /\.(localhost|local|internal|lan|home\.arpa)$/.test(host);
-    if (blocked) {
+    if (blocked && !(isIP(host) && allowedPrivateUrls.includes(url.href))) {
       throw new HubError(
         400, "private_webhook_url",
-        "Webhook url points to a private address. Set webhooks.allowPrivateUrls to allow it",
+        "Private webhook target blocked. Configure an exact IP URL in webhooks.allowedPrivateUrls",
       );
     }
   }
-  url.hash = "";
   return url.href;
 }
 
@@ -224,6 +226,7 @@ export interface WebhookDispatcherOptions {
   readonly store: SqliteStore;
   readonly broker: EventBroker;
   readonly allowPrivateUrls?: boolean;
+  readonly allowedPrivateUrls?: readonly string[];
   readonly fetchImpl?: typeof fetch;
   readonly nowFn?: () => number;
   readonly timeoutMs?: number;
@@ -233,6 +236,7 @@ export interface WebhookDispatcherOptions {
 export class WebhookDispatcher {
   private readonly store: SqliteStore;
   private readonly allowPrivateUrls: boolean;
+  private readonly allowedPrivateUrls: readonly string[];
   private readonly transport: WebhookTransport;
   private readonly nowFn: () => number;
   private readonly timeoutMs: number;
@@ -247,6 +251,7 @@ export class WebhookDispatcher {
   constructor(opts: WebhookDispatcherOptions) {
     this.store = opts.store;
     this.allowPrivateUrls = opts.allowPrivateUrls ?? false;
+    this.allowedPrivateUrls = [...(opts.allowedPrivateUrls ?? [])];
     this.transport = opts.fetchImpl
       ? createFetchTransport(opts.fetchImpl)
       : createSocketTransport(this.allowPrivateUrls);
@@ -269,7 +274,7 @@ export class WebhookDispatcher {
     const now = this.nowFn();
     const hook: StoredWebhook = {
       id: `wh_${randomUUID()}`,
-      url: validateWebhookUrl(req?.url, this.allowPrivateUrls),
+      url: validateWebhookUrl(req?.url, this.allowPrivateUrls, this.allowedPrivateUrls),
       filters: req.filters === undefined ? {} : parseFilters(req.filters),
       payloadMode: req.payloadMode === undefined ? "full" : parsePayloadMode(req.payloadMode),
       events: req.events === undefined ? ["*"] : parseEvents(req.events),
@@ -290,7 +295,7 @@ export class WebhookDispatcher {
       ...current,
       ...(patch?.filters !== undefined && { filters: parseFilters(patch.filters) }),
       ...(patch?.payloadMode !== undefined && { payloadMode: parsePayloadMode(patch.payloadMode) }),
-      ...(patch?.url !== undefined && { url: validateWebhookUrl(patch.url, this.allowPrivateUrls) }),
+      ...(patch?.url !== undefined && { url: validateWebhookUrl(patch.url, this.allowPrivateUrls, this.allowedPrivateUrls) }),
       ...(patch?.events !== undefined && { events: parseEvents(patch.events) }),
       ...(patch?.secret !== undefined && { secret: parseSecret(patch.secret) }),
       ...(patch?.enabled !== undefined && { enabled: parseEnabled(patch.enabled) }),
@@ -485,7 +490,7 @@ export class WebhookDispatcher {
       attempts += 1;
       let retryable: boolean;
       try {
-        const url = validateWebhookUrl(hook.url, this.allowPrivateUrls);
+        const url = validateWebhookUrl(hook.url, this.allowPrivateUrls, this.allowedPrivateUrls);
         const signal = AbortSignal.any([cancelled, AbortSignal.timeout(this.timeoutMs)]);
         statusCode = await untilAborted(this.transport(url, { headers, body, signal }), signal);
         error = statusCode >= 200 && statusCode < 300 ? null : `HTTP ${statusCode}`;

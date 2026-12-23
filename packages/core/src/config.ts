@@ -1,5 +1,6 @@
 import type { VoiceConfig } from "@comms-hub/voice";
 import type { StyleConfig } from "@comms-hub/style";
+import { isIP } from "node:net";
 import { existsSync, readFileSync } from "node:fs";
 import type {
   AdapterDisplayMeta,
@@ -170,6 +171,7 @@ export interface DecisionConfig {
 export interface WebhooksConfig {
   /** Lets outbound webhooks target loopback, private and link-local addresses (self-hosted LAN). */
   readonly allowPrivateUrls: boolean;
+  readonly allowedPrivateUrls?: readonly string[];
 }
 
 export interface CommsHubConfig {
@@ -295,6 +297,17 @@ function asStringList(raw: unknown, name: string): string[] {
     throw new Error(`Invalid config: ${name} must be an array of strings`);
   }
   return [...new Set(raw.map((value: string) => value.trim()).filter(Boolean))];
+}
+
+function privateTargets(raw: unknown): string[] {
+  return asStringList(raw, "webhooks.allowedPrivateUrls").map(value => {
+    const url = URL.parse(value);
+    if (!url || !["http:", "https:"].includes(url.protocol) || url.username || url.password ||
+        value.includes("#") || !isIP(url.hostname.replace(/^\[|\]$/g, ""))) {
+      throw new Error("Invalid config: webhooks.allowedPrivateUrls requires HTTP(S) IP literals without credentials or fragments");
+    }
+    return url.href;
+  });
 }
 
 function ensureUnsortedClient(clients: readonly ClientConfig[]): ClientConfig[] {
@@ -510,7 +523,10 @@ export function validateConfig(
     auth,
     policy,
     media,
-    webhooks: { allowPrivateUrls: input.webhooks?.allowPrivateUrls === true },
+    webhooks: {
+      allowPrivateUrls: input.webhooks?.allowPrivateUrls === true,
+      allowedPrivateUrls: privateTargets(input.webhooks?.allowedPrivateUrls),
+    },
     clients,
     channels,
     ownerNames: asStringList(input.ownerNames, "ownerNames"),

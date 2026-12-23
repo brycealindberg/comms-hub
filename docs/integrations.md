@@ -130,6 +130,21 @@ REST and MCP keep their original defaults when fields are omitted. These are all
 - Enable with `PATCH /api/webhooks/{id}` and `{"enabled":true}`. Edit any options in the dashboard or by PATCH. Omitted fields stay unchanged. A supplied `filters` object replaces all filters, and `{}` clears them.
 - Pause, delete or change routing, content mode or secret to cancel pending work. Requests already sent may still arrive. Changing only the description keeps the queue. Deleting the subscription also removes its delivery history.
 
+### Deliver to one private receiver
+
+For a private network, keep the general private address block enabled. Add the exact destination to the server configuration and restart the Hub.
+
+```json
+{
+  "webhooks": {
+    "allowPrivateUrls": false,
+    "allowedPrivateUrls": ["https://10.0.0.12:8443/events/inbound"]
+  }
+}
+```
+
+Use a literal IP address. The scheme, address, port, path and query must match the configured URL after URL normalization. Names, wildcards, credentials and fragments are not accepted in the list. Removing an entry also blocks subsequent delivery to that address after restart. Other private addresses and DNS names resolving to private addresses remain blocked. Use a certificate valid for the IP or a trusted encrypted network tunnel. Verify the signature and read the actual messages separately with an authenticated agent.
+
 ### Match just the events you need
 
 Choose from `message.received`, `message.sent`, `message.updated`, `thread.updated`, `decision.updated`, `channel.status`, `outbox.updated` and `*`. For example, to receive direct Gmail or Slack messages containing either of two phrases, add these filters to the incoming message subscription.
