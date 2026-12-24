@@ -11,6 +11,7 @@ import type {
   AdapterTransport,
   AdapterWebhookRequest,
   ChannelAdapter,
+  CommsReaction,
   ChannelId,
   FullReadEnvelope,
   HistoryOptions,
@@ -54,6 +55,11 @@ function isObject(value: unknown): value is Json {
 
 function str(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
+}
+
+function isReaction(value: unknown): value is CommsReaction {
+  return isObject(value) && !!str(value.key) && !!str(value.sender) &&
+    [value.emoji, value.senderId, value.externalId].every(v => v === undefined || v === null || typeof v === "string");
 }
 
 function shortError(value: unknown): string | null {
@@ -179,7 +185,7 @@ export class HttpBridgeAdapter implements ChannelAdapter {
           text: message.text,
           edits: Array.isArray(message.edits) ? message.edits : [],
           deleted: message.deleted === true,
-          reactions: Array.isArray(message.reactions) ? message.reactions : [],
+          reactions: Array.isArray(message.reactions) ? message.reactions.filter(isReaction) : [],
           attachments: Array.isArray(message.attachments) ? message.attachments : [],
           truncated: message.truncated === true,
         } as (InboundEvent & { kind: "message.upserted" })["message"],
@@ -190,7 +196,7 @@ export class HttpBridgeAdapter implements ChannelAdapter {
       const { reaction } = raw;
       const valid = raw.kind === "message.edited"
         ? typeof raw.text === "string" && Number.isFinite(raw.ts)
-        : isObject(reaction) && str(reaction.key) && str(reaction.sender);
+        : isReaction(reaction);
       if (!str(raw.externalMessageId) || !valid) throw new Error(`Bridge ${raw.kind} event is incomplete`);
       return { ...(raw as unknown as InboundEvent), channel: this.manifest.id, accountId } as InboundEvent;
     }

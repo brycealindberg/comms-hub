@@ -1694,7 +1694,8 @@ export class SqliteStore {
         if (!row) return { kind: "noop", thread: null };
         const before = this.getMessageById(String(row.id));
         const message = ev.kind === "message.edited"
-          ? before?.text === ev.text ? before : this.applyMessageEdit(String(row.id), ev.text, ev.ts)
+          // A re-sync replays old edits, and a backfill sends the newest first.
+          ? before && Math.max(0, ...before.edits.map((e) => e.ts ?? 0)) >= ev.ts ? before : this.applyMessageEdit(String(row.id), ev.text, ev.ts)
           : this.updateMessageReaction(String(row.id), ev.reaction, Boolean(ev.removed));
         if (!message || !before || JSON.stringify(message) === JSON.stringify(before)) return { kind: "noop", thread: null };
         return {
@@ -2565,6 +2566,7 @@ export class SqliteStore {
     return this.withTransaction(() => {
       const msg = this.getMessageById(messageId);
       if (!msg || msg.deleted) return null;
+      if (msg.text === newText) return msg;
       const edits = [...msg.edits, { ts, text: msg.text }];
       this.db.prepare("UPDATE messages SET text = ?, edits_json = ? WHERE id = ?")
         .run(newText, JSON.stringify(edits), messageId);

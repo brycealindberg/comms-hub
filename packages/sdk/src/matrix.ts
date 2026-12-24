@@ -496,22 +496,31 @@ export class MatrixAdapter implements ChannelAdapter {
         continue;
       }
 
+      // Pages run newest first, so a reaction or edit can come before its message.
+      const held: InboundEvent[] = [];
       let from: string | undefined;
       for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
         const page = await this.messagesWithRetry(id, pageSize, from);
         const chunk = Array.isArray(page.chunk) ? page.chunk : [];
         if (chunk.length === 0) break;
 
+        const later: InboundEvent[] = [];
         for (const ev of this.events(id, room, [...chunk].reverse())) {
-          if (ev.kind === "message.upserted") messagesEmitted += 1;
+          if (ev.kind !== "message.upserted") {
+            later.push({ ...ev, cursor: undefined });
+            continue;
+          }
+          messagesEmitted += 1;
           yield { ...ev, cursor: undefined };
         }
+        held.unshift(...later);
 
         if (!page.end || page.end === from || chunk.length < pageSize) {
           break;
         }
         from = page.end;
       }
+      yield* held;
 
       threadsProcessed += 1;
       opts.onProgress?.({

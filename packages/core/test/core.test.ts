@@ -1060,11 +1060,12 @@ test("reactions and edits from the channel survive a re-sync and can be taken ba
   assert.equal(hub.ingestInboundEvent(echo).ingested, false);
   await hub.reactMessage(stored().id, { emoji: "❤️" });
   assert.equal(calls.length, 1);
-  hub.ingestInboundEvent({ kind: "message.edited", ...target, text: "second", ts: 9 });
-  hub.ingestInboundEvent(sent);
+  const second = { kind: "message.edited", ...target, text: "second", ts: 9 } as const;
+  const third = { ...second, text: "third", ts: 12 };
+  for (const ev of [second, third, sent, second, third]) hub.ingestInboundEvent(ev);
   assert.deepEqual(ids(), ["$ada", "$mine"]);
-  assert.equal(stored().text, "second");
-  assert.deepEqual(stored().edits.map(e => e.text), ["first"]);
+  assert.equal(stored().text, "third");
+  assert.deepEqual(stored().edits.map(e => e.text), ["first", "second"]);
 
   await hub.reactMessage(stored().id, { emoji: "❤️", remove: true });
   assert.deepEqual(calls[1], ["m1", "❤", true, "$mine"]);

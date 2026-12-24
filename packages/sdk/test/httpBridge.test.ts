@@ -371,6 +371,13 @@ test("Matrix sync delivers reactions, edits and redactions made on the phone", a
     ({ type, event_id: id, sender, origin_server_ts: 5, content, ...more });
   const fetchImpl: typeof fetch = async (input) => {
     if (String(input).endsWith("/whoami")) return Response.json({ user_id: "@self:example" });
+    const page = new URL(String(input));
+    if (page.pathname.endsWith("/messages")) {
+      return Response.json(page.searchParams.get("from") === "older"
+        ? { chunk: [event("m.room.message", "$early", "@peer:example", { msgtype: "m.text", body: "early" })] }
+        : { end: "older", chunk: [event("m.reaction", "$late", "@peer:example",
+          { "m.relates_to": { rel_type: "m.annotation", event_id: "$early", key: "❤️" } })] });
+    }
     return Response.json({ next_batch: "next", rooms: { join: { [room]: {
       state: { events: [{ type: "m.bridge", content: { protocol: { id: "chat" } } },
         { type: "m.room.member", state_key: "@peer:example", content: { membership: "join", displayname: "Ada" } }] },
@@ -400,4 +407,11 @@ test("Matrix sync delivers reactions, edits and redactions made on the phone", a
     ["message.edited", "$msg", "new"],
     ["message.deleted", "$theirs"],
   ]);
+
+  const history: unknown[] = [];
+  for await (const e of adapter.backfill({ pageSize: 1 })) {
+    if (e.kind === "message.upserted") history.push(e.message.externalId);
+    if (e.kind === "message.reaction") history.push(e.reaction.externalId);
+  }
+  assert.deepEqual(history, ["$early", "$late"]);
 });
