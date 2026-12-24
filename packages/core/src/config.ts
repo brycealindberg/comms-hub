@@ -31,6 +31,9 @@ export interface AuthConfig {
   readonly webhookSecretEnv?: string;
   readonly edgeToken?: string;
   readonly edgeTokenEnv?: string;
+  /** HMAC key for signed action descriptors; falls back to a key derived from bearerToken. */
+  readonly actionSecret?: string;
+  readonly actionSecretEnv?: string;
   readonly tailscaleAllowedLogins: readonly string[];
   readonly cloudflareAccess: CloudflareAccessConfig;
 }
@@ -365,7 +368,13 @@ export function validateConfig(
     (edgeTokenEnv ? env[edgeTokenEnv]?.trim() || undefined : undefined);
 
   const webhookSecretEnv = input.auth?.webhookSecretEnv ?? "COMMS_HUB_WEBHOOK_SECRET";
+  const actionSecretEnv = input.auth?.actionSecretEnv ?? "COMMS_HUB_ACTION_SECRET";
+  const resolvedActionSecret =
+    input.auth?.actionSecret?.trim() ||
+    (actionSecretEnv ? env[actionSecretEnv]?.trim() || undefined : undefined);
   const auth: AuthConfig = {
+    actionSecret: resolvedActionSecret,
+    actionSecretEnv,
     webhookSecretEnv,
     webhookSecret: (input.auth?.webhookSecret ?? env[webhookSecretEnv])?.trim(),
     bearerToken: resolvedBearer,

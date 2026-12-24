@@ -17,6 +17,10 @@ import {
   type DecisionFeedbackRequest,
   type DecisionFeedbackResponse,
   type DecisionStatsResponse,
+  type ExecuteActionBatchRequest,
+  type ExecuteActionBatchResponse,
+  type ExecuteActionRequest,
+  type ExecuteActionResponse,
   type DeleteMessageResponse,
   type DeleteWebhookResponse,
   type DigestItem,
@@ -49,6 +53,8 @@ import {
   type RewriteMessageResponse,
   type SearchQuery,
   type SearchResponse,
+  type SignActionsRequest,
+  type SignActionsResponse,
   type SendMessageRequest,
   type SendMessageResponse,
   type StyleFinding,
@@ -893,6 +899,24 @@ export class DemoCommsHubClient implements CommsHubClientLike {
       usedLlm: false,
       styleFindings: styleFindingsFor(rewrittenText),
     };
+  }
+
+  async signActions(_req: SignActionsRequest, signal?: AbortSignal): Promise<SignActionsResponse> {
+    checkAbort(signal);
+    throw new CommsHubApiError(501, "demo_actions_unavailable", "Signed card actions are unavailable in demo mode");
+  }
+
+  async executeAction(_req: ExecuteActionRequest, signal?: AbortSignal): Promise<ExecuteActionResponse> {
+    checkAbort(signal);
+    throw new CommsHubApiError(501, "demo_actions_unavailable", "Signed card actions are unavailable in demo mode");
+  }
+
+  async executeActionBatch(
+    _req: ExecuteActionBatchRequest,
+    signal?: AbortSignal,
+  ): Promise<ExecuteActionBatchResponse> {
+    checkAbort(signal);
+    throw new CommsHubApiError(501, "demo_actions_unavailable", "Signed card actions are unavailable in demo mode");
   }
 
   async performThreadAction(

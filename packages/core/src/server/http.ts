@@ -644,6 +644,21 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
       return;
     }
 
+    if (method === "POST" && path === "/api/actions/sign") {
+      sendJson(res, 200, hub.actions.sign(await readJsonBody<unknown>(req, maxJsonBytes)));
+      return;
+    }
+
+    if (method === "POST" && path === "/api/actions") {
+      sendJson(res, 200, hub.actions.execute(await readJsonBody<unknown>(req, maxJsonBytes)));
+      return;
+    }
+
+    if (method === "POST" && path === "/api/actions/batch") {
+      sendJson(res, 200, hub.actions.executeBatch(await readJsonBody<unknown>(req, maxJsonBytes)));
+      return;
+    }
+
     if (method === "POST" && path === "/api/messages/prepare") {
       const body = await readJsonBody<PrepareMessageRequest>(req, maxJsonBytes);
       const result = await hub.prepareMessage(body);

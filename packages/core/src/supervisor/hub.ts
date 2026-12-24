@@ -52,6 +52,8 @@ import type {
 import { assertAdapterCapabilities } from "@comms-hub/adapter-sdk";
 import { ADAPTER_TRANSPORTS, isReservedEdgeId, type ChannelConfig, type ClientConfig, type CommsHubConfig } from "../config.ts";
 import { HubError } from "../errors.ts";
+import { ActionService } from "../actions/service.ts";
+import { resolveActionSecret } from "../actions/descriptor.ts";
 import { EventBroker } from "../events/broker.ts";
 import { MediaStore, type LoadedAttachment, type SaveAttachmentInput } from "../media/store.ts";
 import {
@@ -150,6 +152,7 @@ export class CommsHub {
   readonly config: CommsHubConfig;
   readonly store: SqliteStore;
   readonly broker: EventBroker;
+  readonly actions: ActionService;
   readonly media: MediaStore;
   readonly gate: PolicyGate;
   readonly decisions: DecisionEngine;
@@ -202,6 +205,15 @@ export class CommsHub {
     }
     this.store.syncClientsFromConfig(opts.config.clients);
     this.broker = opts.broker ?? new EventBroker();
+    this.actions = new ActionService({
+      store: this.store,
+      nowFn: this.nowFn,
+      secret: () => resolveActionSecret({
+        actionSecret: this.config.auth.actionSecret,
+        hubToken: this.config.auth.bearerToken,
+      }),
+      onThreadUpdated: (thread) => this.broker.publish({ kind: "thread.updated", thread }),
+    });
     this.media =
       opts.media ??
       new MediaStore({

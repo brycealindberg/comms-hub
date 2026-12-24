@@ -535,3 +535,67 @@ export interface OpenApiDocument {
   readonly components: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
   readonly [key: string]: unknown;
 }
+
+/** Zero-token card actions authorized by signed action descriptors (`v1.<payload>.<hmac>`). */
+export const CARD_ACTIONS = [
+  "skip", "mute_sender", "unmute_sender", "mark_handled", "snooze", "draft_reply", "check_calendar", "send",
+] as const;
+export type CardAction = typeof CARD_ACTIONS[number];
+
+export interface SignActionsRequest {
+  readonly cardId: string;
+  readonly ttlSeconds?: number;
+  readonly items: readonly {
+    readonly action: CardAction;
+    readonly receiptId: string;
+    readonly threadId?: string | null;
+  }[];
+}
+
+export interface SignedActionDescriptor {
+  readonly action: CardAction;
+  readonly receiptId: string;
+  readonly threadId: string | null;
+  readonly cardId: string;
+  readonly actionId: string;
+  readonly expiresAt: number;
+  readonly descriptor: string;
+}
+
+export interface SignActionsResponse {
+  readonly ok: true;
+  readonly descriptors: readonly SignedActionDescriptor[];
+}
+
+export interface ExecuteActionRequest {
+  readonly action: CardAction;
+  readonly descriptor: string;
+  readonly idempotencyKey?: string;
+  /** Snooze end: epoch milliseconds or an ISO-8601 string. Required for `snooze`. */
+  readonly snoozeUntil?: number | string;
+  readonly cardId?: string;
+}
+
+export interface ExecuteActionResponse {
+  readonly ok: true;
+  readonly action: CardAction;
+  readonly receiptId: string;
+  readonly threadId: string | null;
+  readonly idempotent: boolean;
+  readonly snoozedUntil?: number;
+  readonly mutedHandle?: string;
+  readonly undoDescriptor?: string;
+}
+
+export interface ExecuteActionBatchRequest {
+  readonly items: readonly ExecuteActionRequest[];
+}
+
+export type ExecuteActionBatchResult =
+  | ({ readonly index: number } & ExecuteActionResponse)
+  | { readonly index: number; readonly ok: false; readonly status: number; readonly code: string; readonly message: string };
+
+export interface ExecuteActionBatchResponse {
+  readonly ok: true;
+  readonly results: readonly ExecuteActionBatchResult[];
+}

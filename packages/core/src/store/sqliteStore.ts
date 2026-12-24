@@ -160,6 +160,19 @@ export interface UpsertContactInput {
   readonly identities: readonly ContactIdentity[];
 }
 
+export interface ActionLedgerRecord {
+  readonly aid: string;
+  readonly nonce: string;
+  readonly idempotencyKey: string | null;
+  readonly payloadSha256: string;
+  readonly action: string;
+  readonly receiptId: string;
+  readonly threadId: string | null;
+  readonly cardId: string;
+  readonly result: Record<string, unknown>;
+  readonly createdAt: number;
+}
+
 export interface IngestResult {
   readonly kind: "created" | "updated" | "deleted" | "read" | "noop";
   readonly thread: CommsThread | null;
@@ -457,6 +470,26 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
 );
 
 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_webhook ON webhook_deliveries(webhook_id, delivered_at DESC);
+
+CREATE TABLE IF NOT EXISTS action_ledger (
+  aid TEXT PRIMARY KEY,
+  nonce TEXT NOT NULL UNIQUE,
+  idempotency_key TEXT UNIQUE,
+  payload_sha256 TEXT NOT NULL,
+  action TEXT NOT NULL,
+  receipt_id TEXT NOT NULL,
+  thread_id TEXT,
+  card_id TEXT NOT NULL,
+  result_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS muted_senders (
+  handle TEXT PRIMARY KEY,
+  thread_id TEXT,
+  action_id TEXT,
+  created_at INTEGER NOT NULL
+);
 `;
 
 export function normalizeHandleForMatch(handle: string, channel?: ChannelId): string {
@@ -591,6 +624,7 @@ export class SqliteStore {
   private contactIndex: Map<string, ContactMatch[]> | null = null;
   private explicitSelfHandles = new Set<string>();
   private mutedHandles = new Set<string>();
+  private configMutedHandles: string[] = [];
 
   constructor(dbPath: string) {
     this.isMemory = dbPath === ":memory:";
@@ -648,6 +682,8 @@ export class SqliteStore {
         "INSERT OR IGNORE INTO messages_fts_map (message_id, fts_rowid) SELECT message_id, rowid FROM messages_fts",
       );
     }
+
+    this.rebuildMutedHandles();
   }
 
   setSelfHandles(handles: readonly string[]): void {
@@ -661,14 +697,122 @@ export class SqliteStore {
   }
 
   setMutedHandles(handles: readonly string[]): void {
+    this.configMutedHandles = [...handles];
+    this.rebuildMutedHandles();
+  }
+
+  private rebuildMutedHandles(): void {
     const next = new Set<string>();
-    for (const raw of handles) {
+    const persisted = this.db.prepare("SELECT handle FROM muted_senders").all() as SqlRow[];
+    for (const raw of [...this.configMutedHandles, ...persisted.map((row) => String(row.handle ?? ""))]) {
       const clean = raw.trim().toLowerCase();
       if (clean) next.add(clean);
       const norm = normalizeHandleForMatch(raw);
       if (norm) next.add(norm);
     }
     this.mutedHandles = next;
+  }
+
+  /** Persist a sender mute applied by a signed action; survives restarts and config reloads. */
+  addMutedSender(handle: string, opts: { threadId?: string | null; actionId?: string | null } = {}): void {
+    const clean = handle.trim().toLowerCase();
+    if (!clean) return;
+    this.db
+      .prepare(
+        `INSERT INTO muted_senders (handle, thread_id, action_id, created_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(handle) DO UPDATE SET thread_id = excluded.thread_id, action_id = excluded.action_id`,
+      )
+      .run(clean, opts.threadId ?? null, opts.actionId ?? null, Date.now());
+    this.rebuildMutedHandles();
+  }
+
+  /** Remove a sender mute by handle and any mute recorded against threadId. */
+  removeMutedSender(handle: string | null, threadId?: string | null): boolean {
+    const clean = handle?.trim().toLowerCase() ?? "";
+    const res = this.db
+      .prepare("DELETE FROM muted_senders WHERE handle = ? OR (? IS NOT NULL AND thread_id = ?)")
+      .run(clean, threadId ?? null, threadId ?? null);
+    this.rebuildMutedHandles();
+    return Number(res.changes) > 0;
+  }
+
+  /** Handle of the most recent inbound sender on a thread (sender_id, else sender name). */
+  latestInboundSenderHandle(threadId: string): string | null {
+    const row = this.db
+      .prepare(
+        `SELECT sender_id, sender FROM messages
+         WHERE thread_id = ? AND is_from_me = 0 AND deleted = 0
+         ORDER BY ts DESC, id DESC LIMIT 1`,
+      )
+      .get(threadId) as SqlRow | undefined;
+    const handle = String(row?.sender_id ?? "").trim() || String(row?.sender ?? "").trim();
+    return handle || null;
+  }
+
+  listMutedSenders(): string[] {
+    return (this.db.prepare("SELECT handle FROM muted_senders ORDER BY handle").all() as SqlRow[])
+      .map((row) => String(row.handle));
+  }
+
+  isHandleMuted(handle: string): boolean {
+    return this.mutedHandles.has(handle.trim().toLowerCase());
+  }
+
+  /** Clear the reply/unread obligation without touching labels or classification. */
+  markThreadHandled(threadId: string): CommsThread | null {
+    const res = this.db
+      .prepare("UPDATE threads SET unread_count = 0, needs_reply = 0, updated_at = ? WHERE id = ?")
+      .run(Date.now(), threadId);
+    return Number(res.changes) > 0 ? this.getThread(threadId) : null;
+  }
+
+  /** Unmute a thread and drop a muted_rule classification that the mute caused. */
+  unmuteThread(threadId: string): CommsThread | null {
+    const res = this.db
+      .prepare(
+        `UPDATE threads SET muted = 0,
+           noise_kind = CASE WHEN noise_kind = 'muted_rule' THEN NULL ELSE noise_kind END,
+           updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(Date.now(), threadId);
+    return Number(res.changes) > 0 ? this.getThread(threadId) : null;
+  }
+
+  getActionRecord(by: { aid?: string; nonce?: string; idempotencyKey?: string }): ActionLedgerRecord | null {
+    const [column, value] = by.aid !== undefined
+      ? ["aid", by.aid]
+      : by.nonce !== undefined
+        ? ["nonce", by.nonce]
+        : ["idempotency_key", by.idempotencyKey];
+    if (value === undefined) return null;
+    const row = this.db.prepare(`SELECT * FROM action_ledger WHERE ${column} = ?`).get(value) as SqlRow | undefined;
+    if (!row) return null;
+    return {
+      aid: String(row.aid),
+      nonce: String(row.nonce),
+      idempotencyKey: row.idempotency_key === null || row.idempotency_key === undefined ? null : String(row.idempotency_key),
+      payloadSha256: String(row.payload_sha256),
+      action: String(row.action),
+      receiptId: String(row.receipt_id),
+      threadId: row.thread_id === null || row.thread_id === undefined ? null : String(row.thread_id),
+      cardId: String(row.card_id),
+      result: safeJsonParse<Record<string, unknown>>(row.result_json, {}),
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  insertActionRecord(record: Omit<ActionLedgerRecord, "createdAt">): void {
+    this.db
+      .prepare(
+        `INSERT INTO action_ledger
+           (aid, nonce, idempotency_key, payload_sha256, action, receipt_id, thread_id, card_id, result_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.aid, record.nonce, record.idempotencyKey, record.payloadSha256, record.action,
+        record.receiptId, record.threadId, record.cardId, JSON.stringify(record.result), Date.now(),
+      );
   }
 
   private collectSelfHandleKeys(): Set<string> {

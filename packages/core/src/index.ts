@@ -22,6 +22,21 @@ export {
 } from "./config.ts";
 export { HubError } from "./errors.ts";
 export {
+  ACTION_DESCRIPTOR_VERSION,
+  ACTION_KEY_DERIVATION_LABEL,
+  DEFAULT_ACTION_TTL_SECONDS,
+  MAX_ACTION_TTL_SECONDS,
+  SIGNABLE_ACTIONS,
+  createActionDescriptor,
+  isSignableAction,
+  resolveActionSecret,
+  signActionDescriptor,
+  verifyActionDescriptor,
+  type ActionDescriptorPayload,
+  type SignableAction,
+} from "./actions/descriptor.ts";
+export { ActionService, MAX_BATCH_ITEMS, MAX_SIGN_ITEMS } from "./actions/service.ts";
+export {
   EventBroker,
   formatSseFrame,
   type EventListener,
