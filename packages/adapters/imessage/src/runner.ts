@@ -24,6 +24,15 @@ export interface ImsgAttachment {
   readonly transfer_name?: string | null;
   readonly mime_type?: string | null;
   readonly total_bytes?: number | null;
+  readonly original_path?: string | null;
+}
+
+export interface ImsgReaction {
+  readonly type?: string | null;
+  readonly emoji?: string | null;
+  readonly sender?: string | null;
+  readonly is_from_me?: boolean;
+  readonly created_at?: string | number | null;
 }
 
 export interface ImsgMessage {
@@ -40,6 +49,9 @@ export interface ImsgMessage {
   readonly attributed_body?: string | Uint8Array | null;
   readonly attributed_body_base64?: string | null;
   readonly attachments?: readonly ImsgAttachment[];
+  readonly reactions?: readonly ImsgReaction[];
+  readonly reply_to_guid?: string | null;
+  readonly reply_to_text?: string | null;
   readonly is_deleted?: boolean;
   readonly service?: string | null;
 }
@@ -129,8 +141,11 @@ export function isFullDiskAccessError(errorOrMessage: unknown): boolean {
 export function extractErrorText(err: unknown): string {
   if (typeof err === "string") return err.trim().slice(0, 500);
   if (err && typeof err === "object") {
-    const rec = err as { stderr?: unknown; stdout?: unknown; message?: unknown; code?: unknown };
-    const parts = [rec.stderr, rec.message, rec.stdout, rec.code]
+    const rec = err as { stderr?: unknown; stdout?: unknown; message?: unknown; code?: unknown; killed?: unknown };
+    // Node repeats the whole command here, with the message text and file names in it.
+    const isCommand = typeof rec.message === "string" && rec.message.startsWith("Command failed:");
+    const message = isCommand ? (rec.killed ? "imsg did not finish in time" : "imsg failed") : rec.message;
+    const parts = [rec.stderr, message, rec.stdout, rec.code]
       .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
       .map((v) => v.trim());
     if (parts.length > 0) {
@@ -340,7 +355,8 @@ export class CliImsgRunner implements ImsgRunner {
       };
     } catch (err) {
       const msg = extractErrorText(err);
-      const isPreSend = PRE_SEND_ERROR_PATTERNS.some((re) => re.test(msg));
+      const stopped = (err as { killed?: unknown } | null)?.killed === true;
+      const isPreSend = !stopped && PRE_SEND_ERROR_PATTERNS.some((re) => re.test(msg));
       return {
         outcome: isPreSend ? "failed_before_send" : "uncertain",
         externalMessageId: null,

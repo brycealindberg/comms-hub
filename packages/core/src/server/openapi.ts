@@ -468,7 +468,14 @@ const OPERATIONS: readonly Operation[] = [
   ["post", "/api/edge/inbound", "edgeInbound", "Edge", "Push events from an edge worker",
     obj({ ok: { const: true }, ingested: int }), { ...EDGE, body: body(anyObject) }],
   ["post", "/api/edge/pull", "edgePull", "Edge", "Claim queued outbound messages",
-    obj({ items: list(anyObject) }), { ...EDGE, body: body(anyObject) }],
+    obj({ items: list(anyObject), "attachmentRequests?": list(anyObject) }), { ...EDGE, body: body(anyObject) }],
+  ["get", "/api/edge/attachments/{attachmentId}", "edgeReadAttachment", "Edge", "Read a file of a message being sent", null, {
+    ...EDGE, responses: { 200: { description: "The file's bytes." } },
+  }],
+  ["post", "/api/edge/attachments/{attachmentId}", "edgeAnswerAttachment", "Edge", "Deliver a requested file, or say why not",
+    obj({ ok: bool, attachmentRequests: list(anyObject) }), {
+    ...EDGE, params: [query("name", str), query("failure", str)],
+  }],
   ["post", "/api/edge/ack", "edgeAck", "Edge", "Report an outbound result",
     obj({ outbox: ref("OutboxRecord") }), { ...EDGE, body: body(anyObject) }],
   ["post", "/api/edge/contacts", "edgeContacts", "Edge", "Sync contacts from an edge worker", ok,

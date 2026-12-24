@@ -390,6 +390,18 @@ test("CliImsgRunner passes safe execFile arg arrays with zero shell interpolatio
   assert.deepEqual(sendCall.args, ["send", "--chat-id", "7", "--text", dangerousText, "--json"]);
 });
 
+test("a send that ran out of time stays uncertain and its error never repeats the message", async () => {
+  const send = (failure: { killed: boolean; stderr: string }) => new CliImsgRunner({
+    execFileImpl: async (_file, args) => {
+      throw Object.assign(new Error(`Command failed: imsg ${args.join(" ")}\n${failure.stderr}`), failure);
+    },
+  }).send({ chatId: "7", text: "Data usage: see file", file: "/tmp/Private.pdf", clientRequestId: "1" });
+  const late = await send({ killed: true, stderr: "" });
+  assert.equal(late.outcome, "uncertain");
+  assert.doesNotMatch(late.error ?? "", /Data usage|Private/);
+  assert.equal((await send({ killed: false, stderr: "unknown flag --file" })).outcome, "failed_before_send");
+});
+
 test("syncSince skips getHistory for chats older than cursor minus skew buffer", async () => {
   const runner = new FakeImsgRunner(
     [

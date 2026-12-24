@@ -1,4 +1,4 @@
-import { THREAD_ACTIONS } from "@comms-hub/contracts";
+import { ATTACHMENT_FAILURES, THREAD_ACTIONS } from "@comms-hub/contracts";
 import { createVoiceProviders, resolveVoiceId, type TtsProvider, type SttProvider } from "@comms-hub/voice";
 import { DraftRewriter, loadProfiles, type VoiceProfile } from "@comms-hub/style";
 import { createHash, randomUUID } from "node:crypto";
@@ -24,6 +24,8 @@ import type {
   ThreadActionResponse,
   AdapterSendRequest,
   AdapterSendResult,
+  AttachmentFailure,
+  EdgeAnswerAttachmentResponse,
   ChannelAdapter,
   ChannelId,
   CommsAttachment,
@@ -57,6 +59,7 @@ import { HubError } from "../errors.ts";
 import { ActionService } from "../actions/service.ts";
 import { resolveActionSecret } from "../actions/descriptor.ts";
 import { EventBroker } from "../events/broker.ts";
+import { EdgeFileRequests, edgeFileError } from "../media/edgeFiles.ts";
 import { MediaStore, type LoadedAttachment, type SaveAttachmentInput } from "../media/store.ts";
 import {
   PolicyGate,
@@ -70,6 +73,7 @@ import {
   type DraftOptions,
   type GateAuditEntry,
   type InternalOutboxRecord,
+  type StoredAttachmentRecord,
   type UpsertContactInput,
   isSameReaction,
 } from "../store/sqliteStore.ts";
@@ -151,6 +155,13 @@ export interface CommsHubOptions {
   readonly syncTimeoutMs?: number;
 }
 
+function toAttachment(rec: StoredAttachmentRecord): CommsAttachment {
+  const { id, externalId, name, mime, size, transcript, transcriptStatus } = rec;
+  return {
+    id, externalId, name, mime, size, transcript, transcriptStatus, url: `/api/attachments/${encodeURIComponent(id)}`,
+  };
+}
+
 export class CommsHub {
   readonly config: CommsHubConfig;
   readonly store: SqliteStore;
@@ -175,6 +186,7 @@ export class CommsHub {
   private readonly syncingChannels = new Set<ChannelId>();
   private readonly nowFn: () => number;
   private macEdgeLastSeenAt: number | null = null;
+  private readonly macFiles = new EdgeFileRequests();
   private started = false;
   private readonly edgeIdByChannel = new Map<ChannelId, string>();
 
@@ -355,6 +367,7 @@ export class CommsHub {
       clearTimeout(timer);
     }
     this.pollTimers.clear();
+    this.macFiles.close();
     await Promise.allSettled(this.pendingTranscriptions);
     await this.decisions.drain();
     await this.webhooks.close();
@@ -753,8 +766,7 @@ export class CommsHub {
       }
     }
 
-    const macEdgeConnected =
-      this.macEdgeLastSeenAt !== null && now - this.macEdgeLastSeenAt <= MAC_EDGE_TTL_MS;
+    const macEdgeConnected = this.isMacEdgeConnected(now);
 
     return {
       ok: true,
@@ -879,19 +891,28 @@ export class CommsHub {
     const msg = this.store.getMessageById(rec.messageId);
     if (!msg) return null;
     const adapter = this.adapters.get(msg.channel);
-    if (!adapter?.downloadAttachment) return null;
     const thread = this.store.getThread(msg.threadId);
-    const attachment: CommsAttachment = {
-      id: rec.id,
-      externalId: rec.externalId,
-      name: rec.name,
-      mime: rec.mime,
-      size: rec.size,
-      transcript: rec.transcript,
-      transcriptStatus: rec.transcriptStatus,
-      url: `/api/attachments/${encodeURIComponent(rec.id)}`,
+    const accountId = thread?.accountId ?? "default";
+    const context = {
+      externalThreadId: thread?.externalId ?? "", externalMessageId: msg.externalId, ts: msg.ts,
+      maxBytes: this.config.media.maxAttachmentBytes,
     };
-    const downloaded = await adapter.downloadAttachment(attachment, thread?.accountId ?? "default");
+    if (!adapter?.downloadAttachment) {
+      if (this.resolveTargetHost(msg.channel) !== "mac-edge") return null;
+      if (rec.size !== null && rec.size > context.maxBytes) throw edgeFileError("too_large");
+      if (!this.isMacEdgeConnected()) {
+        throw new HubError(503, "mac_offline", "The Mac that holds this file is offline");
+      }
+      await this.macFiles.fetch({
+        ...context, id: rec.id, channel: msg.channel, accountId, externalId: rec.externalId, name: rec.name, mime: rec.mime,
+      });
+      return this.media.readAttachment(id);
+    }
+    const attachment = toAttachment(rec);
+    const downloaded = await adapter.downloadAttachment(attachment, accountId, context).catch((err: unknown) => {
+      const failure = ATTACHMENT_FAILURES.find((code) => code === (err as { code?: unknown } | null)?.code);
+      throw failure ? edgeFileError(failure) : err;
+    });
     if (!downloaded || downloaded.bytes.byteLength === 0) return null;
     if (downloaded.bytes.byteLength > this.config.media.maxAttachmentBytes) {
       throw new HubError(413, "attachment_too_large", "Attachment exceeds maxAttachmentBytes");
@@ -904,6 +925,36 @@ export class CommsHub {
       mime,
       name,
     };
+  }
+
+  private isMacEdgeConnected(now = this.nowFn()): boolean {
+    return this.macEdgeLastSeenAt !== null && now - this.macEdgeLastSeenAt <= MAC_EDGE_TTL_MS;
+  }
+
+  /** A file for a message the Mac worker is sending. Any other file stays closed to it. */
+  async readMacSendAttachment(id: string): Promise<LoadedAttachment | null> {
+    return this.store.isMacSendAttachment(id) ? this.media.readAttachment(id) : null;
+  }
+
+  async answerMacAttachment(
+    id: string,
+    answer: { failure: AttachmentFailure } | { bytes: Uint8Array; name: string; mime: string },
+  ): Promise<EdgeAnswerAttachmentResponse> {
+    if (!this.macFiles.has(id)) throw new HubError(404, "attachment_not_requested", "Nobody is waiting for this file");
+    if ("failure" in answer) {
+      this.macFiles.settle(id, edgeFileError(answer.failure));
+    } else if (answer.bytes.byteLength === 0) {
+      this.macFiles.settle(id, edgeFileError("unreadable"));
+    } else {
+      try {
+        await this.media.cacheAttachment(id, answer);
+      } catch (err) {
+        this.macFiles.settle(id, err instanceof HubError ? err : edgeFileError("unreadable"));
+        throw err;
+      }
+      this.macFiles.settle(id);
+    }
+    return { ok: true, attachmentRequests: this.macFiles.waiting(undefined) };
   }
 
   private resolveTargetHost(channel: ChannelId): OutboxTargetHost {
@@ -1384,16 +1435,16 @@ export class CommsHub {
     const loadedAttachments: NonNullable<AdapterSendRequest["attachments"]>[number][] = [];
     for (const attId of draft.attachmentIds) {
       const loaded = await this.media.readAttachment(attId);
-      if (loaded) {
-        loadedAttachments.push({
-          id: loaded.attachment.id,
-          name: loaded.name,
-          mime: loaded.mime,
-          localPath: loaded.localPath,
-          bytesBase64: Buffer.from(loaded.bytes).toString("base64"),
-        });
-      }
+      if (!loaded) continue;
+      loadedAttachments.push({
+        id: loaded.attachment.id,
+        name: loaded.name,
+        mime: loaded.mime,
+        localPath: loaded.localPath,
+        bytesBase64: Buffer.from(loaded.bytes).toString("base64"),
+      });
     }
+    const allLoaded = loadedAttachments.length === draft.attachmentIds.length;
 
     const sendReq: AdapterSendRequest = {
       clientRequestId: req.clientRequestId,
@@ -1417,7 +1468,9 @@ export class CommsHub {
 
     let result: AdapterSendResult;
     try {
-      result = await adapter.send(sendReq);
+      result = allLoaded
+        ? await adapter.send(sendReq)
+        : { outcome: "failed_before_send", error: "An attached file could not be read, so nothing was sent" };
     } catch (err) {
       result = {
         outcome: "uncertain",
@@ -1447,6 +1500,8 @@ export class CommsHub {
     ts?: number,
     audio?: CommsAttachment,
   ): void {
+    const files = draft.attachmentIds.filter((id) => id !== audio?.id)
+      .flatMap((id) => this.store.getAttachment(id) ?? []).map(toAttachment);
     const extId = externalMessageId ?? `local_${draft.clientRequestId ?? draft.draftId}`;
     this.ingestInboundEvent({
       kind: "message.upserted",
@@ -1473,7 +1528,7 @@ export class CommsHub {
         edits: [],
         deleted: false,
         reactions: [],
-        attachments: audio ? [audio] : [],
+        attachments: audio ? [audio, ...files] : files,
         truncated: false,
         more: null,
       },
@@ -1638,7 +1693,8 @@ export class CommsHub {
     for (const rec of records) {
       this.broker.publish({ kind: "outbox.updated", outbox: rec });
     }
-    return { items };
+    const attachmentRequests = this.macFiles.waiting(opts.channels);
+    return attachmentRequests.length > 0 ? { items, attachmentRequests } : { items };
   }
 
   private isCustomEdgeId(edgeId: unknown): edgeId is string {

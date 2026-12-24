@@ -96,18 +96,7 @@ export class MediaStore {
     const name = sanitizeFilename(input.name);
     const sha256 = createHash("sha256").update(input.bytes).digest("hex");
     const id = `att_${randomUUID()}`;
-
-    let storagePath: string;
-    if (this.isMemory) {
-      storagePath = `mem:${sha256}`;
-      this.memoryBlobs.set(sha256, Uint8Array.from(input.bytes));
-    } else {
-      const prefix = sha256.slice(0, 2);
-      const bucketDir = join(this.mediaDir, prefix);
-      await mkdir(bucketDir, { recursive: true });
-      storagePath = join(bucketDir, sha256);
-      await writeFile(storagePath, input.bytes);
-    }
+    const storagePath = await this.writeBlob(sha256, input.bytes);
 
     const isAudio = mime.startsWith("audio/");
     let transcript: string | null = null;
@@ -143,6 +132,27 @@ export class MediaStore {
     }
 
     return saved;
+  }
+
+  private async writeBlob(sha256: string, bytes: Uint8Array): Promise<string> {
+    if (this.isMemory) {
+      this.memoryBlobs.set(sha256, Uint8Array.from(bytes));
+      return `mem:${sha256}`;
+    }
+    const bucketDir = join(this.mediaDir, sha256.slice(0, 2));
+    await mkdir(bucketDir, { recursive: true });
+    const storagePath = join(bucketDir, sha256);
+    await writeFile(storagePath, bytes);
+    return storagePath;
+  }
+
+  /** Keeps the bytes of a file the channel only listed, so opening it again needs no second fetch. */
+  async cacheAttachment(id: string, file: { bytes: Uint8Array; name: string; mime: string }): Promise<void> {
+    const sha256 = createHash("sha256").update(file.bytes).digest("hex");
+    this.store.setAttachmentFile(id, {
+      name: sanitizeFilename(file.name), mime: normalizeMime(file.mime), size: file.bytes.byteLength, sha256,
+      storagePath: await this.writeBlob(sha256, file.bytes),
+    });
   }
 
   async readAttachment(id: string): Promise<LoadedAttachment | null> {

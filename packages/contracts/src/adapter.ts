@@ -117,6 +117,16 @@ export type InboundEvent =
       readonly cursor?: string | null;
     }
   | {
+      /** Every reaction the message has now, from a channel that reports the whole list instead of each change. */
+      readonly kind: "message.reactions";
+      readonly channel: ChannelId;
+      readonly accountId: string;
+      readonly externalThreadId: string;
+      readonly externalMessageId: string;
+      readonly reactions: readonly CommsReaction[];
+      readonly cursor?: string | null;
+    }
+  | {
       /** The id may also be a reaction's `externalId`; then that reaction goes. */
       readonly kind: "message.deleted";
       readonly channel: ChannelId;
@@ -203,6 +213,18 @@ export interface AttachmentDownloadResult {
   readonly bytes: Uint8Array;
 }
 
+/** The message a file belongs to, for channels that can only find a file through its message. */
+export interface AttachmentDownloadContext {
+  readonly externalThreadId: string;
+  readonly externalMessageId: string;
+  readonly ts: number;
+  readonly maxBytes: number;
+}
+
+/** Why a file cannot be fetched. An adapter throws an error with one of these as its `code`. */
+export const ATTACHMENT_FAILURES = ["not_on_device", "too_large", "unreadable"] as const;
+export type AttachmentFailure = (typeof ATTACHMENT_FAILURES)[number];
+
 export interface AdapterThreadActionRequest extends ThreadActionRequest {
   readonly accountId: string;
   readonly externalThreadId: string;
@@ -247,5 +269,6 @@ export interface ChannelAdapter {
   downloadAttachment?(
     attachment: Pick<CommsAttachment, "id" | "externalId" | "name" | "mime">,
     accountId: string,
+    message?: AttachmentDownloadContext,
   ): Promise<AttachmentDownloadResult>;
 }
