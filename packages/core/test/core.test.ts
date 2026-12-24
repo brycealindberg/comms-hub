@@ -1087,6 +1087,21 @@ test("reactions and edits from the channel survive a re-sync and can be taken ba
   assert.deepEqual(stored().reactions.map(r => [r.sender, r.emoji]), [["Ada", "👍"], ["Me", "🎉"]]);
 });
 
+test("a sent reply stays in its conversation when the channel files it under a thread of its own", t => {
+  const hub = createMemoryHub();
+  t.after(() => hub.stop());
+  const reply = { channel: "slack", accountId: "acme", isFromMe: true, msgExternalId: "acme:C1:2.0", text: "On it" };
+  const { thread } = hub.ingestInboundEvent(makeInboundMsg({ ...reply, threadExternalId: "acme:C1", title: "#eng" }));
+  const synced = { ...reply, threadExternalId: "acme:C1:1.0", title: "#eng (thread)" };
+  assert.equal(hub.ingestInboundEvent(makeInboundMsg(synced)).thread?.id, thread!.id);
+  assert.deepEqual(hub.listThreads({}).threads.map(item => [item.title, item.unreadCount]), [["#eng", 0]]);
+
+  const answer = hub.ingestInboundEvent(makeInboundMsg({ ...synced, isFromMe: false, msgExternalId: "acme:C1:3.0" }));
+  assert.equal(answer.thread?.title, "#eng (thread)");
+  assert.equal(hub.ingestInboundEvent(makeInboundMsg(synced)).thread?.title, "#eng");
+  assert.equal(hub.getThreadMessages(thread!.id).messages.length, 1);
+});
+
 test("message endpoints reject disabled sends, groups, non-authors and unsupported operations", async t => {
   for (const mode of ["disabled", "group", "other", "unsupported", "failure"]) {
     const hub = createMemoryHub({ config: {

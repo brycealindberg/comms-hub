@@ -469,7 +469,7 @@ export class SlackAdapter implements ChannelAdapter {
       ts: tsMs,
       text,
       subject: null,
-      replyTo: isThreadReply ? { id: raw.thread_ts ?? null } : null,
+      replyTo: isThreadReply && raw.thread_ts ? { id: slackMessageId({ workspace, channelId }, raw.thread_ts) } : null,
       edits: [],
       deleted: Boolean(raw.deleted),
       reactions: mapSlackReactions(raw, (userId) => this.knownUsers.get(`${workspace}:${userId}`)),

@@ -341,7 +341,7 @@ test("slack: handles multi-workspace thread IDs (ws:channel[:thread_ts]) across 
   assert.equal(threadEnv.thread.externalId, "acme:C01ENG:1734567890.123456");
   assert.equal(threadEnv.thread.accountId, "acme");
   assert.equal(threadEnv.messages.length, 2);
-  assert.equal(threadEnv.messages[1]?.replyTo?.id, "1734567890.123456");
+  assert.equal(threadEnv.messages[1]?.replyTo?.id, threadEnv.messages[0]?.externalId);
 
   const sendRes = await adapter.send({
     clientRequestId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",

@@ -1450,11 +1450,21 @@ export class SqliteStore {
 
       if (ev.kind === "message.upserted") {
         const now = Date.now();
-        const existingThread = this.db
+        const existingMsg = this.db
+          .prepare(
+            "SELECT * FROM messages WHERE channel = ? AND account_id = ? AND external_id = ?",
+          )
+          .get(ev.channel, ev.accountId, ev.message.externalId) as SqlRow | undefined;
+        const namedThread = this.db
           .prepare(
             "SELECT * FROM threads WHERE channel = ? AND account_id = ? AND external_id = ?",
           )
           .get(ev.channel, ev.accountId, ev.thread.externalId) as SqlRow | undefined;
+        // Slack files a reply written in a channel under its own thread. It stays where it was written.
+        const homeThread = existingMsg && existingMsg.thread_id !== namedThread?.id
+          ? (this.db.prepare("SELECT * FROM threads WHERE id = ?").get(String(existingMsg.thread_id)) as SqlRow | undefined)
+          : undefined;
+        const existingThread = homeThread ?? namedThread;
 
         let threadId: string;
         if (!existingThread) {
@@ -1497,6 +1507,8 @@ export class SqliteStore {
             );
         } else {
           threadId = String(existingThread.id);
+        }
+        if (existingThread && !homeThread) {
           const mergedParticipants = Array.from(
             new Set([
               ...safeJsonParse<string[]>(existingThread.participant_handles_json, []),
@@ -1526,12 +1538,6 @@ export class SqliteStore {
               threadId,
             );
         }
-
-        const existingMsg = this.db
-          .prepare(
-            "SELECT * FROM messages WHERE channel = ? AND account_id = ? AND external_id = ?",
-          )
-          .get(ev.channel, ev.accountId, ev.message.externalId) as SqlRow | undefined;
 
         const msgId = existingMsg ? String(existingMsg.id) : `msg_${randomUUID()}`;
         const created = !existingMsg;
@@ -1681,7 +1687,7 @@ export class SqliteStore {
 
         this.refreshThreadSummary(threadId, {
           incrementUnread: Boolean(existingThread && created && !ev.message.isFromMe),
-          explicitUnreadCount: ev.thread.unreadCount,
+          explicitUnreadCount: homeThread ? undefined : ev.thread.unreadCount,
         });
 
         const thread = this.getThread(threadId);
