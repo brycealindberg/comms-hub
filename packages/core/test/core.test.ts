@@ -1040,9 +1040,11 @@ test("reactions and edits from the channel survive a re-sync and can be taken ba
   t.after(() => hub.stop());
   const calls: unknown[] = [];
   const { adapter } = makeFakeCloudAdapter();
+  let echoFirst = () => {};
   hub.registerAdapter({ ...adapter, react: async (_thread, id, emoji, opts) => {
     calls.push([id, emoji, opts?.remove, opts?.externalReactionId]);
-    return opts?.remove ? { ok: true } : { ok: true, externalReactionId: "$mine" };
+    echoFirst();
+    return opts?.remove ? { ok: true } : { ok: true, externalReactionId: calls.length > 1 ? `$mine${calls.length}` : "$mine" };
   } });
   const sent = { ...makeInboundMsg({ isFromMe: true, text: "first", msgExternalId: "m1" }), partial: true };
   assert.equal(sent.kind, "message.upserted");
@@ -1072,6 +1074,32 @@ test("reactions and edits from the channel survive a re-sync and can be taken ba
   hub.ingestInboundEvent({ kind: "message.deleted", ...target, externalMessageId: "$ada" });
   assert.deepEqual(ids(), []);
   assert.equal(stored().deleted, false);
+
+  hub.ingestInboundEvent({ kind: "message.reaction", ...target,
+    reaction: { key: "👍", emoji: "👍", sender: "Ada", senderId: "@ada", externalId: "$ada2" } });
+  for (const emoji of ["👍", "🙏", "👍"]) await hub.reactMessage(stored().id, { emoji });
+  assert.deepEqual(calls.slice(2).map(call => (call as unknown[])[1]), ["👍", "🙏", "👍"]);
+  assert.deepEqual(stored().reactions.map(r => [r.sender, r.emoji]), [["Ada", "👍"], ["Me", "👍"]]);
+
+  echoFirst = () => hub.ingestInboundEvent({ ...echo,
+    reaction: { ...echo.reaction, key: "🎉", emoji: "🎉", externalId: "$mine6" } });
+  await hub.reactMessage(stored().id, { emoji: "🎉" });
+  assert.deepEqual(stored().reactions.map(r => [r.sender, r.emoji]), [["Ada", "👍"], ["Me", "🎉"]]);
+});
+
+test("a sent reply stays in its conversation when the channel files it under a thread of its own", t => {
+  const hub = createMemoryHub();
+  t.after(() => hub.stop());
+  const reply = { channel: "slack", accountId: "acme", isFromMe: true, msgExternalId: "acme:C1:2.0", text: "On it" };
+  const { thread } = hub.ingestInboundEvent(makeInboundMsg({ ...reply, threadExternalId: "acme:C1", title: "#eng" }));
+  const synced = { ...reply, threadExternalId: "acme:C1:1.0", title: "#eng (thread)" };
+  assert.equal(hub.ingestInboundEvent(makeInboundMsg(synced)).thread?.id, thread!.id);
+  assert.deepEqual(hub.listThreads({}).threads.map(item => [item.title, item.unreadCount]), [["#eng", 0]]);
+
+  const answer = hub.ingestInboundEvent(makeInboundMsg({ ...synced, isFromMe: false, msgExternalId: "acme:C1:3.0" }));
+  assert.equal(answer.thread?.title, "#eng (thread)");
+  assert.equal(hub.ingestInboundEvent(makeInboundMsg(synced)).thread?.title, "#eng");
+  assert.equal(hub.getThreadMessages(thread!.id).messages.length, 1);
 });
 
 test("message endpoints reject disabled sends, groups, non-authors and unsupported operations", async t => {

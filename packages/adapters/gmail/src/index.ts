@@ -28,6 +28,8 @@ import {
   buildRfc2822Message,
   decodeBase64Url,
   decodeGmailPayload,
+  findGmailPart,
+  INLINE_PART_REF,
   encodeBase64Url,
   getHeader,
   parseAddressEmails,
@@ -1825,10 +1827,14 @@ export class GmailAdapter implements ChannelAdapter {
     }
     const messageId = ref.slice(0, colonIdx);
     const attachmentId = ref.slice(colonIdx + 1);
-    const resp = await this.requestJson<{ readonly data?: string }>(
-      account,
-      `/users/me/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}`,
-    );
+    const messagePath = `/users/me/messages/${encodeURIComponent(messageId)}`;
+    const resp = attachmentId.startsWith(INLINE_PART_REF)
+      ? findGmailPart(
+          (await this.requestJson<GmailMessageResource>(account, `${messagePath}?format=full`)).payload,
+          attachmentId.slice(INLINE_PART_REF.length),
+        )?.body ?? {}
+      : await this.requestJson<{ readonly data?: string }>(
+          account, `${messagePath}/attachments/${encodeURIComponent(attachmentId)}`);
     if (!resp.data) {
       throw new Error(`Gmail attachment ${ref} returned empty data`);
     }
