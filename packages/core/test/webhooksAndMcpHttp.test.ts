@@ -99,6 +99,8 @@ test("webhook CRUD needs auth, masks secrets and validates input", async t => {
   const created = await client.createWebhook({ url: HOOK_URL, description: "CRM" });
   assert.match(created.secret, /^whsec_.{43}$/);
   assert.deepEqual(created.webhook.events, ["*"]);
+  assert.equal(created.webhook.payloadMode, "metadata");
+  assert.equal(created.webhook.enabled, false);
   assert.equal(created.webhook.hasSecret, true);
   assert.equal((await client.createWebhook({ url: HOOK_URL, secret: chosen })).secret, chosen);
 
@@ -147,8 +149,8 @@ test("matching events are signed, mapped and logged", async t => {
   const { calls, fetchImpl } = receiver();
   const hub = createMemoryHub({ webhooks: { fetchImpl } });
   t.after(() => hub.stop());
-  const all = hub.webhooks.create({ url: "https://all.example.com/" });
-  hub.webhooks.create({ url: "https://received.example.com/", events: ["message.received"] });
+  const all = hub.webhooks.create({ url: "https://all.example.com/", enabled: true, payloadMode: "full" });
+  hub.webhooks.create({ url: "https://received.example.com/", events: ["message.received"], enabled: true });
   hub.webhooks.create({ url: "https://off.example.com/", enabled: false });
 
   hub.ingestInboundEvent(message("slack", "m1"));
@@ -182,7 +184,7 @@ test("repeated polls and unchanged channel health are not sent again", async t =
     if (failing) throw new Error("socket closed");
     yield message("slack", "m1");
   }));
-  hub.webhooks.create({ url: HOOK_URL, events: ["message.received", "message.updated", "channel.status"] });
+  hub.webhooks.create({ url: HOOK_URL, events: ["message.received", "message.updated", "channel.status"], enabled: true });
   const types = () => calls.map(c => c.payload.type);
 
   for (let i = 0; i < 3; i++) await hub.syncChannel("slack");
@@ -212,7 +214,7 @@ test("5xx and network errors retry up to three times, 4xx and 3xx never", async 
     });
     const hub = createMemoryHub({ webhooks: { fetchImpl, retryBaseMs: 1 } });
     t.after(() => hub.stop());
-    const { webhook } = hub.webhooks.create({ url: HOOK_URL, events: ["message.received"] });
+    const { webhook } = hub.webhooks.create({ url: HOOK_URL, events: ["message.received"], enabled: true });
     hub.ingestInboundEvent(message("slack", "m1"));
     const log = () => hub.webhooks.deliveries(webhook.id).deliveries;
     await until(() => log().length === 1);

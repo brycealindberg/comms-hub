@@ -441,7 +441,7 @@ export type WebhookFilters =
 
 export interface WebhookOptions {
   readonly filters?: WebhookFilters;
-  /** Existing integrations default to full. Metadata contains only routing IDs. */
+  /** New subscriptions default to metadata. Metadata contains only routing IDs. */
   readonly payloadMode?: "metadata" | "full";
 }
 
