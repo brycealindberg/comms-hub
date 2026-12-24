@@ -3,7 +3,7 @@ import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import type {
   AdapterDisplayMeta, AdapterHealth, AdapterManifest, AttachmentDownloadResult, BackfillOptions, ChannelId, AdapterSendRequest,
-  AdapterSendResult, ChannelAdapter, CommsAttachment, CommsMessage, FullReadEnvelope, HistoryOptions, InboundEvent, InboundThreadUpsert,
+  AdapterReactionResult, AdapterSendResult, ChannelAdapter, CommsAttachment, CommsMessage, CommsReaction, FullReadEnvelope, HistoryOptions, InboundEvent, InboundThreadUpsert,
 } from "@comms-hub/contracts";
 import { MSGSCHEMA_VERSION } from "@comms-hub/contracts";
 import { createHealthSnapshot } from "./helpers.ts";
@@ -496,22 +496,31 @@ export class MatrixAdapter implements ChannelAdapter {
         continue;
       }
 
+      // Pages run newest first, so a reaction or edit can come before its message.
+      const held: InboundEvent[] = [];
       let from: string | undefined;
       for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
         const page = await this.messagesWithRetry(id, pageSize, from);
         const chunk = Array.isArray(page.chunk) ? page.chunk : [];
         if (chunk.length === 0) break;
 
+        const later: InboundEvent[] = [];
         for (const ev of this.events(id, room, [...chunk].reverse())) {
-          if (ev.kind === "message.upserted") messagesEmitted += 1;
+          if (ev.kind !== "message.upserted") {
+            later.push({ ...ev, cursor: undefined });
+            continue;
+          }
+          messagesEmitted += 1;
           yield { ...ev, cursor: undefined };
         }
+        held.unshift(...later);
 
         if (!page.end || page.end === from || chunk.length < pageSize) {
           break;
         }
         from = page.end;
       }
+      yield* held;
 
       threadsProcessed += 1;
       opts.onProgress?.({
@@ -588,6 +597,16 @@ export class MatrixAdapter implements ChannelAdapter {
       management && !this.managementJoined ? "Matrix management room unavailable" : null;
   }
 
+  private mapReaction(e: MatrixEvent, room: Portal): CommsReaction | null {
+    const relation = e.content["m.relates_to"];
+    if (e.type !== "m.reaction" || relation?.rel_type !== "m.annotation" || !relation.key) return null;
+    const mine = this.self.has(e.sender);
+    return {
+      key: relation.key, emoji: relation.key, ts: e.origin_server_ts, externalId: e.event_id,
+      senderId: mine ? "me" : e.sender, sender: mine ? "Me" : room.members.get(e.sender) ?? e.sender,
+    };
+  }
+
   private *events(id: string, room: Portal, events: MatrixEvent[]): Iterable<InboundEvent> {
     const thread = this.describe(id, room);
     const common = { channel: this.manifest.id, accountId: thread.accountId };
@@ -596,9 +615,17 @@ export class MatrixAdapter implements ChannelAdapter {
       if (e.type === "m.room.redaction" && e.redacts) {
         yield { kind: "message.deleted", ...common, externalThreadId: id, externalMessageId: e.redacts };
       }
+      const relation = e.content["m.relates_to"];
+      if (relation?.event_id && e.sender !== this.options.bot) {
+        const target = { ...common, externalThreadId: id, externalMessageId: relation.event_id };
+        const edited = e.type === "m.room.message" && relation.rel_type === "m.replace" && e.content["m.new_content"]?.body;
+        if (edited) yield { kind: "message.edited", ...target, text: edited, ts: e.origin_server_ts };
+        const reaction = this.mapReaction(e, room);
+        if (reaction) yield { kind: "message.reaction", ...target, reaction };
+      }
       if (!isMessage(e) || e.sender === this.options.bot) continue;
       const { id: _id, threadId: _thread, ...message } = this.mapMessage(e, room, thread);
-      yield { kind: "message.upserted", ...common, thread, message };
+      yield { kind: "message.upserted", ...common, thread, message, partial: true };
       emitted = true;
     }
     if (!emitted) yield { kind: "thread.read", ...common, externalThreadId: id, unreadCount: room.unread };
@@ -620,17 +647,12 @@ export class MatrixAdapter implements ChannelAdapter {
     const reactions = new Map<string, CommsMessage["reactions"]>();
     const redacted = new Set(page.chunk.filter(e => e.type === "m.room.redaction").map(e => e.redacts));
     for (const event of page.chunk) {
-      const rel = event.content["m.relates_to"];
-      if (event.type !== "m.reaction" || redacted.has(event.event_id) ||
-          rel?.rel_type !== "m.annotation" || !rel.event_id || !rel.key) continue;
-      const mine = this.self.has(event.sender);
-      const senderId = mine ? "me" : event.sender;
-      const list = reactions.get(rel.event_id) ?? [];
-      if (list.some(r => r.senderId === senderId && r.key === rel.key)) continue;
-      reactions.set(rel.event_id, [...list, {
-        key: rel.key, emoji: rel.key, ts: event.origin_server_ts, senderId,
-        sender: mine ? "Me" : room.members.get(event.sender) ?? event.sender,
-      }]);
+      const target = event.content["m.relates_to"]?.event_id;
+      const reaction = this.mapReaction(event, room);
+      if (!target || !reaction || redacted.has(event.event_id)) continue;
+      const list = reactions.get(target) ?? [];
+      if (list.some(r => r.senderId === reaction.senderId && r.key === reaction.key)) continue;
+      reactions.set(target, [...list, reaction]);
     }
     const messages = page.chunk.filter(e => isMessage(e) && e.sender !== this.options.bot)
       .reverse().map(e => ({ ...this.mapMessage(e, room, thread), reactions: reactions.get(e.event_id) ?? [] }));
@@ -639,8 +661,6 @@ export class MatrixAdapter implements ChannelAdapter {
       complete: !page.end, truncated: !!page.end, more: page.end || null,
     };
   }
-
-  private readonly reactionIds = new Map<string, string>();
 
   private async mutate(id: string, operation: () => Promise<void>) {
     const room = this.rooms.get(id);
@@ -667,22 +687,30 @@ export class MatrixAdapter implements ChannelAdapter {
     return receipt.event_id;
   }
 
-  async react(room: string, eventId: string, emoji: string, opts?: { remove?: boolean; accountId?: string }) {
-    const key = `${room}:${eventId}:${emoji}`;
-    const previous = this.reactionIds.get(key);
+  private async findOwnReaction(room: string, eventId: string, emoji: string): Promise<string | undefined> {
+    const response = await this.fetchMatrix(
+      `/client/v1${roomPath(room)}/relations/${encodeURIComponent(eventId)}/m.annotation/m.reaction?limit=100`,
+      { method: "GET" });
+    if (!response.ok) return undefined;
+    const { chunk = [] } = await response.json() as { chunk?: MatrixEvent[] };
+    return chunk.find(e => this.self.has(e.sender) && e.content["m.relates_to"]?.key === emoji)?.event_id;
+  }
+
+  async react(room: string, eventId: string, emoji: string, opts?: {
+    remove?: boolean; accountId?: string; externalReactionId?: string;
+  }): Promise<AdapterReactionResult> {
     if (opts?.remove) {
-      if (!previous) return { ok: false, error: "Unknown Matrix reaction" };
-      const result = await this.deleteMessage(room, previous);
-      if (result.ok) this.reactionIds.delete(key);
-      return result;
+      if (!this.rooms.has(room)) return { ok: false, error: "Matrix mutation unavailable" };
+      const id = opts.externalReactionId ?? await this.findOwnReaction(room, eventId, emoji);
+      return id ? this.deleteMessage(room, id) : { ok: false, error: "Unknown Matrix reaction" };
     }
-    return this.mutate(room, async () => {
-      if (previous) return;
-      const id = await this.sendEvent(room, "send/m.reaction", {
+    let externalReactionId: string | undefined;
+    const result = await this.mutate(room, async () => {
+      externalReactionId = await this.sendEvent(room, "send/m.reaction", {
         "m.relates_to": { rel_type: "m.annotation", event_id: eventId, key: emoji },
       });
-      this.reactionIds.set(key, id);
     });
+    return { ...result, ...(externalReactionId && { externalReactionId }) };
   }
 
   editMessage(room: string, eventId: string, text: string, _opts?: { accountId?: string }) {
