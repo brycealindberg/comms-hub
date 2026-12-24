@@ -314,6 +314,11 @@ test("OpenAPI 3.1 document is complete and internally consistent", async t => {
   assert.equal(doc.openapi, "3.1.0");
   assert.ok(doc.info.title && doc.info.version);
   assert.equal((doc.components.securitySchemes!.bearerAuth as { scheme: string }).scheme, "bearer");
+  const createWebhookSchema = doc.components.schemas!.CreateWebhookRequest as {
+    properties: { payloadMode: { default: string }; enabled: { default: boolean } };
+  };
+  assert.equal(createWebhookSchema.properties.payloadMode.default, "metadata");
+  assert.equal(createWebhookSchema.properties.enabled.default, false);
 
   for (const [, ref] of JSON.stringify(doc).matchAll(/"\$ref":"#\/components\/schemas\/(\w+)"/g)) {
     assert.ok(doc.components.schemas![ref!], `missing schema ${ref}`);

@@ -244,10 +244,10 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     description: nullable("string"), hasSecret: bool, createdAt: epochMs, updatedAt: epochMs,
   }),
   CreateWebhookRequest: obj({
-    "filters?": ref("WebhookFilters"), "payloadMode?": { ...WEBHOOK_PAYLOAD_MODE_SCHEMA, default: "full" },
+    "filters?": ref("WebhookFilters"), "payloadMode?": { ...WEBHOOK_PAYLOAD_MODE_SCHEMA, default: "metadata" },
     url: { type: "string", format: "uri" }, "events?": { ...webhookEvents, minItems: 1, default: ["*"] },
     "secret?": { type: "string", minLength: 8, maxLength: 512, description: "Generated when omitted." },
-    "enabled?": { type: "boolean", default: true }, "description?": nullable("string"),
+    "enabled?": { type: "boolean", default: false }, "description?": nullable("string"),
   }),
   UpdateWebhookRequest: obj({
     "filters?": ref("WebhookFilters"), "payloadMode?": WEBHOOK_PAYLOAD_MODE_SCHEMA,
