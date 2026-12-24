@@ -382,6 +382,18 @@ test("whatsapp: nested emphasis and emphasis around links", () => {
   assert.equal(italicLink.children[0]?.kind, "link");
 });
 
+test("whatsapp: Markdown double stars are bold, and loose stars stay as typed", () => {
+  assert.deepEqual(inlineOf(fmt("Table **8** at *7*", "whatsapp")), [
+    { kind: "text", text: "Table " },
+    { kind: "bold", children: [{ kind: "text", text: "8" }] },
+    { kind: "text", text: " at " },
+    { kind: "bold", children: [{ kind: "text", text: "7" }] },
+  ]);
+  for (const text of ["2 ** 3 ** 4", "a**b**c", "** open"]) {
+    assert.deepEqual(inlineOf(fmt(text, "whatsapp")), [{ kind: "text", text }]);
+  }
+});
+
 test("whatsapp: quotes, lists, emails, handle mentions and emojiOnly", () => {
   const msg = fmt("> quoted\n- one\n* two\n1. first\n2. second\nMail alice@example.com, ping @15550001111", "whatsapp", {
     mentionNames: { "15550001111": "Alice" },

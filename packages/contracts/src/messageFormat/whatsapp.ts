@@ -9,7 +9,7 @@ import {
 } from "./shared.ts";
 
 /**
- * WhatsApp markup: strict word-boundary `*bold*`, `_italic_`, `~strike~`, ```` ```monospace``` ````,
+ * WhatsApp markup: strict word-boundary `*bold*` (also Markdown `**bold**`, which people paste), `_italic_`, `~strike~`, ```` ```monospace``` ````,
  * `` `code` ``, `> ` quotes, `- ` / `* ` bullets, `1. ` ordered lists, auto-linked URLs/emails and
  * `@15550001111` handle mentions (resolved through `mentionNames`).
  */
@@ -21,7 +21,7 @@ export function formatWhatsAppMessage(input: FormatMessageInput): FormattedMessa
       emails: true,
       codeSpans: true,
       phoneMentions: true,
-      emphasis: { "*": "bold", _: "italic", "~": "strike" },
+      emphasis: { "*": "bold", "**": "bold", _: "italic", "~": "strike" },
       ...(mentionNames ? { mentionNames } : {}),
     },
     fences: true,
