@@ -5,10 +5,13 @@ import {
   type AdapterManifest,
   type AdapterSendRequest,
   type AdapterSendResult,
+  type AttachmentDownloadContext,
+  type AttachmentDownloadResult,
   type BackfillOptions,
   type ChannelAdapter,
   type CommsAttachment,
   type CommsMessage,
+  type CommsReaction,
   type FullReadEnvelope,
   type HistoryOptions,
   type InboundEvent,
@@ -20,6 +23,7 @@ import {
   normalizePhoneE164,
 } from "@comms-hub/adapter-sdk";
 import { extractAttributedBodyText, extractMessageText } from "./attributed-body.ts";
+import { MessagesFileError, readMessagesFile, type MessagesFileOptions } from "./files.ts";
 import { HttpImsgRunner, type HttpRunnerOptions } from "./http.ts";
 import {
   CliImsgRunner,
@@ -32,12 +36,14 @@ import {
   type ImsgAttachment,
   type ImsgChat,
   type ImsgMessage,
+  type ImsgReaction,
   type ImsgRunner,
   type ImsgSendParams,
   type ImsgSendResult,
   type ImsgStatus,
 } from "./runner.ts";
 
+export type { ConvertFile, MessagesFileOptions } from "./files.ts";
 export {
   CliImsgRunner,
   DEFAULT_IMSG_BINARY,
@@ -92,12 +98,14 @@ export interface IMessageAdapterOptions extends HttpRunnerOptions {
   readonly chatLimit?: number;
   readonly historyLimit?: number;
   readonly resolveContact?: ContactResolver;
+  readonly files?: MessagesFileOptions;
   readonly now?: () => number;
 }
 
 const PREFIX_RE = /^(?:imessage|sms|rcs|tel|mailto):/i;
 const PHONE_CHARS_RE = /^[+\d().\-\s]+$/;
 const MAX_IDEMPOTENCY_CACHE = 1000;
+const MAX_REPORTED_REACTIONS = 5000;
 
 export function normalizeIMessageHandle(raw: string): string {
   const trimmed = raw.trim().replace(PREFIX_RE, "").trim();
@@ -183,6 +191,10 @@ function parseTimestampMs(raw: string | number | null | undefined, fallback: num
   return fallback;
 }
 
+const TAPBACKS: Readonly<Record<string, string>> = {
+  love: "❤️", like: "👍", dislike: "👎", laugh: "😂", emphasis: "‼️", question: "❓",
+};
+
 function mapAttachment(att: ImsgAttachment, messageId: string, index: number): CommsAttachment {
   const externalId =
     att.guid ?? (att.id !== undefined && att.id !== null ? String(att.id) : `${messageId}:att:${index}`);
@@ -245,8 +257,12 @@ export class IMessageAdapter implements ChannelAdapter {
   private readonly chatLimit: number;
   private readonly historyLimit: number;
   private readonly resolveContact?: ContactResolver;
+  private readonly files: MessagesFileOptions;
+  readonly downloadAttachment?: ChannelAdapter["downloadAttachment"];
   private readonly now: () => number;
 
+  /** The reactions last reported per message, to notice a tapback added to or taken off an older one. */
+  private readonly reported = new Map<string, string>();
   private lastSyncAt: number | null = null;
   private lastError: string | null = null;
   private readonly sentByRequestId = new Map<string, AdapterSendResult>();
@@ -265,6 +281,8 @@ export class IMessageAdapter implements ChannelAdapter {
     this.chatLimit = opts.chatLimit ?? 50;
     this.historyLimit = opts.historyLimit ?? 50;
     this.resolveContact = opts.resolveContact;
+    this.files = opts.files ?? {};
+    if (!rust) this.downloadAttachment = (...args) => this.readFile(...args);
     this.now = opts.now ?? Date.now;
   }
 
@@ -326,9 +344,43 @@ export class IMessageAdapter implements ChannelAdapter {
     };
   }
 
+  private async mapReactions(
+    rows: readonly ImsgReaction[] | undefined,
+    contactCache: Map<string, string | null>,
+  ): Promise<CommsReaction[]> {
+    const reactions: CommsReaction[] = [];
+    for (const row of rows ?? []) {
+      const emoji = row.emoji || TAPBACKS[row.type ?? ""];
+      if (!emoji) continue;
+      const handle = row.sender ? normalizeIMessageHandle(row.sender) : "";
+      reactions.push({
+        key: emoji, emoji, ts: parseTimestampMs(row.created_at, 0),
+        ...(row.is_from_me === true ? { sender: "Me", senderId: "me" }
+          : { sender: (await this.lookupContactName(handle, contactCache)) ?? (handle || "Unknown"), senderId: handle || null }),
+      });
+    }
+    return reactions;
+  }
+
+  /** Remembers a message's reactions. False when these were already reported. */
+  private noteReactions(messageId: string, reactions: readonly CommsReaction[]): boolean {
+    const now = reactions.map((r) => `${r.senderId} ${r.key}`).sort().join("\n");
+    if (this.reported.get(messageId) === now) return false;
+    this.reported.delete(messageId);
+    this.reported.set(messageId, now);
+    if (this.reported.size > MAX_REPORTED_REACTIONS) {
+      for (const oldest of this.reported.keys()) {
+        this.reported.delete(oldest);
+        break;
+      }
+    }
+    return true;
+  }
+
   private async buildMessagePayload(
     row: ImsgMessage,
     contactCache: Map<string, string | null>,
+    page: readonly ImsgMessage[],
   ): Promise<Omit<CommsMessage, "id" | "threadId">> {
     const externalId = String(row.id ?? row.guid ?? "");
     const ts = parseTimestampMs(row.created_at, this.now());
@@ -360,15 +412,41 @@ export class IMessageAdapter implements ChannelAdapter {
       ts,
       text,
       subject: null,
-      replyTo: null,
+      replyTo: this.mapReply(row, page),
       edits: [],
       deleted: row.is_deleted === true,
-      reactions: [],
+      reactions: await this.mapReactions(row.reactions, contactCache),
       attachments,
       truncated: false,
       more: null,
       extra: row.service ? { service: row.service } : undefined,
     };
+  }
+
+  private mapReply(row: ImsgMessage, page: readonly ImsgMessage[]): CommsMessage["replyTo"] {
+    if (!row.reply_to_guid) return null;
+    const target = page.find((other) => other.guid === row.reply_to_guid);
+    return { id: target ? String(target.id ?? target.guid) : null, text: row.reply_to_text ?? null };
+  }
+
+  private async readFile(
+    attachment: Pick<CommsAttachment, "id" | "externalId" | "name" | "mime">,
+    _accountId: string,
+    message?: AttachmentDownloadContext,
+  ): Promise<AttachmentDownloadResult> {
+    if (!message) throw new MessagesFileError("unreadable");
+    const rows = await this.runner.getHistory(message.externalThreadId, {
+      limit: 100,
+      since: new Date(message.ts - 2_000).toISOString(),
+      until: new Date(message.ts + 2_000).toISOString(),
+      attachments: true,
+    });
+    const row = rows.find((r) => String(r.id ?? r.guid ?? "") === message.externalMessageId);
+    const file = row?.attachments?.find(
+      (att, index) => mapAttachment(att, message.externalMessageId, index).externalId === attachment.externalId,
+    );
+    if (!file) throw new MessagesFileError("not_on_device");
+    return readMessagesFile(file, attachment, message.maxBytes, this.files);
   }
 
   async health(): Promise<AdapterHealth> {
@@ -432,11 +510,6 @@ export class IMessageAdapter implements ChannelAdapter {
 
   async *syncSince(cursor: string | null): AsyncIterable<InboundEvent> {
     const parsedCursor = parseCursor(cursor);
-    const sinceIso =
-      parsedCursor && parsedCursor.ts > 0
-        ? new Date(Math.max(0, parsedCursor.ts - 1000)).toISOString()
-        : undefined;
-
     const contactCache = new Map<string, string | null>();
 
     interface PendingItem {
@@ -447,8 +520,12 @@ export class IMessageAdapter implements ChannelAdapter {
     }
 
     const pending: PendingItem[] = [];
+    const older: { readonly chatId: string; readonly message: PendingItem["message"] }[] = [];
 
     try {
+      // On the Mac older rows are read too: a tapback changes a message that was already sent.
+      const sinceIso = this.manifest.hostAffinity === "cloud" && parsedCursor && parsedCursor.ts > 0
+        ? new Date(Math.max(0, parsedCursor.ts - 1000)).toISOString() : undefined;
       const chats = await this.runner.listChats({ limit: this.chatLimit });
       for (const chat of chats) {
         if (parsedCursor && parsedCursor.ts > 0 && chat.last_message_at != null) {
@@ -473,8 +550,9 @@ export class IMessageAdapter implements ChannelAdapter {
         const thread = await this.buildThreadUpsert(chat, contactCache, newestRowTs);
 
         for (const row of rows) {
-          const message = await this.buildMessagePayload(row, contactCache);
+          const message = await this.buildMessagePayload(row, contactCache, rows);
           if (!isAfterCursor(message.ts, message.externalId, parsedCursor)) {
+            older.push({ chatId, message });
             continue;
           }
           pending.push({
@@ -492,6 +570,7 @@ export class IMessageAdapter implements ChannelAdapter {
       });
 
       for (const item of pending) {
+        this.noteReactions(item.externalId, item.message.reactions);
         yield {
           kind: "message.upserted",
           channel: "imessage",
@@ -499,6 +578,13 @@ export class IMessageAdapter implements ChannelAdapter {
           thread: item.thread,
           message: item.message,
           cursor: encodeCursor(item.ts, item.externalId),
+        };
+      }
+      for (const { chatId, message } of older) {
+        if (!this.noteReactions(message.externalId, message.reactions)) continue;
+        yield {
+          kind: "message.reactions", channel: "imessage", accountId: this.accountId,
+          externalThreadId: chatId, externalMessageId: message.externalId, reactions: message.reactions,
         };
       }
 
@@ -560,7 +646,7 @@ export class IMessageAdapter implements ChannelAdapter {
           let oldestTsInPage = Number.POSITIVE_INFINITY;
 
           for (const row of rows) {
-            const payload = await this.buildMessagePayload(row, contactCache);
+            const payload = await this.buildMessagePayload(row, contactCache, rows);
             if (payload.ts > 0 && payload.ts < oldestTsInPage) {
               oldestTsInPage = payload.ts;
             }
@@ -651,7 +737,7 @@ export class IMessageAdapter implements ChannelAdapter {
 
     const messages: CommsMessage[] = [];
     for (const row of boundedRows) {
-      const payload = await this.buildMessagePayload(row, contactCache);
+      const payload = await this.buildMessagePayload(row, contactCache, rows);
       messages.push({
         id: `imessage:${payload.externalId}`,
         threadId: `imessage:${chatId}`,
@@ -734,17 +820,13 @@ export class IMessageAdapter implements ChannelAdapter {
       };
     }
 
-    let filePath: string | undefined;
-    if (attachments.length > 0) {
-      const firstAttachment = attachments[0]!;
-      if (!firstAttachment.localPath) {
-        return {
-          outcome: "failed_before_send",
-          externalMessageId: null,
-          error: "iMessage attachments require a localPath on the Mac edge host",
-        };
-      }
-      filePath = firstAttachment.localPath;
+    const files = attachments.flatMap((attachment) => attachment.localPath ?? []);
+    if (files.length < attachments.length) {
+      return {
+        outcome: "failed_before_send",
+        externalMessageId: null,
+        error: "iMessage attachments require a localPath on the Mac edge host",
+      };
     }
 
     const target = req.externalThreadId.trim();
@@ -761,18 +843,28 @@ export class IMessageAdapter implements ChannelAdapter {
       ? {
           chatId: target,
           text: req.text,
-          file: filePath,
+          file: files[0],
           clientRequestId: req.clientRequestId,
         }
       : {
           to: normalizeIMessageHandle(target),
           text: req.text,
-          file: filePath,
+          file: files[0],
           clientRequestId: req.clientRequestId,
         };
 
     try {
-      const raw = await this.runner.send(sendParams);
+      let raw = await this.runner.send(sendParams);
+      for (const [index, file] of files.slice(1).entries()) {
+        if (raw.outcome !== "sent") break;
+        const next = await this.runner.send({
+          ...sendParams, text: "", file, clientRequestId: `${req.clientRequestId}:${index + 2}`,
+        });
+        // The first part is already out, so a later failure can never count as "not sent".
+        if (next.outcome !== "sent") {
+          raw = { ...raw, outcome: "uncertain", error: `Sent ${index + 1} of ${files.length} files: ${next.error ?? "unknown error"}` };
+        }
+      }
       const result: AdapterSendResult = {
         outcome: raw.outcome,
         externalMessageId: raw.externalMessageId ?? null,

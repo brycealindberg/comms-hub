@@ -1658,9 +1658,9 @@ export class SqliteStore {
                ON CONFLICT(id) DO UPDATE SET
                  message_id = excluded.message_id,
                  external_id = excluded.external_id,
-                 name = excluded.name,
-                 mime = excluded.mime,
-                 size = excluded.size,
+                 name = CASE WHEN attachments.storage_path IS NULL THEN excluded.name ELSE attachments.name END,
+                 mime = CASE WHEN attachments.storage_path IS NULL THEN excluded.mime ELSE attachments.mime END,
+                 size = CASE WHEN attachments.storage_path IS NULL THEN excluded.size ELSE attachments.size END,
                  transcript = COALESCE(excluded.transcript, attachments.transcript),
                  transcript_status = excluded.transcript_status`,
             )
@@ -1687,6 +1687,12 @@ export class SqliteStore {
         const thread = this.getThread(threadId);
         const message = this.getMessageById(msgId, thread) ?? undefined;
         return { kind: created ? "created" : "updated", thread, message };
+      }
+
+      if (ev.kind === "message.reactions") {
+        const row = this.findExternalMessage(ev.channel, ev.accountId, ev.externalMessageId);
+        const message = row && this.setMessageReactions(String(row.id), ev.reactions);
+        return message ? { kind: "reaction", thread: this.getThread(message.threadId), message } : { kind: "noop", thread: null };
       }
 
       if (ev.kind === "message.reaction" || ev.kind === "message.edited") {
@@ -2547,6 +2553,17 @@ export class SqliteStore {
     };
   }
 
+  /** The changed message, or null when it already had exactly these reactions. */
+  private setMessageReactions(messageId: string, reactions: readonly CommsReaction[]): CommsMessage | null {
+    const msg = this.getMessageById(messageId);
+    if (!msg || msg.deleted) return null;
+    const same = msg.reactions.length === reactions.length &&
+      reactions.every(r => msg.reactions.some(known => isSameReaction(known, r)));
+    if (same) return null;
+    this.db.prepare("UPDATE messages SET reactions_json = ? WHERE id = ?").run(JSON.stringify(reactions), messageId);
+    return { ...msg, reactions };
+  }
+
   updateMessageReaction(messageId: string, reaction: CommsReaction, remove: boolean): CommsMessage | null {
     return this.withTransaction(() => {
       const msg = this.getMessageById(messageId);
@@ -2777,6 +2794,25 @@ export class SqliteStore {
       transcriptStatus: record.transcriptStatus,
       url: `/api/attachments/${encodeURIComponent(record.id)}`,
     };
+  }
+
+  setAttachmentFile(
+    id: string,
+    file: { name: string; mime: string; size: number; sha256: string; storagePath: string },
+  ): void {
+    this.db
+      .prepare("UPDATE attachments SET name = ?, mime = ?, size = ?, sha256 = ?, storage_path = ? WHERE id = ?")
+      .run(file.name, file.mime, file.size, file.sha256, file.storagePath, id);
+  }
+
+  /** Whether the file belongs to a message the Mac worker is sending right now. */
+  isMacSendAttachment(id: string): boolean {
+    return this.db
+      .prepare(
+        `SELECT attachment_ids_json FROM outbox
+         WHERE target_host = 'mac-edge' AND state = 'dispatching' AND instr(attachment_ids_json, ?) > 0`,
+      )
+      .all(JSON.stringify(id)).length > 0;
   }
 
   getAttachment(id: string): StoredAttachmentRecord | null {
@@ -3072,6 +3108,12 @@ export class SqliteStore {
           replyToExternalId: mapped.replyToExternalId,
           isGroup: mapped.isGroup,
           voiceNote: mapped.voiceNote,
+          ...(mapped.attachmentIds.length > 0 && {
+            attachments: mapped.attachmentIds.map((id) => {
+              const file = this.getAttachment(id);
+              return { id, name: file?.name ?? "attachment", mime: file?.mime ?? "application/octet-stream" };
+            }),
+          }),
         });
         records.push(this.mapPublicOutbox({ ...row, state: "dispatching", updated_at: now }));
       }
