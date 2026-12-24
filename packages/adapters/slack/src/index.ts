@@ -17,6 +17,7 @@ import {
   type InboundEvent,
 } from "@comms-hub/contracts";
 import { createHealthSnapshot } from "@comms-hub/adapter-sdk";
+import { emojiToSlackName, slackNameToEmoji } from "./emojiNames.ts";
 
 export type FetchLike = (
   input: string | URL | Request,
@@ -54,6 +55,7 @@ interface SlackBridgeHealthResponse {
   readonly ok?: boolean;
   readonly status?: string;
   readonly total_messages?: number;
+  readonly message_actions?: boolean;
   readonly workspaces?: readonly SlackBridgeWorkspaceHealth[];
   readonly error?: string;
 }
@@ -105,6 +107,7 @@ interface SlackBridgeMessage {
   readonly attachments?: readonly SlackBridgeAttachment[];
   readonly files?: readonly SlackBridgeAttachment[];
   readonly reactions?: readonly SlackBridgeReaction[];
+  readonly own_user_id?: string | null;
   readonly deleted?: boolean;
 }
 
@@ -220,20 +223,27 @@ function mapSlackAttachments(
   return out;
 }
 
-function mapSlackReactions(raw: SlackBridgeMessage): CommsReaction[] {
+function mapSlackReactions(
+  raw: SlackBridgeMessage,
+  nameOf: (userId: string) => string | undefined,
+): CommsReaction[] {
   if (!Array.isArray(raw.reactions)) return [];
   const out: CommsReaction[] = [];
   for (const r of raw.reactions) {
     if (!r) continue;
     const key = r.key ?? r.name ?? "";
     if (!key) continue;
+    const emoji = slackNameToEmoji(key);
+    const reaction = { key, ...(emoji && { emoji }) };
     if (Array.isArray(r.users) && r.users.length > 0) {
       for (const user of r.users) {
-        out.push({ key, sender: user, senderId: user });
+        out.push(user === raw.own_user_id
+          ? { ...reaction, sender: "Me", senderId: "me" }
+          : { ...reaction, sender: nameOf(user) ?? user, senderId: user });
       }
     } else if (r.sender || r.senderId) {
       out.push({
-        key,
+        ...reaction,
         sender: r.sender ?? r.senderId ?? "unknown",
         senderId: r.senderId ?? null,
       });
@@ -302,7 +312,7 @@ function parseErrorText(payload: unknown, fallback: string): string {
 }
 
 export class SlackAdapter implements ChannelAdapter {
-  readonly manifest: AdapterManifest;
+  manifest: AdapterManifest;
   private readonly bridgeBaseUrl: string;
   private readonly apiKey: string | null;
   private readonly bearerToken: string | null;
@@ -340,9 +350,10 @@ export class SlackAdapter implements ChannelAdapter {
       version: "0.1.0",
       capabilities: {
         reply: true,
-        react: true,
-        edit: true,
-        delete: true,
+        // health() turns these on once the bridge says it can do them.
+        react: false,
+        edit: false,
+        delete: false,
         markRead: false,
         attachments: true,
         voiceNotes: false,
@@ -447,7 +458,7 @@ export class SlackAdapter implements ChannelAdapter {
       replyTo: isThreadReply ? { id: raw.thread_ts ?? null } : null,
       edits: [],
       deleted: Boolean(raw.deleted),
-      reactions: mapSlackReactions(raw),
+      reactions: mapSlackReactions(raw, (userId) => this.knownUsers.get(`${workspace}:${userId}`)),
       attachments: mapSlackAttachments(raw, externalId),
       truncated: false,
       more: null,
@@ -490,6 +501,11 @@ export class SlackAdapter implements ChannelAdapter {
         });
       }
 
+      const can = data?.message_actions === true;
+      this.manifest = {
+        ...this.manifest,
+        capabilities: { ...this.manifest.capabilities, react: can, edit: can, delete: can },
+      };
       const rawStatus = (data?.status ?? "").toLowerCase();
       const healthy =
         data?.ok !== false &&
@@ -1159,14 +1175,31 @@ export class SlackAdapter implements ChannelAdapter {
   }
 
   editMessage(thread: string, id: string, text: string, opts?: { accountId?: string }) {
-    return this.mutate("edit", thread, id, opts?.accountId, text);
+    return this.mutate("edit", thread, id, opts?.accountId, { text });
   }
 
   deleteMessage(thread: string, id: string, opts?: { accountId?: string }) {
     return this.mutate("delete", thread, id, opts?.accountId);
   }
 
-  private async mutate(action: "edit" | "delete", thread: string, id: string, accountId?: string, text?: string) {
+  async react(
+    thread: string,
+    id: string,
+    emoji: string,
+    opts?: { readonly remove?: boolean; readonly accountId?: string },
+  ) {
+    const name = emojiToSlackName(emoji);
+    if (!name) return { ok: false, error: "Slack has no emoji like that" };
+    return this.mutate("react", thread, id, opts?.accountId, { emoji: name, remove: Boolean(opts?.remove) });
+  }
+
+  private async mutate(
+    action: "react" | "edit" | "delete",
+    thread: string,
+    id: string,
+    accountId?: string,
+    change: { readonly text?: string; readonly emoji?: string; readonly remove?: boolean } = {},
+  ) {
     if (!this.allowSends) return { ok: false, error: "Slack sends disabled (allowSends=false)" };
     const parsed = parseSlackThreadId(thread, accountId ?? this.defaultWorkspace);
     if (!parsed) return { ok: false, error: "Invalid Slack thread" };
@@ -1176,50 +1209,10 @@ export class SlackAdapter implements ChannelAdapter {
     const res = await this.fetchImpl(`${this.bridgeBaseUrl}/${action}`, {
       method: "POST", redirect: "error",
       headers: this.authHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ workspace, channel, ts, text }),
+      body: JSON.stringify({ workspace, channel, ts, ...change }),
     });
     const data = await res.json().catch(() => null) as { ok?: boolean; error?: string } | null;
     if (!res.ok || !data?.ok) return { ok: false, error: parseErrorText(data, `Slack ${action} HTTP ${res.status}`) };
-    return { ok: true };
-  }
-
-  async react(
-    externalThreadId: string,
-    messageTs: string,
-    emoji: string,
-    opts?: { readonly remove?: boolean; readonly accountId?: string },
-  ): Promise<{ readonly ok: boolean; readonly error?: string }> {
-    if (!this.allowSends) {
-      return { ok: false, error: "slack sends are disabled (allowSends=false)" };
-    }
-    const parsed = parseSlackThreadId(
-      externalThreadId,
-      opts?.accountId ?? this.defaultWorkspace,
-    );
-    if (!parsed) {
-      return {
-        ok: false,
-        error: `invalid slack thread id: ${externalThreadId}`,
-      };
-    }
-    const res = await this.fetchImpl(`${this.bridgeBaseUrl}/react`, {
-      method: "POST",
-      headers: this.authHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({
-        workspace: parsed.workspace,
-        channel: parsed.channelId,
-        ts: messageTs,
-        emoji,
-        remove: Boolean(opts?.remove),
-      }),
-    });
-    const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
-    if (!res.ok || data?.ok === false) {
-      return {
-        ok: false,
-        error: parseErrorText(data, `slack bridge /react HTTP ${res.status}`),
-      };
-    }
     return { ok: true };
   }
 

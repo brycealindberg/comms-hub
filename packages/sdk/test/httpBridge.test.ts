@@ -320,10 +320,12 @@ test("Matrix folds annotations and sends guarded reactions, replacements and red
     origin_server_ts: 1, content: { body: "old", msgtype: "m.text" } };
   const relation = { rel_type: "m.annotation", event_id: "$msg", key: "👍" };
   const calls: { path: string; body: unknown }[] = [];
-  let own: unknown[] = [];
+  let own: unknown[] | null = [];
   const fetchImpl: typeof fetch = async (input, init) => {
     const path = decodeURIComponent(new URL(String(input)).pathname);
-    if (path.endsWith("/relations/$msg/m.annotation/m.reaction")) return Response.json({ chunk: own });
+    if (path.endsWith("/relations/$msg/m.annotation/m.reaction")) {
+      return Response.json(own ? { chunk: own } : {}, { status: own ? 200 : 500 });
+    }
     if (path.endsWith("/whoami")) return Response.json({ user_id: "@self:example" });
     if (path.endsWith("/sync")) return Response.json({ next_batch: "next", rooms: { join: {
       management: { state: { events: [{ type: "m.room.member", state_key: bot, content: { membership: "join" } }] } },
@@ -344,7 +346,10 @@ test("Matrix folds annotations and sends guarded reactions, replacements and red
     for await (const event of adapter.syncSince(null)) assert.equal(event.channel, "chat");
     const page = await adapter.fetchThreadHistory(room);
     assert.equal(page.messages[0]?.reactions[0]?.key, "👍");
-    assert.equal((await adapter.react(room, "$msg", "👍", { remove: true })).ok, false);
+    assert.equal((await adapter.react(room, "$msg", "👍", { remove: true })).ok, allowSends);
+    assert.equal(calls.length, 0);
+    own = null;
+    await assert.rejects(adapter.react(room, "$msg", "👍", { remove: true }));
     assert.deepEqual(await adapter.react(room, "$msg", "👍"), allowSends ? { ok: true, externalReactionId: "$receipt" }
       : { ok: false, error: "Matrix mutation unavailable" });
     own = [{ ...message, type: "m.reaction", event_id: "$theirs", content: { "m.relates_to": relation } },
@@ -353,7 +358,6 @@ test("Matrix folds annotations and sends guarded reactions, replacements and red
     own = [];
     assert.equal((await adapter.editMessage(room, "$msg", "new")).ok, allowSends);
     assert.equal((await adapter.deleteMessage(room, "$msg")).ok, allowSends);
-    if (!allowSends) assert.equal(calls.length, 0);
   }
   assert.equal(calls.length, 4);
   assert.ok(calls[0]!.path.includes("/send/m.reaction/"));

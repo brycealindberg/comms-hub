@@ -35,6 +35,7 @@ function createFakeSlackBridge(opts: {
   readonly bearerToken?: string;
   readonly channels?: readonly Record<string, unknown>[];
   readonly messagesByKey?: Readonly<Record<string, readonly Record<string, unknown>[]>>;
+  readonly messageActions?: boolean;
 } = {}): { readonly fetchImpl: FetchLike; readonly state: FakeSlackState } {
   const expectedApiKey = opts.apiKey ?? "test-slack-key";
   const expectedBearer = opts.bearerToken ?? null;
@@ -78,7 +79,12 @@ function createFakeSlackBridge(opts: {
         sender_name: "Alice",
         is_from_me: false,
         text: "Deploy looks green",
-        reactions: [{ name: "white_check_mark", users: ["U02BOB"] }],
+        own_user_id: "U0ME",
+        reactions: [
+          { name: "white_check_mark", users: ["U02BOB", "U0ME"] },
+          { name: "+1::skin-tone-3", users: ["U0ME"] },
+          { name: "party-parrot", users: ["U02BOB"] },
+        ],
       },
       {
         ts: "1734567895.654321",
@@ -147,6 +153,7 @@ function createFakeSlackBridge(opts: {
         ok: true,
         status: "ok",
         total_messages: 42,
+        message_actions: opts.messageActions,
         workspaces: [
           { name: "acme", status: "connected", channels: 1, buffered_messages: 30 },
           { name: "globex", status: "connected", channels: 1, buffered_messages: 12 },
@@ -251,8 +258,8 @@ runAdapterConformanceSuite("slack", () => {
   };
 });
 
-test("slack: explicitly declares markRead=false and threads/attachments/react=true", () => {
-  const { fetchImpl } = createFakeSlackBridge();
+test("slack: declares what it can do, and reacts, edits and deletes only when the bridge can", async () => {
+  const { fetchImpl } = createFakeSlackBridge({ messageActions: true });
   const adapter = new SlackAdapter({
     bridgeBaseUrl: "http://slack-bridge.local:3200",
     apiKey: "test-slack-key",
@@ -263,8 +270,21 @@ test("slack: explicitly declares markRead=false and threads/attachments/react=tr
   assert.equal(adapter.manifest.capabilities.markRead, false);
   assert.equal(adapter.manifest.capabilities.threads, true);
   assert.equal(adapter.manifest.capabilities.attachments, true);
-  assert.equal(adapter.manifest.capabilities.react, true);
   assert.equal("markRead" in adapter, false);
+  const actions = () => {
+    const { react, edit, delete: remove } = adapter.manifest.capabilities;
+    return [react, edit, remove];
+  };
+  assert.deepEqual(actions(), [false, false, false]);
+  await adapter.health();
+  assert.deepEqual(actions(), [true, true, true]);
+  const older = new SlackAdapter({
+    bridgeBaseUrl: "http://slack-bridge.local:3200",
+    apiKey: "test-slack-key",
+    fetchImpl: createFakeSlackBridge().fetchImpl,
+  });
+  await older.health();
+  assert.equal(older.manifest.capabilities.react, false);
 });
 
 test("slack: handles multi-workspace thread IDs (ws:channel[:thread_ts]) across sync, history, and send", async () => {
@@ -310,6 +330,12 @@ test("slack: handles multi-workspace thread IDs (ws:channel[:thread_ts]) across 
   ]);
   const workspaces = events.map((ev) => ev.accountId);
   assert.deepEqual(workspaces, ["acme", "acme", "globex"]);
+  assert.deepEqual(events[0]?.kind === "message.upserted" && events[0].message.reactions, [
+    { key: "white_check_mark", emoji: "✅", sender: "Bob", senderId: "U02BOB" },
+    { key: "white_check_mark", emoji: "✅", sender: "Me", senderId: "me" },
+    { key: "+1::skin-tone-3", emoji: "👍🏼", sender: "Me", senderId: "me" },
+    { key: "party-parrot", sender: "Bob", senderId: "U02BOB" },
+  ]);
 
   const threadEnv = await adapter.fetchThreadHistory("acme:C01ENG:1734567890.123456");
   assert.equal(threadEnv.thread.externalId, "acme:C01ENG:1734567890.123456");
@@ -457,7 +483,7 @@ test("slack: kill-switch denies text sends, uploads, and reactions with zero HTT
   assert.equal(state.reactPayloads.length, 0);
 });
 
-test("Slack edits and deletes use the selected workspace and respect the send switch", async () => {
+test("Slack reactions, edits and deletes use the selected workspace and respect the send switch", async () => {
   const calls: unknown[] = [];
   const fetchImpl: FetchLike = async (input, init) => {
     calls.push([init?.method, new URL(String(input)).pathname, JSON.parse(String(init?.body))]);
@@ -468,11 +494,17 @@ test("Slack edits and deletes use the selected workspace and respect the send sw
     const thread = formatSlackThreadId("ws", "C01");
     assert.equal((await adapter.editMessage(thread, "ws:C01:1.2", "new")).ok, allowSends);
     assert.equal((await adapter.deleteMessage(thread, "1.2")).ok, allowSends);
+    assert.equal((await adapter.react(thread, "ws:C01:1.2", "👍")).ok, allowSends);
+    for (const emoji of ["❤", "❤️", "👋🏽", "party-parrot"]) await adapter.react(thread, "1.2", emoji, { remove: true });
+    assert.equal((await adapter.react(thread, "1.2", "not an emoji")).ok, false);
     if (!allowSends) assert.equal(calls.length, 0);
   }
   assert.deepEqual(calls, [
     ["POST", "/edit", { workspace: "ws", channel: "C01", ts: "1.2", text: "new" }],
     ["POST", "/delete", { workspace: "ws", channel: "C01", ts: "1.2" }],
+    ["POST", "/react", { workspace: "ws", channel: "C01", ts: "1.2", emoji: "+1", remove: false }],
+    ...["heart", "heart", "wave::skin-tone-4", "party-parrot"].map((emoji) =>
+      ["POST", "/react", { workspace: "ws", channel: "C01", ts: "1.2", emoji, remove: true }]),
   ]);
 });
 

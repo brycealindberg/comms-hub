@@ -83,6 +83,9 @@ import { WebhookDispatcher, type WebhookDispatcherOptions } from "../webhooks/di
 import { buildDigest } from "./digest.ts";
 import type { DigestQuery } from "@comms-hub/contracts";
 
+/** Where a person's new reaction replaces the one they had on that message. */
+const ONE_REACTION_CHANNELS: ReadonlySet<string> = new Set(["whatsapp", "imessage"]);
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MAC_EDGE_TTL_MS = 60_000;
 const EDGE_BACKFILL_CHUNK = 25;
@@ -606,7 +609,8 @@ export class CommsHub {
         remove, accountId: thread.accountId, ...(known?.externalId && { externalReactionId: known.externalId }),
       }),
       ({ externalReactionId }) => this.store.updateMessageReaction(
-        messageId, { ...mine, ...(externalReactionId && { externalId: externalReactionId }) }, remove));
+        messageId, { ...mine, ...(externalReactionId && { externalId: externalReactionId }) }, remove,
+        ONE_REACTION_CHANNELS.has(thread.channel)));
   }
 
   async editMessage(messageId: string, req: EditMessageRequest): Promise<EditMessageResponse> {

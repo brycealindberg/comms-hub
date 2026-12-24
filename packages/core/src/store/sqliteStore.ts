@@ -2564,7 +2564,9 @@ export class SqliteStore {
     return { ...msg, reactions };
   }
 
-  updateMessageReaction(messageId: string, reaction: CommsReaction, remove: boolean): CommsMessage | null {
+  updateMessageReaction(
+    messageId: string, reaction: CommsReaction, remove: boolean, replacesOwn = false,
+  ): CommsMessage | null {
     return this.withTransaction(() => {
       const msg = this.getMessageById(messageId);
       if (!msg || msg.deleted) return null;
@@ -2573,7 +2575,7 @@ export class SqliteStore {
       if (remove ? !known : known && !learnsId) return msg;
       const reactions = remove ? msg.reactions.filter(r => r !== known)
         : known ? msg.reactions.map(r => r === known ? { ...r, externalId: reaction.externalId } : r)
-        : [...msg.reactions, reaction];
+        : [...msg.reactions.filter(r => !replacesOwn || reactor(r) !== reactor(reaction)), reaction];
       this.db.prepare("UPDATE messages SET reactions_json = ? WHERE id = ?").run(JSON.stringify(reactions), messageId);
       return { ...msg, reactions };
     });
