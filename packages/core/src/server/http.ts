@@ -431,12 +431,11 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
       if (edgeFile && method === "POST") {
         const id = decodeSegment(edgeFile[1]!);
         const failure = ATTACHMENT_FAILURES.find((code) => code === url.searchParams.get("failure"));
-        await hub.answerMacAttachment(id, failure ? { failure } : {
+        sendJson(res, 200, await hub.answerMacAttachment(id, failure ? { failure } : {
           bytes: await readBodyBytes(req, hub.config.media.maxAttachmentBytes),
           name: url.searchParams.get("name") ?? "attachment",
           mime: getHeader(req, "content-type") ?? "application/octet-stream",
-        });
-        sendJson(res, 200, { ok: true });
+        }));
         return;
       }
 

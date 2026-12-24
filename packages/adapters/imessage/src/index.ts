@@ -195,8 +195,6 @@ const TAPBACKS: Readonly<Record<string, string>> = {
   love: "❤️", like: "👍", dislike: "👎", laugh: "😂", emphasis: "‼️", question: "❓",
 };
 
-const reactionKey = (r: CommsReaction): string => `${r.senderId}\n${r.key}`;
-
 function mapAttachment(att: ImsgAttachment, messageId: string, index: number): CommsAttachment {
   const externalId =
     att.guid ?? (att.id !== undefined && att.id !== null ? String(att.id) : `${messageId}:att:${index}`);
@@ -260,10 +258,11 @@ export class IMessageAdapter implements ChannelAdapter {
   private readonly historyLimit: number;
   private readonly resolveContact?: ContactResolver;
   private readonly files: MessagesFileOptions;
+  readonly downloadAttachment?: ChannelAdapter["downloadAttachment"];
   private readonly now: () => number;
 
-  /** The reactions already reported per message, to notice the ones added to or taken off an older message. */
-  private readonly reported = new Map<string, readonly CommsReaction[]>();
+  /** The reactions last reported per message, to notice a tapback added to or taken off an older one. */
+  private readonly reported = new Map<string, string>();
   private lastSyncAt: number | null = null;
   private lastError: string | null = null;
   private readonly sentByRequestId = new Map<string, AdapterSendResult>();
@@ -283,6 +282,7 @@ export class IMessageAdapter implements ChannelAdapter {
     this.historyLimit = opts.historyLimit ?? 50;
     this.resolveContact = opts.resolveContact;
     this.files = opts.files ?? {};
+    if (!rust) this.downloadAttachment = (...args) => this.readFile(...args);
     this.now = opts.now ?? Date.now;
   }
 
@@ -362,33 +362,19 @@ export class IMessageAdapter implements ChannelAdapter {
     return reactions;
   }
 
-  /** What changed on a message since it was last reported. */
-  private reactionEvents(chatId: string, messageId: string, now: readonly CommsReaction[]): InboundEvent[] {
-    const before = this.reported.get(messageId) ?? [];
-    const target = {
-      kind: "message.reaction", channel: "imessage", accountId: this.accountId,
-      externalThreadId: chatId, externalMessageId: messageId,
-    } as const;
-    const missingFrom = (list: readonly CommsReaction[]) => {
-      const keys = new Set(list.map(reactionKey));
-      return (r: CommsReaction) => !keys.has(reactionKey(r));
-    };
-    return [
-      ...before.filter(missingFrom(now)).map((reaction) => ({ ...target, reaction, removed: true })),
-      ...now.filter(missingFrom(before)).map((reaction) => ({ ...target, reaction })),
-    ];
-  }
-
-  private rememberReactions(messageId: string, reactions: readonly CommsReaction[]): void {
+  /** Remembers a message's reactions. False when these were already reported. */
+  private noteReactions(messageId: string, reactions: readonly CommsReaction[]): boolean {
+    const now = reactions.map((r) => `${r.senderId} ${r.key}`).sort().join("\n");
+    if (this.reported.get(messageId) === now) return false;
     this.reported.delete(messageId);
-    if (reactions.length === 0) return;
-    this.reported.set(messageId, reactions);
+    this.reported.set(messageId, now);
     if (this.reported.size > MAX_REPORTED_REACTIONS) {
       for (const oldest of this.reported.keys()) {
         this.reported.delete(oldest);
         break;
       }
     }
+    return true;
   }
 
   private async buildMessagePayload(
@@ -443,7 +429,7 @@ export class IMessageAdapter implements ChannelAdapter {
     return { id: target ? String(target.id ?? target.guid) : null, text: row.reply_to_text ?? null };
   }
 
-  async downloadAttachment(
+  private async readFile(
     attachment: Pick<CommsAttachment, "id" | "externalId" | "name" | "mime">,
     _accountId: string,
     message?: AttachmentDownloadContext,
@@ -584,7 +570,7 @@ export class IMessageAdapter implements ChannelAdapter {
       });
 
       for (const item of pending) {
-        this.rememberReactions(item.externalId, item.message.reactions);
+        this.noteReactions(item.externalId, item.message.reactions);
         yield {
           kind: "message.upserted",
           channel: "imessage",
@@ -595,9 +581,11 @@ export class IMessageAdapter implements ChannelAdapter {
         };
       }
       for (const { chatId, message } of older) {
-        const changes = this.reactionEvents(chatId, message.externalId, message.reactions);
-        this.rememberReactions(message.externalId, message.reactions);
-        yield* changes;
+        if (!this.noteReactions(message.externalId, message.reactions)) continue;
+        yield {
+          kind: "message.reactions", channel: "imessage", accountId: this.accountId,
+          externalThreadId: chatId, externalMessageId: message.externalId, reactions: message.reactions,
+        };
       }
 
       this.lastSyncAt = this.now();

@@ -25,6 +25,7 @@ import type {
   AdapterSendRequest,
   AdapterSendResult,
   AttachmentFailure,
+  EdgeAnswerAttachmentResponse,
   ChannelAdapter,
   ChannelId,
   CommsAttachment,
@@ -938,7 +939,7 @@ export class CommsHub {
   async answerMacAttachment(
     id: string,
     answer: { failure: AttachmentFailure } | { bytes: Uint8Array; name: string; mime: string },
-  ): Promise<void> {
+  ): Promise<EdgeAnswerAttachmentResponse> {
     if (!this.macFiles.has(id)) throw new HubError(404, "attachment_not_requested", "Nobody is waiting for this file");
     if ("failure" in answer) {
       this.macFiles.settle(id, edgeFileError(answer.failure));
@@ -953,6 +954,7 @@ export class CommsHub {
       }
       this.macFiles.settle(id);
     }
+    return { ok: true, attachmentRequests: this.macFiles.waiting(undefined) };
   }
 
   private resolveTargetHost(channel: ChannelId): OutboxTargetHost {

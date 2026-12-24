@@ -1689,6 +1689,12 @@ export class SqliteStore {
         return { kind: created ? "created" : "updated", thread, message };
       }
 
+      if (ev.kind === "message.reactions") {
+        const row = this.findExternalMessage(ev.channel, ev.accountId, ev.externalMessageId);
+        const message = row && this.setMessageReactions(String(row.id), ev.reactions);
+        return message ? { kind: "reaction", thread: this.getThread(message.threadId), message } : { kind: "noop", thread: null };
+      }
+
       if (ev.kind === "message.reaction" || ev.kind === "message.edited") {
         const row = this.findExternalMessage(ev.channel, ev.accountId, ev.externalMessageId);
         if (!row) return { kind: "noop", thread: null };
@@ -2545,6 +2551,17 @@ export class SqliteStore {
       truncated,
       more,
     };
+  }
+
+  /** The changed message, or null when it already had exactly these reactions. */
+  private setMessageReactions(messageId: string, reactions: readonly CommsReaction[]): CommsMessage | null {
+    const msg = this.getMessageById(messageId);
+    if (!msg || msg.deleted) return null;
+    const same = msg.reactions.length === reactions.length &&
+      reactions.every(r => msg.reactions.some(known => isSameReaction(known, r)));
+    if (same) return null;
+    this.db.prepare("UPDATE messages SET reactions_json = ? WHERE id = ?").run(JSON.stringify(reactions), messageId);
+    return { ...msg, reactions };
   }
 
   updateMessageReaction(messageId: string, reaction: CommsReaction, remove: boolean): CommsMessage | null {

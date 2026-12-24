@@ -13,7 +13,7 @@ import {
   type ImsgSendParams,
   type MessagesFileOptions,
 } from "@comms-hub/adapter-imessage";
-import { MacEdgeWorker } from "../src/index.ts";
+import { InMemoryEdgeStateStore, MacEdgeWorker } from "../src/index.ts";
 
 const AT = "2026-12-19T10:00:00.000Z";
 const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(600, 1), Buffer.from([0xff, 0xd9])]);
@@ -29,6 +29,7 @@ async function setup(t: TestContext, rows: ImsgMessage[], opts: {
   const filesDir = path.join(dir, "Attachments");
   const sendFilesDir = path.join(dir, "send");
   fs.mkdirSync(filesDir);
+  const stateStore = new InMemoryEdgeStateStore();
   const sends: ImsgSendParams[] = [];
   const outcomes: ("sent" | "failed_before_send")[] = [];
   let historyReads = 0;
@@ -60,12 +61,13 @@ async function setup(t: TestContext, rows: ImsgMessage[], opts: {
     fs.rmSync(dir, { recursive: true, force: true });
   });
   let failInbound = false;
-  const worker = new MacEdgeWorker({
-    edgeId: "mac", hubUrl: baseUrl, edgeToken, sendFilesDir,
+  const newWorker = () => new MacEdgeWorker({
+    edgeId: "mac", hubUrl: baseUrl, edgeToken, sendFilesDir, stateStore,
     adapters: [new IMessageAdapter({ runner, allowSends: true, files: { filesDir, convert: opts.convert } })],
     fetchImpl: async (url, init) => failInbound && String(url).endsWith("/inbound")
       ? new Response("{}", { status: 503 }) : fetch(url, init),
   });
+  const worker = newWorker();
   const open = (id: string, query = "") =>
     fetch(`${baseUrl}/api/attachments/${encodeURIComponent(id)}${query}`, { headers: { authorization: `Bearer ${token}` } });
   /** Opens a file the way the app does, with the worker's next round answering it. */
@@ -78,7 +80,7 @@ async function setup(t: TestContext, rows: ImsgMessage[], opts: {
   const waitingFor = (id: string) =>
     hub.pullEdgeOutbox({ edgeId: "mac", channels: ["imessage"] }).attachmentRequests?.some((r) => r.id === id) ?? false;
   return {
-    hub, worker, sends, outcomes, filesDir, sendFilesDir, open, openThroughMac, edgeToken, baseUrl,
+    hub, worker, newWorker, sends, outcomes, filesDir, sendFilesDir, open, openThroughMac, edgeToken, baseUrl,
     client: new CommsHubClient({ baseUrl, token }),
     historyReads: () => historyReads,
     failInbound: (fail: boolean) => { failInbound = fail; },
@@ -126,6 +128,28 @@ test("a picture macOS cut short is not used: the original goes out instead", asy
   const opened = await s.openThroughMac("imessage:att:p1");
   assert.equal(opened.headers.get("content-type"), "image/heic");
   assert.deepEqual(Buffer.from(await opened.arrayBuffer()), original);
+});
+
+test("a file still being read holds up neither messages nor the other files", async (t) => {
+  const rows = [row(1)];
+  let finish = () => {};
+  const reading = new Promise<void>((resolve) => { finish = resolve; });
+  const s = await setup(t, rows, { convert: async (_command, args) => {
+    await reading;
+    fs.writeFileSync(args.at(-1)!, JPEG);
+  } });
+  rows[0] = row(1, { attachments: [
+    { guid: "slow", transfer_name: "a.heic", original_path: photo(s.filesDir, "a.heic", Buffer.alloc(900)) },
+    { guid: "quick", transfer_name: "b.png", original_path: photo(s.filesDir, "b.png", Buffer.alloc(10)) },
+  ] });
+  await s.worker.runTick();
+  const slow = s.openThroughMac("imessage:att:slow");
+  assert.equal((await s.openThroughMac("imessage:att:quick")).status, 200);
+  rows.push(row(2, { created_at: "2026-12-19T10:05:00.000Z" }));
+  await s.worker.runTick();
+  assert.ok(s.messages().some((m) => m.externalId === "2"));
+  finish();
+  assert.equal((await slow).status, 200);
 });
 
 test("a file that cannot be opened says why", async (t) => {
@@ -206,4 +230,8 @@ test("tapbacks and replies reach the hub, also when the hub was away while they 
   s.failInbound(false);
   await s.worker.runTick();
   assert.deepEqual(shown(), [["\u2764\ufe0f", "me"]]);
+
+  rows[0] = row(1);
+  await s.newWorker().runTick();
+  assert.deepEqual(shown(), []);
 });

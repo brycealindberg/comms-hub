@@ -29,7 +29,7 @@ export class EdgeFileRequests {
 
   constructor(opts: { waitMs?: number; keepMs?: number; keepFailureMs?: number } = {}) {
     this.waitMs = opts.waitMs ?? 25_000;
-    this.keepMs = opts.keepMs ?? 120_000;
+    this.keepMs = opts.keepMs ?? 10 * 60_000;
     this.keepFailureMs = opts.keepFailureMs ?? 60_000;
   }
 

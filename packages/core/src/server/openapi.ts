@@ -472,7 +472,8 @@ const OPERATIONS: readonly Operation[] = [
   ["get", "/api/edge/attachments/{attachmentId}", "edgeReadAttachment", "Edge", "Read a file of a message being sent", null, {
     ...EDGE, responses: { 200: { description: "The file's bytes." } },
   }],
-  ["post", "/api/edge/attachments/{attachmentId}", "edgeAnswerAttachment", "Edge", "Deliver a requested file, or say why not", ok, {
+  ["post", "/api/edge/attachments/{attachmentId}", "edgeAnswerAttachment", "Edge", "Deliver a requested file, or say why not",
+    obj({ ok: bool, attachmentRequests: list(anyObject) }), {
     ...EDGE, params: [query("name", str), query("failure", str)],
   }],
   ["post", "/api/edge/ack", "edgeAck", "Edge", "Report an outbound result",

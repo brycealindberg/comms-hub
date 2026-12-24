@@ -6,6 +6,7 @@ import {
   type AdapterHealth,
   type AdapterSendRequest,
   type AdapterSendResult,
+  type EdgeAnswerAttachmentResponse,
   type EdgeAttachmentRequest,
   type BackfillOptions,
   type ChannelAdapter,
@@ -295,10 +296,9 @@ function retryAfterMs(header: string | null): number | null {
 }
 
 const DEFAULT_BACKFILL_BATCH_DELAY_MS = 150;
-const FILE_TRANSFER_TIMEOUT_MS = 120_000;
+const FILE_TRANSFER_TIMEOUT_MS = 5 * 60_000;
 /** Messages can read a file some time after the send call returns. */
 const SEND_FILE_KEEP_MS = 10 * 60_000;
-const NEXT_FILES_DELAY_MS = 250;
 
 function nonNegativeInt(value: number | undefined, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
@@ -330,6 +330,7 @@ export class MacEdgeWorker {
   private consecutiveFailures = 0;
   /** Events the hub did not take and no cursor can bring back, such as a tapback on an older message. */
   private unsent: InboundEvent[] = [];
+  private readonly openingFiles = new Set<string>();
   private tickInFlight = false;
   private running = false;
   private stopRequested = false;
@@ -554,8 +555,20 @@ export class MacEdgeWorker {
     }
   }
 
-  /** Answers one opened file. False when the hub did not get an answer, so it will ask again. */
-  private async answerFileRequest(request: EdgeAttachmentRequest): Promise<boolean> {
+  /** Runs beside the polling, so a large video does not hold up messages. */
+  private openFiles(requests: readonly EdgeAttachmentRequest[]): void {
+    for (const request of requests) {
+      if (this.stopRequested || this.openingFiles.has(request.id)) continue;
+      this.openingFiles.add(request.id);
+      void this.answerFileRequest(request).then((next) => {
+        this.openingFiles.delete(request.id);
+        this.openFiles(next);
+      });
+    }
+  }
+
+  /** Hands one opened file to the hub and returns the files it still waits for. It asks again for a lost answer. */
+  private async answerFileRequest(request: EdgeAttachmentRequest): Promise<readonly EdgeAttachmentRequest[]> {
     let query: string;
     let upload: { body: Uint8Array; mime: string } = { body: new Uint8Array(), mime: "application/octet-stream" };
     try {
@@ -569,11 +582,11 @@ export class MacEdgeWorker {
       query = `?failure=${ATTACHMENT_FAILURES.find((failure) => failure === code) ?? "unreadable"}`;
     }
     try {
-      await this.transferFile(request.id, query, upload);
-      return true;
+      const res = await this.transferFile(request.id, query, upload);
+      return ((await res.json()) as Partial<EdgeAnswerAttachmentResponse>).attachmentRequests ?? [];
     } catch (err) {
       this.logger.warn("Could not hand a file to the hub", { error: errorMessage(err) });
-      return false;
+      return [];
     }
   }
 
@@ -592,9 +605,10 @@ export class MacEdgeWorker {
       try {
         attachments = await this.fetchSendFiles(item);
       } catch (err) {
+        this.logger.warn("Could not get a file to send", { code: (err as { code?: unknown }).code ?? null });
         return {
           edgeId: this.edgeId, draftId: item.draftId, outcome: "failed_before_send", externalMessageId: null,
-          error: `Could not get the attached file: ${errorMessage(err)}`, ts: this.now(),
+          error: "The Mac could not get the attached file, so nothing was sent", ts: this.now(),
         };
       }
       try {
@@ -844,9 +858,7 @@ export class MacEdgeWorker {
         }
       }
 
-      const requests = pullRes.data?.attachmentRequests ?? [];
-      const answered = await Promise.all(requests.map((request) => this.answerFileRequest(request)));
-      const moreFilesLikely = requests.length > 0 && answered.every(Boolean);
+      this.openFiles(pullRes.data?.attachmentRequests ?? []);
 
       if (hubErrorOccurred) {
         this.consecutiveFailures += 1;
@@ -860,8 +872,7 @@ export class MacEdgeWorker {
         outboxPulled,
         outboxAcked,
         consecutiveFailures: this.consecutiveFailures,
-        nextDelayMs: moreFilesLikely && !hubErrorOccurred
-          ? Math.min(this.currentBackoffMs, NEXT_FILES_DELAY_MS) : this.currentBackoffMs,
+        nextDelayMs: this.currentBackoffMs,
         errors,
       };
     } finally {

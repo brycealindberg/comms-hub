@@ -223,6 +223,12 @@ export interface EdgePullResponse {
   readonly attachmentRequests?: readonly EdgeAttachmentRequest[];
 }
 
+/** Names the files still waiting, so the worker can go on without polling again. */
+export interface EdgeAnswerAttachmentResponse {
+  readonly ok: true;
+  readonly attachmentRequests: readonly EdgeAttachmentRequest[];
+}
+
 export interface EdgeAckRequest {
   readonly edgeId: string;
   readonly draftId: string;
