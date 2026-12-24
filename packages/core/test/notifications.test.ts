@@ -32,7 +32,7 @@ function incoming(channel: string, externalId: string, changes: Partial<Upsert["
 }
 
 const subscription = {
-  url: "https://agent.example/receive", events: ["message.received"], payloadMode: "metadata",
+  url: "https://agent.example/receive", events: ["message.received"], payloadMode: "metadata", enabled: true,
 } as const;
 
 function setup(t: TestContext) {

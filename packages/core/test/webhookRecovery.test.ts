@@ -33,7 +33,7 @@ test("restart replays only unacknowledged deliveries with identical signed bytes
   const first = createMemoryHub({ config, webhooks: { fetchImpl } });
   const { webhook } = first.webhooks.create({
     url: "https://example.test/agent", events: ["message.received"],
-    filters: { channels: ["custom"] }, payloadMode: "metadata",
+    filters: { channels: ["custom"] }, payloadMode: "metadata", enabled: true,
   });
   first.ingestInboundEvent(arrival("1"));
   first.ingestInboundEvent(arrival("2"));
@@ -103,7 +103,7 @@ test("equivalent filters in a different key order keep queued work on a descript
   t.after(() => hub.stop());
   const { webhook } = hub.webhooks.create({
     url: "https://agent.example/test", events: ["message.received"],
-    filters: { channels: ["custom"], isGroup: false },
+    filters: { channels: ["custom"], isGroup: false }, enabled: true,
   });
   hub.ingestInboundEvent(arrival("1"));
   hub.webhooks.update(webhook.id, {

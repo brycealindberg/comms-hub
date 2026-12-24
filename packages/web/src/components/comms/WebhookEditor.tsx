@@ -80,22 +80,25 @@ function FilterChoice({ label, yes, no, value, onChange }: {
 
 interface WebhookEditorProps {
   webhook?: OutboundWebhook;
+  initialRequest?: Partial<CreateWebhookRequest>;
   channels: readonly AdapterHealth[];
   onSave: (request: CreateWebhookRequest) => Promise<void>;
   onCancel?: () => void;
 }
 
-export function WebhookEditor({ webhook, channels, onSave, onCancel }: WebhookEditorProps) {
+export function WebhookEditor({ webhook, initialRequest, channels, onSave, onCancel }: WebhookEditorProps) {
   const id = useId();
-  const initial = webhook?.filters ?? {};
-  const [events, setEvents] = useState<readonly WebhookEventFilter[]>(webhook?.events ?? ["message.received"]);
+  const initial = webhook?.filters ?? initialRequest?.filters ?? {};
+  const [events, setEvents] = useState<readonly WebhookEventFilter[]>(
+    webhook?.events ?? initialRequest?.events ?? ["message.received"],
+  );
   // An empty selection and an intentional subscription to every channel are distinct.
   const [selected, setSelected] = useState(initial.channels);
   const [isGroup, setGroup] = useState(initial.isGroup);
   const [hasAttachments, setAttachments] = useState(initial.hasAttachments);
   const [advanced, setAdvanced] = useState(Object.keys(initial).some(key => key !== "channels"));
-  const [enabled, setEnabled] = useState(webhook?.enabled ?? false);
-  const [full, setFull] = useState(webhook ? webhook.payloadMode !== "metadata" : false);
+  const [enabled, setEnabled] = useState(webhook?.enabled ?? initialRequest?.enabled ?? false);
+  const [full, setFull] = useState(webhook ? webhook.payloadMode !== "metadata" : initialRequest?.payloadMode === "full");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const channelIds = [...new Set([...channels.map(ch => ch.channel), ...(initial.channels ?? []), ...(selected ?? [])])];
@@ -145,11 +148,12 @@ export function WebhookEditor({ webhook, channels, onSave, onCancel }: WebhookEd
             <div className="flex min-w-0 flex-col gap-1.5">
               <Label htmlFor={`${id}-url`}>Destination URL</Label>
               <Input id={`${id}-url`} name="url" type="url" autoComplete="off" maxLength={2048} required
-                placeholder="https://example.com/hooks/comms" defaultValue={webhook?.url} />
+                placeholder="https://example.com/hooks/comms" defaultValue={webhook?.url ?? initialRequest?.url} />
             </div>
             <div className="flex min-w-0 flex-col gap-1.5">
               <Label htmlFor={`${id}-name`}>Description (optional)</Label>
-              <Input id={`${id}-name`} name="description" maxLength={500} defaultValue={webhook?.description ?? ""}
+              <Input id={`${id}-name`} name="description" maxLength={500}
+                defaultValue={webhook?.description ?? initialRequest?.description ?? ""}
                 placeholder="Inbox assistant" />
             </div>
           </div>

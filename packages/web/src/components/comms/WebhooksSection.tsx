@@ -4,8 +4,10 @@ import {
   type ListWebhooksResponse,
   type OutboundWebhook,
   type WebhookDelivery,
+  type WebhookEventFilter,
+  type WebhookFilters,
 } from "@comms-hub/contracts";
-import { KeyRoundIcon, PlusIcon, RefreshCwIcon, Trash2Icon } from "lucide-react";
+import { BellRingIcon, InboxIcon, KeyRoundIcon, PlusIcon, RefreshCwIcon, SlidersHorizontalIcon, Trash2Icon, UsersIcon } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -18,6 +20,79 @@ import { DemoCommsHubClient, type CommsHubClientLike } from "@/lib/demoClient";
 
 import { CodeSnippet, errorMessage, type HubConnection } from "./GoogleAuthDialog";
 import { describeScope, WebhookEditor } from "./WebhookEditor";
+
+type WebhookPreset = {
+  id: string;
+  title: string;
+  description: string;
+  icon: typeof InboxIcon;
+  request: {
+    description: string;
+    events: readonly WebhookEventFilter[];
+    filters: WebhookFilters;
+    enabled: false;
+    payloadMode: "metadata";
+  };
+};
+
+const WEBHOOK_PRESETS: readonly WebhookPreset[] = [
+  {
+    id: "inbox-agent",
+    title: "Unified inbox agent",
+    description: "Wake an agent for every new incoming message across your connected channels.",
+    icon: InboxIcon,
+    request: { description: "Unified inbox agent", events: ["message.received"], filters: {}, enabled: false, payloadMode: "metadata" },
+  },
+  {
+    id: "team-alerts",
+    title: "Team alerts",
+    description: "Notify an agent about incoming messages and channel health changes.",
+    icon: BellRingIcon,
+    request: { description: "Team alerts", events: ["message.received", "channel.status"], filters: {}, enabled: false, payloadMode: "metadata" },
+  },
+  {
+    id: "client-follow-up",
+    title: "Client follow-up",
+    description: "Surface direct incoming messages for a follow-up workflow.",
+    icon: UsersIcon,
+    request: { description: "Client follow-up", events: ["message.received"], filters: { isGroup: false }, enabled: false, payloadMode: "metadata" },
+  },
+  {
+    id: "custom",
+    title: "Custom setup",
+    description: "Choose your own events, channels and filters.",
+    icon: SlidersHorizontalIcon,
+    request: { description: "", events: ["message.received"], filters: {}, enabled: false, payloadMode: "metadata" },
+  },
+];
+
+function WebhookPresetPicker({ onChoose }: { onChoose: (preset: WebhookPreset) => void }) {
+  return (
+    <div className="flex min-w-0 flex-col gap-3 rounded-lg border border-border p-4">
+      <div className="flex min-w-0 flex-col gap-1">
+        <h4 className="font-medium">What should this connection do?</h4>
+        <p className="text-sm text-muted-foreground">
+          Start with a common setup. You can review every setting before anything is enabled.
+        </p>
+      </div>
+      <div className="grid min-w-0 gap-2 sm:grid-cols-2">
+        {WEBHOOK_PRESETS.map(preset => {
+          const Icon = preset.icon;
+          return (
+            <Button key={preset.id} type="button" variant="outline" size="lg" className="h-auto min-w-0 justify-start text-left"
+              onClick={() => onChoose(preset)}>
+              <Icon className="mr-3 size-4 shrink-0" />
+              <span className="flex min-w-0 flex-col gap-0.5">
+                <span className="font-medium">{preset.title}</span>
+                <span className="whitespace-normal text-xs font-normal text-muted-foreground">{preset.description}</span>
+              </span>
+            </Button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
 
 function deliverySummary(delivery: WebhookDelivery): string {
   const { ok, statusCode, durationMs, attempts, error } = delivery;
@@ -187,6 +262,7 @@ export function WebhooksSection({ hub, channels }: { hub: HubConnection; channel
   const [error, setError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
   const [adding, setAdding] = useState(false);
+  const [preset, setPreset] = useState<WebhookPreset | null>(null);
   const [secret, setSecret] = useState<{ id: string; value: string } | null>(null);
 
   useEffect(() => {
@@ -195,6 +271,7 @@ export function WebhooksSection({ hub, channels }: { hub: HubConnection; channel
     setError(null);
     setSecret(null);
     setAdding(false);
+    setPreset(null);
     client.listWebhooks(controller.signal).then(result => {
       if (!Array.isArray(result?.webhooks)) throw new Error("Update the hub to manage webhooks.");
       if (!controller.signal.aborted) setList(result);
@@ -217,7 +294,8 @@ export function WebhooksSection({ hub, channels }: { hub: HubConnection; channel
   }
   if (!list) return <Skeleton className="h-48" />;
 
-  const showEditor = list.supportsFilters && (adding || !list.webhooks.length);
+  const showPicker = list.supportsFilters && !adding && !preset && !list.webhooks.length;
+  const showEditor = list.supportsFilters && (adding || Boolean(preset));
   return (
     <div className="flex min-w-0 max-w-5xl flex-col gap-4">
       <div className="flex flex-wrap items-start justify-between gap-2">
@@ -271,14 +349,20 @@ export function WebhooksSection({ hub, channels }: { hub: HubConnection; channel
           </AlertDescription>
         </Alert>
       )}
+      {showPicker && <WebhookPresetPicker onChoose={setPreset} />}
       {showEditor && (
         <WebhookEditor
           channels={channels}
-          onCancel={list.webhooks.length ? () => setAdding(false) : undefined}
+          initialRequest={preset?.request}
+          onCancel={() => {
+            setAdding(false);
+            setPreset(null);
+          }}
           onSave={async request => {
             const result = await client.createWebhook(request);
             setSecret({ id: result.webhook.id, value: result.secret });
             setAdding(false);
+            setPreset(null);
             setList(prev => prev && { ...prev, webhooks: [result.webhook, ...prev.webhooks] });
           }}
         />
