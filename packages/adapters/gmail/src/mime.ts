@@ -870,6 +870,17 @@ function chooseBodyText(plain: string, html: string | null): string {
   return htmlWords > 0 && htmlWords >= wordCount(plain) * MIN_WORD_COVERAGE ? fromHtml : plain;
 }
 
+export const INLINE_PART_REF = "part:";
+
+export function findGmailPart(part: GmailMessagePart | undefined, partId: string): GmailMessagePart | undefined {
+  if (!part || part.partId === partId) return part;
+  for (const child of part.parts ?? []) {
+    const found = findGmailPart(child, partId);
+    if (found) return found;
+  }
+  return undefined;
+}
+
 export function decodeGmailPayload(
   payload: GmailMessagePart | undefined,
   messageId: string,
@@ -887,14 +898,16 @@ export function decodeGmailPayload(
     const isAttachment =
       Boolean(filename) ||
       Boolean(part.body?.attachmentId) ||
-      disposition.startsWith("attachment");
+      disposition.startsWith("attachment") ||
+      mimeType.startsWith("image/");
 
     if (isAttachment && !mimeType.startsWith("multipart/")) {
       attachmentIndex++;
-      const attachmentId = part.body?.attachmentId ?? null;
+      // Gmail puts a small file's bytes in the message and gives it no attachment id.
+      const ref = part.body?.attachmentId ?? (part.body?.data && part.partId ? INLINE_PART_REF + part.partId : null);
       attachments.push({
         id: `${messageId}:${part.partId || String(attachmentIndex)}`,
-        externalId: attachmentId ? `${messageId}:${attachmentId}` : null,
+        externalId: ref ? `${messageId}:${ref}` : null,
         name: filename || null,
         mime: part.mimeType ?? null,
         size: typeof part.body?.size === "number" ? part.body.size : null,

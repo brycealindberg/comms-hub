@@ -691,9 +691,11 @@ export class MatrixAdapter implements ChannelAdapter {
     const response = await this.fetchMatrix(
       `/client/v1${roomPath(room)}/relations/${encodeURIComponent(eventId)}/m.annotation/m.reaction?limit=100`,
       { method: "GET" });
-    if (!response.ok) return undefined;
-    const { chunk = [] } = await response.json() as { chunk?: MatrixEvent[] };
-    return chunk.find(e => this.self.has(e.sender) && e.content["m.relates_to"]?.key === emoji)?.event_id;
+    if (!response.ok) throw new Error("Matrix reactions unavailable");
+    const { chunk = [], next_batch } = await response.json() as { chunk?: MatrixEvent[]; next_batch?: string };
+    const mine = chunk.find(e => this.self.has(e.sender) && e.content["m.relates_to"]?.key === emoji)?.event_id;
+    if (!mine && next_batch) throw new Error("Matrix reaction not found in the first page");
+    return mine;
   }
 
   async react(room: string, eventId: string, emoji: string, opts?: {
@@ -702,7 +704,7 @@ export class MatrixAdapter implements ChannelAdapter {
     if (opts?.remove) {
       if (!this.rooms.has(room)) return { ok: false, error: "Matrix mutation unavailable" };
       const id = opts.externalReactionId ?? await this.findOwnReaction(room, eventId, emoji);
-      return id ? this.deleteMessage(room, id) : { ok: false, error: "Unknown Matrix reaction" };
+      return id ? this.deleteMessage(room, id) : this.mutate(room, async () => {});
     }
     let externalReactionId: string | undefined;
     const result = await this.mutate(room, async () => {

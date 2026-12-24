@@ -250,6 +250,8 @@ export interface AdapterReactionResult {
 }
 
 export interface ChannelAdapter {
+  /** One spelling for an emoji the channel knows by several, such as Slack's "+1" and "thumbsup". */
+  canonicalEmoji?(emoji: string): string;
   react?(externalThreadId: string, externalMessageId: string, emoji: string,
     opts?: { readonly remove?: boolean; readonly accountId?: string; readonly externalReactionId?: string }): Promise<AdapterReactionResult>;
   editMessage?(externalThreadId: string, externalMessageId: string, text: string,

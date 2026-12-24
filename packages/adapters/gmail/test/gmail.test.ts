@@ -224,6 +224,12 @@ function createFakeGmailHarness(stores: readonly FakeGmailAccountStore[]) {
       });
     }
 
+    const messageMatch = path.match(/^\/users\/me\/messages\/([^/]+)$/);
+    if (messageMatch && method === "GET") {
+      const message = [...store.threads.values()].flatMap((t) => t.messages).find((m) => m.id === messageMatch[1]);
+      return new Response(JSON.stringify(message ?? {}), { status: message ? 200 : 404 });
+    }
+
     if (path === "/users/me/messages/send" && method === "POST") {
       const body = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as {
         raw?: string;
@@ -484,6 +490,24 @@ test("gmail multi-account sync yields isolated account events and supports incre
     "alex@primary.dev",
   );
   assert.equal(Buffer.from(att.bytes).toString("utf8"), "PDF-BYTES-OK");
+
+  secondary.threads.get("thr_s1")!.messages.push({
+    ...newMsg,
+    id: "msg_inline",
+    payload: {
+      mimeType: "multipart/related",
+      headers: newMsg.payload.headers,
+      parts: [
+        { partId: "0", mimeType: "text/html", body: { data: encodeBase64Url('<p>Logo</p><img src="cid:logo">') } },
+        { partId: "1", mimeType: "image/png", body: { data: encodeBase64Url("INLINE-PNG"), size: 10 } },
+      ],
+    },
+  });
+  const withInline = await adapter.fetchThreadHistory("thr_s1", { accountId: "ops@secondary.dev" });
+  const inline = withInline.messages.find((m) => m.externalId === "msg_inline")!.attachments[0]!;
+  const inlineFile = await adapter.downloadAttachment(inline, "ops@secondary.dev");
+  assert.equal(inlineFile.mime, "image/png");
+  assert.equal(Buffer.from(inlineFile.bytes).toString("utf8"), "INLINE-PNG");
 });
 
 test("gmail surfaces HTTP 401 and OAuth failures in syncSince and health (never silent empty inbox)", async () => {
