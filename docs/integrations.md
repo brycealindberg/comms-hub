@@ -123,7 +123,7 @@ For REST, check that `GET /api/webhooks` returns `supportsFilters: true` before 
 }
 ```
 
-REST and MCP keep their original defaults when fields are omitted. These are all events, full data and enabled delivery. Only use trusted HTTPS endpoints. Private and loopback targets are blocked by default. A webhook receiver only needs its signing secret. Keep the hub bearer token out of destination URLs.
+REST and MCP use the same safe defaults when fields are omitted. New subscriptions receive all events as metadata-only payloads and start paused. Only use trusted HTTPS endpoints. Private and loopback targets are blocked by default. A webhook receiver only needs its signing secret. Keep the hub bearer token out of destination URLs.
 
 - Test with `POST /api/webhooks/{id}/test` or `comms_test_webhook` with `webhookId`. A `webhook.test` uses sample data even on a paused subscription.
 - Inspect results with `GET /api/webhooks/{id}/deliveries` or `comms_list_webhooks` with `webhookId`. Omit the ID in MCP to list subscriptions.
