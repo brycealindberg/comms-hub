@@ -12,6 +12,12 @@ import type {
   DeleteWebhookResponse,
   DigestQuery,
   DigestResponse,
+  ExecuteActionBatchRequest,
+  ExecuteActionBatchResponse,
+  ExecuteActionRequest,
+  ExecuteActionResponse,
+  SignActionsRequest,
+  SignActionsResponse,
   HubHealthResponse,
   ListProfilesResponse,
   ListWebhooksResponse,
@@ -216,6 +222,21 @@ export class CommsHubClient {
 
   rewriteMessage(req: RewriteMessageRequest, signal?: AbortSignal): Promise<RewriteMessageResponse> {
     return this.requestJson("POST", "/messages/rewrite", { body: req, signal });
+  }
+
+  signActions(req: SignActionsRequest, signal?: AbortSignal): Promise<SignActionsResponse> {
+    return this.requestJson("POST", "/actions/sign", { body: req, signal });
+  }
+
+  executeAction(req: ExecuteActionRequest, signal?: AbortSignal): Promise<ExecuteActionResponse> {
+    return this.requestJson("POST", "/actions", { body: req, signal });
+  }
+
+  executeActionBatch(
+    req: ExecuteActionBatchRequest,
+    signal?: AbortSignal,
+  ): Promise<ExecuteActionBatchResponse> {
+    return this.requestJson("POST", "/actions/batch", { body: req, signal });
   }
 
   performThreadAction(
