@@ -1035,6 +1035,44 @@ test("authenticated client syncs, uploads and persists message mutations with SS
   assert.equal(calls.length, 4);
 });
 
+test("reactions and edits from the channel survive a re-sync and can be taken back by their id", async t => {
+  const hub = createMemoryHub({ config: { channels: { whatsapp: { enabled: true, allowSends: true } } } });
+  t.after(() => hub.stop());
+  const calls: unknown[] = [];
+  const { adapter } = makeFakeCloudAdapter();
+  hub.registerAdapter({ ...adapter, react: async (_thread, id, emoji, opts) => {
+    calls.push([id, emoji, opts?.remove, opts?.externalReactionId]);
+    return opts?.remove ? { ok: true } : { ok: true, externalReactionId: "$mine" };
+  } });
+  const sent = { ...makeInboundMsg({ isFromMe: true, text: "first", msgExternalId: "m1" }), partial: true };
+  assert.equal(sent.kind, "message.upserted");
+  const { thread } = hub.ingestInboundEvent(sent);
+  const target = { channel: "whatsapp", accountId: thread!.accountId, externalThreadId: thread!.externalId,
+    externalMessageId: "m1" } as const;
+  const stored = () => hub.getThreadMessages(thread!.id).messages[0]!;
+  const ids = () => stored().reactions.map(r => r.externalId);
+  const echo = { kind: "message.reaction", ...target,
+    reaction: { key: "❤️", emoji: "❤️", sender: "Me", senderId: "me", externalId: "$mine" } } as const;
+
+  hub.ingestInboundEvent({ kind: "message.reaction", ...target,
+    reaction: { key: "❤️", emoji: "❤️", sender: "Ada", senderId: "@ada", externalId: "$ada" } });
+  await hub.reactMessage(stored().id, { emoji: "❤" });
+  assert.equal(hub.ingestInboundEvent(echo).ingested, false);
+  await hub.reactMessage(stored().id, { emoji: "❤️" });
+  assert.equal(calls.length, 1);
+  hub.ingestInboundEvent({ kind: "message.edited", ...target, text: "second", ts: 9 });
+  hub.ingestInboundEvent(sent);
+  assert.deepEqual(ids(), ["$ada", "$mine"]);
+  assert.equal(stored().text, "second");
+  assert.deepEqual(stored().edits.map(e => e.text), ["first"]);
+
+  await hub.reactMessage(stored().id, { emoji: "❤️", remove: true });
+  assert.deepEqual(calls[1], ["m1", "❤", true, "$mine"]);
+  hub.ingestInboundEvent({ kind: "message.deleted", ...target, externalMessageId: "$ada" });
+  assert.deepEqual(ids(), []);
+  assert.equal(stored().deleted, false);
+});
+
 test("message endpoints reject disabled sends, groups, non-authors and unsupported operations", async t => {
   for (const mode of ["disabled", "group", "other", "unsupported", "failure"]) {
     const hub = createMemoryHub({ config: {

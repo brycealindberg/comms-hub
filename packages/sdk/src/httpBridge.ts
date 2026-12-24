@@ -42,7 +42,7 @@ export interface HttpBridgeOptions {
   readonly now?: () => number;
 }
 
-const EVENT_KINDS = new Set(["message.upserted", "message.deleted", "thread.read"]);
+const EVENT_KINDS = new Set(["message.upserted", "message.edited", "message.reaction", "message.deleted", "thread.read"]);
 const SEND_OUTCOMES = new Set(["sent", "uncertain", "failed_before_send"]);
 const STATUSES = new Set<AdapterStatus>(["connected", "degraded", "offline", "paused", "unconfigured"]);
 
@@ -186,6 +186,14 @@ export class HttpBridgeAdapter implements ChannelAdapter {
       };
     }
     if (!str(raw.externalThreadId)) throw new Error("Bridge event is missing externalThreadId");
+    if (raw.kind === "message.edited" || raw.kind === "message.reaction") {
+      const { reaction } = raw;
+      const valid = raw.kind === "message.edited"
+        ? typeof raw.text === "string" && Number.isFinite(raw.ts)
+        : isObject(reaction) && str(reaction.key) && str(reaction.sender);
+      if (!str(raw.externalMessageId) || !valid) throw new Error(`Bridge ${raw.kind} event is incomplete`);
+      return { ...(raw as unknown as InboundEvent), channel: this.manifest.id, accountId } as InboundEvent;
+    }
     if (raw.kind === "message.deleted") {
       if (!str(raw.externalMessageId)) throw new Error("Bridge delete event is missing externalMessageId");
       return {

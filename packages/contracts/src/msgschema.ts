@@ -41,6 +41,8 @@ export interface CommsReaction {
   readonly key: string;
   readonly sender: string;
   readonly senderId?: string | null;
+  /** The channel's own id for this reaction, needed to take it back. */
+  readonly externalId?: string | null;
 }
 
 export interface CommsReplyRef {

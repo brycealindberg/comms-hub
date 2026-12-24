@@ -320,8 +320,10 @@ test("Matrix folds annotations and sends guarded reactions, replacements and red
     origin_server_ts: 1, content: { body: "old", msgtype: "m.text" } };
   const relation = { rel_type: "m.annotation", event_id: "$msg", key: "👍" };
   const calls: { path: string; body: unknown }[] = [];
+  let own: unknown[] = [];
   const fetchImpl: typeof fetch = async (input, init) => {
     const path = decodeURIComponent(new URL(String(input)).pathname);
+    if (path.endsWith("/relations/$msg/m.annotation/m.reaction")) return Response.json({ chunk: own });
     if (path.endsWith("/whoami")) return Response.json({ user_id: "@self:example" });
     if (path.endsWith("/sync")) return Response.json({ next_batch: "next", rooms: { join: {
       management: { state: { events: [{ type: "m.room.member", state_key: bot, content: { membership: "join" } }] } },
@@ -343,8 +345,12 @@ test("Matrix folds annotations and sends guarded reactions, replacements and red
     const page = await adapter.fetchThreadHistory(room);
     assert.equal(page.messages[0]?.reactions[0]?.key, "👍");
     assert.equal((await adapter.react(room, "$msg", "👍", { remove: true })).ok, false);
-    assert.equal((await adapter.react(room, "$msg", "👍")).ok, allowSends);
+    assert.deepEqual(await adapter.react(room, "$msg", "👍"), allowSends ? { ok: true, externalReactionId: "$receipt" }
+      : { ok: false, error: "Matrix mutation unavailable" });
+    own = [{ ...message, type: "m.reaction", event_id: "$theirs", content: { "m.relates_to": relation } },
+      { ...message, type: "m.reaction", event_id: "$receipt", sender: "@self:example", content: { "m.relates_to": relation } }];
     assert.equal((await adapter.react(room, "$msg", "👍", { remove: true })).ok, allowSends);
+    own = [];
     assert.equal((await adapter.editMessage(room, "$msg", "new")).ok, allowSends);
     assert.equal((await adapter.deleteMessage(room, "$msg")).ok, allowSends);
     if (!allowSends) assert.equal(calls.length, 0);
@@ -357,4 +363,41 @@ test("Matrix folds annotations and sends guarded reactions, replacements and red
     "m.new_content": { body: "new", msgtype: "m.text" },
     "m.relates_to": { rel_type: "m.replace", event_id: "$msg" } });
   assert.ok(calls[3]!.path.includes("/redact/$msg/"));
+});
+
+test("Matrix sync delivers reactions, edits and redactions made on the phone", async () => {
+  const room = "!room:example";
+  const event = (type: string, id: string, sender: string, content: unknown, more = {}) =>
+    ({ type, event_id: id, sender, origin_server_ts: 5, content, ...more });
+  const fetchImpl: typeof fetch = async (input) => {
+    if (String(input).endsWith("/whoami")) return Response.json({ user_id: "@self:example" });
+    return Response.json({ next_batch: "next", rooms: { join: { [room]: {
+      state: { events: [{ type: "m.bridge", content: { protocol: { id: "chat" } } },
+        { type: "m.room.member", state_key: "@peer:example", content: { membership: "join", displayname: "Ada" } }] },
+      timeline: { events: [
+        event("m.room.message", "$msg", "@peer:example", { msgtype: "m.text", body: "old" }),
+        event("m.reaction", "$theirs", "@peer:example", { "m.relates_to": { rel_type: "m.annotation", event_id: "$old", key: "❤️" } }),
+        event("m.reaction", "$mine", "@self:example", { "m.relates_to": { rel_type: "m.annotation", event_id: "$msg", key: "👍" } }),
+        event("m.room.message", "$edit", "@peer:example", { msgtype: "m.text", body: "* new",
+          "m.new_content": { msgtype: "m.text", body: "new" }, "m.relates_to": { rel_type: "m.replace", event_id: "$msg" } }),
+        event("m.room.redaction", "$gone", "@peer:example", {}, { redacts: "$theirs" }),
+      ] },
+    } } } });
+  };
+  const adapter = new MatrixAdapter("chat", { homeserverUrl: "https://matrix.example", bot: "@bridge:example",
+    accessToken: fakeCredential(), managementRoom: "management", fetchImpl });
+  const seen: unknown[] = [];
+  for await (const e of adapter.syncSince(null)) {
+    seen.push(e.kind === "message.upserted" ? [e.kind, e.message.text, e.partial]
+      : e.kind === "message.reaction" ? [e.kind, e.externalMessageId, e.reaction]
+      : e.kind === "message.edited" ? [e.kind, e.externalMessageId, e.text]
+      : e.kind === "message.deleted" ? [e.kind, e.externalMessageId] : [e.kind]);
+  }
+  assert.deepEqual(seen, [
+    ["message.upserted", "old", true],
+    ["message.reaction", "$old", { key: "❤️", emoji: "❤️", ts: 5, externalId: "$theirs", senderId: "@peer:example", sender: "Ada" }],
+    ["message.reaction", "$msg", { key: "👍", emoji: "👍", ts: 5, externalId: "$mine", senderId: "me", sender: "Me" }],
+    ["message.edited", "$msg", "new"],
+    ["message.deleted", "$theirs"],
+  ]);
 });

@@ -72,6 +72,8 @@ The bridge serves JSON on these routes:
 
 Events can leave out `channel`, because the hub fills it in. Events for another channel are rejected. A `message.upserted` event needs `thread.externalId`, `message.externalId`, `message.text` and a numeric `message.ts`. Missing arrays such as `attachments` default to empty.
 
+A later edit or reaction can be sent as its own `message.edited` event (`externalThreadId`, `externalMessageId`, `text`, `ts`) or `message.reaction` event (`externalThreadId`, `externalMessageId`, `reaction` with `key` and `sender`, and `removed` to take it back). If a channel does this, set `partial: true` on `message.upserted`, so a repeated message keeps the edits and reactions already stored.
+
 Outcomes: a 4xx response becomes `failed_before_send`. A 5xx response, a timeout or an invalid reply becomes `uncertain`, so the hub never retries a send that may have been delivered. The bridge must treat a repeated `clientRequestId` as the same send.
 
 ## Push webhooks
