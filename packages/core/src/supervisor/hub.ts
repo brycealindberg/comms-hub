@@ -10,9 +10,11 @@ import type {
   RecomputeDecisionsRequest, RecomputeDecisionsResponse,
   AdapterDisplayMeta,
   AdapterHealth,
+  AdapterReactionResult,
   AdapterTransport,
   AdapterWebhookRequest,
   CommsMessage,
+  CommsReaction,
   ListProfilesResponse,
   ReplyMode,
   RewriteMessageRequest,
@@ -69,6 +71,7 @@ import {
   type GateAuditEntry,
   type InternalOutboxRecord,
   type UpsertContactInput,
+  isSameReaction,
 } from "../store/sqliteStore.ts";
 import { DecisionEngine } from "../decision/engine.ts";
 import type { DecisionModelProvider } from "../decision/classifierModel.ts";
@@ -565,10 +568,12 @@ export class CommsHub {
     return { msg, thread, adapter };
   }
 
-  private async commitMutation(send: () => Promise<{ ok: boolean; error?: string }>, save: () => CommsMessage | null) {
-    const result = await send().catch(() => ({ ok: false, error: "Adapter request failed" }));
+  private async commitMutation(
+    send: () => Promise<AdapterReactionResult>, save: (result: AdapterReactionResult) => CommsMessage | null,
+  ) {
+    const result = await send().catch((): AdapterReactionResult => ({ ok: false, error: "Adapter request failed" }));
     if (!result.ok) throw new HubError(502, "adapter_error", result.error ?? "Mutation failed");
-    const message = save();
+    const message = save(result);
     if (!message) throw new HubError(404, "message_not_found", "Message unavailable");
     this.broker.publish({ kind: "message.updated", threadId: message.threadId, message });
     return { ok: true, message };
@@ -580,9 +585,15 @@ export class CommsHub {
     const { msg, thread, adapter } = this.mutationTarget(messageId, "react");
     if (!adapter.react) throw new HubError(501, "not_supported", "Reactions unavailable");
     const remove = Boolean(req.remove);
+    const mine: CommsReaction = { key: emoji, emoji, sender: "Me", senderId: "me", ts: this.nowFn() };
+    const known = msg.reactions.find((r) => isSameReaction(r, mine));
+    if (known && !remove) return { ok: true, message: msg };
     return this.commitMutation(
-      () => adapter.react!(thread.externalId, msg.externalId, emoji, { remove, accountId: thread.accountId }),
-      () => this.store.updateMessageReaction(messageId, emoji, "Me", "me", remove, this.nowFn()));
+      () => adapter.react!(thread.externalId, msg.externalId, known?.key ?? emoji, {
+        remove, accountId: thread.accountId, ...(known?.externalId && { externalReactionId: known.externalId }),
+      }),
+      ({ externalReactionId }) => this.store.updateMessageReaction(
+        messageId, { ...mine, ...(externalReactionId && { externalId: externalReactionId }) }, remove));
   }
 
   async editMessage(messageId: string, req: EditMessageRequest): Promise<EditMessageResponse> {
@@ -689,6 +700,10 @@ export class CommsHub {
         thread: threadWithDecision,
       });
       return { thread: threadWithDecision, ingested: true, transcription };
+    }
+    if (res.kind === "reaction" && res.message) {
+      this.broker.publish({ kind: "message.updated", threadId: res.message.threadId, message: res.message });
+      return { thread: threadWithDecision, ingested: true };
     }
     if (res.kind === "read" && threadWithDecision) {
       this.broker.publish({

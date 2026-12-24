@@ -174,7 +174,7 @@ export interface ActionLedgerRecord {
 }
 
 export interface IngestResult {
-  readonly kind: "created" | "updated" | "deleted" | "read" | "noop";
+  readonly kind: "created" | "updated" | "deleted" | "reaction" | "read" | "noop";
   readonly thread: CommsThread | null;
   readonly message?: CommsMessage;
 }
@@ -562,6 +562,20 @@ interface ContactMatch {
   channel: string;
   name: string;
   primaryKey: string;
+}
+
+function emojiKey(reaction: CommsReaction): string {
+  return (reaction.emoji ?? reaction.key).replaceAll("\uFE0F", "");
+}
+
+function reactor(reaction: CommsReaction): string {
+  return reaction.senderId ?? (reaction.sender === "Me" ? "me" : reaction.sender);
+}
+
+/** The same reaction by its channel id, or the same emoji from the same person. */
+export function isSameReaction(a: CommsReaction, b: CommsReaction): boolean {
+  if (a.externalId && a.externalId === b.externalId) return true;
+  return reactor(a) === reactor(b) && emojiKey(a) === emojiKey(b);
 }
 
 function safeJsonParse<T>(raw: unknown, fallback: T): T {
@@ -1553,6 +1567,15 @@ export class SqliteStore {
               ev.message.extra ? JSON.stringify(ev.message.extra) : null,
             );
         } else {
+          if (ev.partial) {
+            const edits = safeJsonParse<CommsMessage["edits"]>(existingMsg.edits_json, []);
+            ev = { ...ev, message: {
+              ...ev.message, edits,
+              text: edits.length ? String(existingMsg.text ?? "") : ev.message.text,
+              deleted: Number(existingMsg.deleted) === 1,
+              reactions: safeJsonParse<CommsMessage["reactions"]>(existingMsg.reactions_json, []),
+            } };
+          }
           this.db
             .prepare(
               `UPDATE messages SET
@@ -1666,13 +1689,25 @@ export class SqliteStore {
         return { kind: created ? "created" : "updated", thread, message };
       }
 
+      if (ev.kind === "message.reaction" || ev.kind === "message.edited") {
+        const row = this.findExternalMessage(ev.channel, ev.accountId, ev.externalMessageId);
+        if (!row) return { kind: "noop", thread: null };
+        const before = this.getMessageById(String(row.id));
+        const message = ev.kind === "message.edited"
+          // A re-sync replays old edits, and a backfill sends the newest first.
+          ? before && Math.max(0, ...before.edits.map((e) => e.ts ?? 0)) >= ev.ts ? before : this.applyMessageEdit(String(row.id), ev.text, ev.ts)
+          : this.updateMessageReaction(String(row.id), ev.reaction, Boolean(ev.removed));
+        if (!message || !before || JSON.stringify(message) === JSON.stringify(before)) return { kind: "noop", thread: null };
+        return {
+          kind: ev.kind === "message.edited" ? "updated" : "reaction",
+          thread: this.getThread(message.threadId),
+          message,
+        };
+      }
+
       if (ev.kind === "message.deleted") {
-        const msgRow = this.db
-          .prepare(
-            "SELECT id, thread_id FROM messages WHERE channel = ? AND account_id = ? AND external_id = ?",
-          )
-          .get(ev.channel, ev.accountId, ev.externalMessageId) as SqlRow | undefined;
-        if (!msgRow) return { kind: "noop", thread: null };
+        const msgRow = this.findExternalMessage(ev.channel, ev.accountId, ev.externalMessageId);
+        if (!msgRow) return this.removeReactionByExternalId(ev);
         const msgId = String(msgRow.id);
         const threadId = String(msgRow.thread_id);
         this.db.prepare("UPDATE messages SET deleted = 1 WHERE id = ?").run(msgId);
@@ -1702,6 +1737,27 @@ export class SqliteStore {
 
       return { kind: "noop", thread: null };
     });
+  }
+
+  private findExternalMessage(channel: ChannelId, accountId: string, externalId: string): SqlRow | undefined {
+    return this.db
+      .prepare("SELECT id, thread_id FROM messages WHERE channel = ? AND account_id = ? AND external_id = ?")
+      .get(channel, accountId, externalId) as SqlRow | undefined;
+  }
+
+  private removeReactionByExternalId(ev: InboundEvent & { kind: "message.deleted" }): IngestResult {
+    const row = this.db
+      .prepare(
+        `SELECT m.id FROM messages m JOIN threads t ON t.id = m.thread_id
+         WHERE t.channel = ? AND t.account_id = ? AND t.external_id = ? AND instr(m.reactions_json, ?) > 0`,
+      )
+      .get(ev.channel, ev.accountId, ev.externalThreadId, JSON.stringify(ev.externalMessageId)) as SqlRow | undefined;
+    const before = row && this.getMessageById(String(row.id));
+    const reaction = before?.reactions.find((r) => r.externalId === ev.externalMessageId);
+    if (!before || !reaction) return { kind: "noop", thread: null };
+    const message = this.updateMessageReaction(before.id, reaction, true);
+    if (!message) return { kind: "noop", thread: null };
+    return { kind: "reaction", thread: this.getThread(before.threadId), message };
   }
 
   private deleteMessageFts(messageId: string): void {
@@ -2491,17 +2547,16 @@ export class SqliteStore {
     };
   }
 
-  updateMessageReaction(messageId: string, emoji: string, sender: string, senderId: string,
-    remove: boolean, ts: number): CommsMessage | null {
+  updateMessageReaction(messageId: string, reaction: CommsReaction, remove: boolean): CommsMessage | null {
     return this.withTransaction(() => {
       const msg = this.getMessageById(messageId);
       if (!msg || msg.deleted) return null;
-      const reactions = msg.reactions.filter(r => (r.emoji ?? r.key) !== emoji ||
-        !(r.senderId === senderId || (senderId === "me" && !r.senderId && r.sender === "Me")));
-      if (!remove) {
-        if (reactions.length !== msg.reactions.length) return msg;
-        reactions.push({ key: emoji, emoji, sender, senderId, ts });
-      }
+      const known = msg.reactions.find(r => isSameReaction(r, reaction));
+      const learnsId = known && reaction.externalId && known.externalId !== reaction.externalId;
+      if (remove ? !known : known && !learnsId) return msg;
+      const reactions = remove ? msg.reactions.filter(r => r !== known)
+        : known ? msg.reactions.map(r => r === known ? { ...r, externalId: reaction.externalId } : r)
+        : [...msg.reactions, reaction];
       this.db.prepare("UPDATE messages SET reactions_json = ? WHERE id = ?").run(JSON.stringify(reactions), messageId);
       return { ...msg, reactions };
     });
@@ -2511,6 +2566,7 @@ export class SqliteStore {
     return this.withTransaction(() => {
       const msg = this.getMessageById(messageId);
       if (!msg || msg.deleted) return null;
+      if (msg.text === newText) return msg;
       const edits = [...msg.edits, { ts, text: msg.text }];
       this.db.prepare("UPDATE messages SET text = ?, edits_json = ? WHERE id = ?")
         .run(newText, JSON.stringify(edits), messageId);

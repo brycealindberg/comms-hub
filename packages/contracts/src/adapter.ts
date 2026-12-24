@@ -4,6 +4,7 @@ import type {
   ChannelId,
   CommsAttachment,
   CommsMessage,
+  CommsReaction,
   FullReadEnvelope,
 } from "./msgschema.ts";
 
@@ -91,9 +92,32 @@ export type InboundEvent =
       readonly accountId: string;
       readonly thread: InboundThreadUpsert;
       readonly message: Omit<CommsMessage, "id" | "threadId">;
+      /** Reactions, edits and deletes arrive as their own events, so a repeat of this one keeps the stored ones. */
+      readonly partial?: boolean;
       readonly cursor?: string | null;
     }
   | {
+      readonly kind: "message.edited";
+      readonly channel: ChannelId;
+      readonly accountId: string;
+      readonly externalThreadId: string;
+      readonly externalMessageId: string;
+      readonly text: string;
+      readonly ts: number;
+      readonly cursor?: string | null;
+    }
+  | {
+      readonly kind: "message.reaction";
+      readonly channel: ChannelId;
+      readonly accountId: string;
+      readonly externalThreadId: string;
+      readonly externalMessageId: string;
+      readonly reaction: CommsReaction;
+      readonly removed?: boolean;
+      readonly cursor?: string | null;
+    }
+  | {
+      /** The id may also be a reaction's `externalId`; then that reaction goes. */
       readonly kind: "message.deleted";
       readonly channel: ChannelId;
       readonly accountId: string;
@@ -197,9 +221,15 @@ export interface AdapterWebhookRequest {
   readonly body: unknown;
 }
 
+export interface AdapterReactionResult {
+  readonly ok: boolean;
+  readonly error?: string;
+  readonly externalReactionId?: string;
+}
+
 export interface ChannelAdapter {
   react?(externalThreadId: string, externalMessageId: string, emoji: string,
-    opts?: { readonly remove?: boolean; readonly accountId?: string }): Promise<{ readonly ok: boolean; readonly error?: string }>;
+    opts?: { readonly remove?: boolean; readonly accountId?: string; readonly externalReactionId?: string }): Promise<AdapterReactionResult>;
   editMessage?(externalThreadId: string, externalMessageId: string, text: string,
     opts?: { readonly accountId?: string }): Promise<{ readonly ok: boolean; readonly error?: string }>;
   deleteMessage?(externalThreadId: string, externalMessageId: string,

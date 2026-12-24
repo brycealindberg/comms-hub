@@ -11,6 +11,7 @@ import type {
   AdapterTransport,
   AdapterWebhookRequest,
   ChannelAdapter,
+  CommsReaction,
   ChannelId,
   FullReadEnvelope,
   HistoryOptions,
@@ -42,7 +43,7 @@ export interface HttpBridgeOptions {
   readonly now?: () => number;
 }
 
-const EVENT_KINDS = new Set(["message.upserted", "message.deleted", "thread.read"]);
+const EVENT_KINDS = new Set(["message.upserted", "message.edited", "message.reaction", "message.deleted", "thread.read"]);
 const SEND_OUTCOMES = new Set(["sent", "uncertain", "failed_before_send"]);
 const STATUSES = new Set<AdapterStatus>(["connected", "degraded", "offline", "paused", "unconfigured"]);
 
@@ -54,6 +55,11 @@ function isObject(value: unknown): value is Json {
 
 function str(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
+}
+
+function isReaction(value: unknown): value is CommsReaction {
+  return isObject(value) && !!str(value.key) && !!str(value.sender) &&
+    [value.emoji, value.senderId, value.externalId].every(v => v === undefined || v === null || typeof v === "string");
 }
 
 function shortError(value: unknown): string | null {
@@ -179,13 +185,21 @@ export class HttpBridgeAdapter implements ChannelAdapter {
           text: message.text,
           edits: Array.isArray(message.edits) ? message.edits : [],
           deleted: message.deleted === true,
-          reactions: Array.isArray(message.reactions) ? message.reactions : [],
+          reactions: Array.isArray(message.reactions) ? message.reactions.filter(isReaction) : [],
           attachments: Array.isArray(message.attachments) ? message.attachments : [],
           truncated: message.truncated === true,
         } as (InboundEvent & { kind: "message.upserted" })["message"],
       };
     }
     if (!str(raw.externalThreadId)) throw new Error("Bridge event is missing externalThreadId");
+    if (raw.kind === "message.edited" || raw.kind === "message.reaction") {
+      const { reaction } = raw;
+      const valid = raw.kind === "message.edited"
+        ? typeof raw.text === "string" && Number.isFinite(raw.ts)
+        : isReaction(reaction);
+      if (!str(raw.externalMessageId) || !valid) throw new Error(`Bridge ${raw.kind} event is incomplete`);
+      return { ...(raw as unknown as InboundEvent), channel: this.manifest.id, accountId } as InboundEvent;
+    }
     if (raw.kind === "message.deleted") {
       if (!str(raw.externalMessageId)) throw new Error("Bridge delete event is missing externalMessageId");
       return {
