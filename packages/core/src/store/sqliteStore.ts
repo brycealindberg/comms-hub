@@ -2572,10 +2572,12 @@ export class SqliteStore {
       if (!msg || msg.deleted) return null;
       const known = msg.reactions.find(r => isSameReaction(r, reaction));
       const learnsId = known && reaction.externalId && known.externalId !== reaction.externalId;
-      if (remove ? !known : known && !learnsId) return msg;
-      const reactions = remove ? msg.reactions.filter(r => r !== known)
-        : known ? msg.reactions.map(r => r === known ? { ...r, externalId: reaction.externalId } : r)
-        : [...msg.reactions.filter(r => !replacesOwn || reactor(r) !== reactor(reaction)), reaction];
+      const kept = replacesOwn && !remove
+        ? msg.reactions.filter(r => r === known || reactor(r) !== reactor(reaction)) : msg.reactions;
+      if (remove ? !known : known && !learnsId && kept.length === msg.reactions.length) return msg;
+      const reactions = remove ? kept.filter(r => r !== known)
+        : known ? kept.map(r => r === known && learnsId ? { ...r, externalId: reaction.externalId } : r)
+        : [...kept, reaction];
       this.db.prepare("UPDATE messages SET reactions_json = ? WHERE id = ?").run(JSON.stringify(reactions), messageId);
       return { ...msg, reactions };
     });

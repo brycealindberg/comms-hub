@@ -596,10 +596,11 @@ export class CommsHub {
   }
 
   async reactMessage(messageId: string, req: ReactMessageRequest): Promise<ReactMessageResponse> {
-    const emoji = typeof req?.emoji === "string" ? req.emoji.trim() : "";
-    if (!emoji) throw new HubError(400, "invalid_request", "Emoji required");
+    const typed = typeof req?.emoji === "string" ? req.emoji.trim() : "";
+    if (!typed) throw new HubError(400, "invalid_request", "Emoji required");
     const { msg, thread, adapter } = this.mutationTarget(messageId, "react");
     if (!adapter.react) throw new HubError(501, "not_supported", "Reactions unavailable");
+    const emoji = adapter.canonicalEmoji?.(typed) ?? typed;
     const remove = Boolean(req.remove);
     const mine: CommsReaction = { key: emoji, emoji, sender: "Me", senderId: "me", ts: this.nowFn() };
     const known = msg.reactions.find((r) => isSameReaction(r, mine));

@@ -1040,8 +1040,10 @@ test("reactions and edits from the channel survive a re-sync and can be taken ba
   t.after(() => hub.stop());
   const calls: unknown[] = [];
   const { adapter } = makeFakeCloudAdapter();
+  let echoFirst = () => {};
   hub.registerAdapter({ ...adapter, react: async (_thread, id, emoji, opts) => {
     calls.push([id, emoji, opts?.remove, opts?.externalReactionId]);
+    echoFirst();
     return opts?.remove ? { ok: true } : { ok: true, externalReactionId: calls.length > 1 ? `$mine${calls.length}` : "$mine" };
   } });
   const sent = { ...makeInboundMsg({ isFromMe: true, text: "first", msgExternalId: "m1" }), partial: true };
@@ -1078,6 +1080,11 @@ test("reactions and edits from the channel survive a re-sync and can be taken ba
   for (const emoji of ["👍", "🙏", "👍"]) await hub.reactMessage(stored().id, { emoji });
   assert.deepEqual(calls.slice(2).map(call => (call as unknown[])[1]), ["👍", "🙏", "👍"]);
   assert.deepEqual(stored().reactions.map(r => [r.sender, r.emoji]), [["Ada", "👍"], ["Me", "👍"]]);
+
+  echoFirst = () => hub.ingestInboundEvent({ ...echo,
+    reaction: { ...echo.reaction, key: "🎉", emoji: "🎉", externalId: "$mine6" } });
+  await hub.reactMessage(stored().id, { emoji: "🎉" });
+  assert.deepEqual(stored().reactions.map(r => [r.sender, r.emoji]), [["Ada", "👍"], ["Me", "🎉"]]);
 });
 
 test("message endpoints reject disabled sends, groups, non-authors and unsupported operations", async t => {

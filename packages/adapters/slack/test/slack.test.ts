@@ -359,6 +359,17 @@ test("slack: handles multi-workspace thread IDs (ws:channel[:thread_ts]) across 
     thread_ts: "1734567890.123456",
     idempotencyKey: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
   });
+  assert.equal(sendRes.externalMessageId, "acme:C01ENG:1734568100.000100");
+
+  await adapter.send({
+    clientRequestId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+    accountId: "acme",
+    externalThreadId: "acme:C01ENG",
+    text: "Replying to one message",
+    replyToExternalId: "acme:C01ENG:1734567890.123456",
+    isGroup: true,
+  });
+  assert.equal(state.sendPayloads[1]?.["thread_ts"], "1734567890.123456");
 });
 
 test("slack: uploads binary attachments via multipart FormData (never base64 JSON) and enforces size cap", async () => {
@@ -497,6 +508,8 @@ test("Slack reactions, edits and deletes use the selected workspace and respect 
     assert.equal((await adapter.react(thread, "ws:C01:1.2", "👍")).ok, allowSends);
     for (const emoji of ["❤", "❤️", "👋🏽", "party-parrot"]) await adapter.react(thread, "1.2", emoji, { remove: true });
     assert.equal((await adapter.react(thread, "1.2", "not an emoji")).ok, false);
+    assert.deepEqual(["thumbsup", "👍", "❤", "party-parrot"].map((e) => adapter.canonicalEmoji(e)),
+      ["👍", "👍", "❤️", "party-parrot"]);
     if (!allowSends) assert.equal(calls.length, 0);
   }
   assert.deepEqual(calls, [

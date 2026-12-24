@@ -19,6 +19,9 @@ import {
 import { createHealthSnapshot } from "@comms-hub/adapter-sdk";
 import { emojiToSlackName, slackNameToEmoji } from "./emojiNames.ts";
 
+/** The bridge leaves out messages that are only a picture unless a reader asks for them. */
+const WITH_PICTURES = "include_file_only=true";
+
 export type FetchLike = (
   input: string | URL | Request,
   init?: RequestInit,
@@ -221,6 +224,17 @@ function mapSlackAttachments(
     });
   }
   return out;
+}
+
+type SlackChannelRef = Pick<ParsedSlackThreadId, "workspace" | "channelId">;
+
+function slackMessageId({ workspace, channelId }: SlackChannelRef, ts: string): string {
+  return `${workspace}:${channelId}:${ts}`;
+}
+
+function slackMessageTs(channel: SlackChannelRef, id: string): string {
+  const prefix = slackMessageId(channel, "");
+  return id.startsWith(prefix) ? id.slice(prefix.length) : id;
 }
 
 function mapSlackReactions(
@@ -434,7 +448,7 @@ export class SlackAdapter implements ChannelAdapter {
     threadExternalId: string,
   ): CommsMessage {
     const tsMs = parseSlackTsMs(raw.ts);
-    const externalId = `${workspace}:${channelId}:${raw.ts}`;
+    const externalId = slackMessageId({ workspace, channelId }, raw.ts);
     const isFromMe = Boolean(raw.is_from_me ?? raw.fromMe);
     const senderId = raw.sender_id ?? raw.user ?? null;
     const sender = isFromMe
@@ -544,7 +558,7 @@ export class SlackAdapter implements ChannelAdapter {
 
   private async listChannels(): Promise<SlackBridgeChannel[]> {
     if (!this.workspaces) {
-      const res = await this.fetchImpl(`${this.bridgeBaseUrl}/channels`, {
+      const res = await this.fetchImpl(`${this.bridgeBaseUrl}/channels?${WITH_PICTURES}`, {
         method: "GET",
         headers: this.authHeaders(),
       });
@@ -559,7 +573,7 @@ export class SlackAdapter implements ChannelAdapter {
     const combined: SlackBridgeChannel[] = [];
     for (const ws of this.workspaces) {
       const params = new URLSearchParams({ workspace: ws });
-      const res = await this.fetchImpl(`${this.bridgeBaseUrl}/channels?${params.toString()}`, {
+      const res = await this.fetchImpl(`${this.bridgeBaseUrl}/channels?${params.toString()}&${WITH_PICTURES}`, {
         method: "GET",
         headers: this.authHeaders(),
       });
@@ -603,7 +617,7 @@ export class SlackAdapter implements ChannelAdapter {
       }
 
       const res = await this.fetchImpl(
-        `${this.bridgeBaseUrl}/channels/${encodeURIComponent(ch.id)}/messages?${params.toString()}`,
+        `${this.bridgeBaseUrl}/channels/${encodeURIComponent(ch.id)}/messages?${params.toString()}&${WITH_PICTURES}`,
         {
           method: "GET",
           headers: this.authHeaders(),
@@ -718,7 +732,7 @@ export class SlackAdapter implements ChannelAdapter {
         if (before) params.set("before", before);
 
         const res = await this.fetchImpl(
-          `${this.bridgeBaseUrl}/channels/${encodeURIComponent(ch.id)}/messages?${params.toString()}`,
+          `${this.bridgeBaseUrl}/channels/${encodeURIComponent(ch.id)}/messages?${params.toString()}&${WITH_PICTURES}`,
           { method: "GET", headers: this.authHeaders() },
         );
         if (!res.ok) break;
@@ -797,7 +811,7 @@ export class SlackAdapter implements ChannelAdapter {
           thread_ts: rootTs,
         });
         const res = await this.fetchImpl(
-          `${this.bridgeBaseUrl}/channels/${encodeURIComponent(ch.id)}/messages?${params.toString()}`,
+          `${this.bridgeBaseUrl}/channels/${encodeURIComponent(ch.id)}/messages?${params.toString()}&${WITH_PICTURES}`,
           { method: "GET", headers: this.authHeaders() },
         );
         if (!res.ok) continue;
@@ -883,7 +897,7 @@ export class SlackAdapter implements ChannelAdapter {
     }
 
     const res = await this.fetchImpl(
-      `${this.bridgeBaseUrl}/channels/${encodeURIComponent(parsed.channelId)}/messages?${params.toString()}`,
+      `${this.bridgeBaseUrl}/channels/${encodeURIComponent(parsed.channelId)}/messages?${params.toString()}&${WITH_PICTURES}`,
       {
         method: "GET",
         headers: this.authHeaders(),
@@ -978,7 +992,7 @@ export class SlackAdapter implements ChannelAdapter {
       };
     }
 
-    const threadTs = parsed.threadTs ?? req.replyToExternalId ?? null;
+    const threadTs = parsed.threadTs ?? (req.replyToExternalId ? slackMessageTs(parsed, req.replyToExternalId) : null);
     const payloadHash = hashSendRequest(parsed, req, threadTs);
     const cached = this.idempotencyCache.get(req.clientRequestId);
     if (cached) {
@@ -1023,7 +1037,7 @@ export class SlackAdapter implements ChannelAdapter {
         }),
         body: JSON.stringify(body),
       });
-      return this.handleSendResponse(res, req.clientRequestId, payloadHash, "/send");
+      return this.handleSendResponse(res, parsed, req.clientRequestId, payloadHash, "/send");
     } catch (err) {
       const uncertain: AdapterSendResult = {
         outcome: "uncertain",
@@ -1102,6 +1116,7 @@ export class SlackAdapter implements ChannelAdapter {
         });
         lastResult = await this.handleSendResponse(
           res,
+          parsed,
           req.clientRequestId,
           payloadHash,
           "/files/upload",
@@ -1125,6 +1140,7 @@ export class SlackAdapter implements ChannelAdapter {
 
   private async handleSendResponse(
     res: Response,
+    target: ParsedSlackThreadId,
     clientRequestId: string,
     payloadHash: string,
     endpoint: string,
@@ -1132,12 +1148,14 @@ export class SlackAdapter implements ChannelAdapter {
   ): Promise<AdapterSendResult> {
     const data = (await res.json().catch(() => null)) as SlackBridgeSendResponse | null;
     if (res.ok && data?.ok !== false) {
-      const externalMessageId =
-        data?.ts ?? data?.message_ts ?? data?.file?.id ?? data?.id ?? clientRequestId;
+      const ts = data?.ts ?? data?.message_ts;
+      const externalMessageId = ts
+        ? slackMessageId(target, ts)
+        : data?.file?.id ?? data?.id ?? clientRequestId;
       const result: AdapterSendResult = {
         outcome: "sent",
         externalMessageId: String(externalMessageId),
-        ts: parseSlackTsMs(data?.ts ?? data?.message_ts) || Date.now(),
+        ts: parseSlackTsMs(ts) || Date.now(),
       };
       if (cacheSuccess) {
         this.idempotencyCache.set(clientRequestId, { payloadHash, result });
@@ -1182,6 +1200,11 @@ export class SlackAdapter implements ChannelAdapter {
     return this.mutate("delete", thread, id, opts?.accountId);
   }
 
+  canonicalEmoji(emoji: string): string {
+    const name = emojiToSlackName(emoji);
+    return (name && slackNameToEmoji(name)) ?? emoji;
+  }
+
   async react(
     thread: string,
     id: string,
@@ -1204,8 +1227,7 @@ export class SlackAdapter implements ChannelAdapter {
     const parsed = parseSlackThreadId(thread, accountId ?? this.defaultWorkspace);
     if (!parsed) return { ok: false, error: "Invalid Slack thread" };
     const { workspace, channelId: channel } = parsed;
-    const prefix = `${workspace}:${channel}:`;
-    const ts = id.startsWith(prefix) ? id.slice(prefix.length) : id;
+    const ts = slackMessageTs(parsed, id);
     const res = await this.fetchImpl(`${this.bridgeBaseUrl}/${action}`, {
       method: "POST", redirect: "error",
       headers: this.authHeaders({ "Content-Type": "application/json" }),
