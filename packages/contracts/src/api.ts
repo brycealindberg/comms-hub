@@ -1,4 +1,4 @@
-import type { AdapterHealth, InboundEvent } from "./adapter.ts";
+import type { AdapterHealth, AttachmentDownloadContext, InboundEvent } from "./adapter.ts";
 import type {
   ChannelId,
   ClientRoute,
@@ -204,10 +204,23 @@ export interface EdgePullItem {
   readonly replyToExternalId?: string | null;
   readonly isGroup: boolean;
   readonly voiceNote?: boolean;
+  /** Files to send with it. The worker reads each from `GET /api/edge/attachments/{id}`. */
+  readonly attachments?: readonly { readonly id: string; readonly name: string; readonly mime: string }[];
+}
+
+/** A file someone opened. The worker answers with `POST /api/edge/attachments/{id}`. */
+export interface EdgeAttachmentRequest extends AttachmentDownloadContext {
+  readonly id: string;
+  readonly channel: ChannelId;
+  readonly accountId: string;
+  readonly externalId: string;
+  readonly name: string | null;
+  readonly mime: string | null;
 }
 
 export interface EdgePullResponse {
   readonly items: readonly EdgePullItem[];
+  readonly attachmentRequests?: readonly EdgeAttachmentRequest[];
 }
 
 export interface EdgeAckRequest {

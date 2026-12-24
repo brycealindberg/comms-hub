@@ -37,7 +37,7 @@ Every channel in `comms.config.json` is off until `enabled` is `true`, and sendi
 | Gmail | Google OAuth (below), then `channels.gmail.enabled` |
 | WhatsApp | Matrix bridge (`mode: "matrix"`) or `wa-shim` |
 | Slack | A Slack bridge at `bridgeBaseUrl` |
-| iMessage | The Mac Edge worker (`packages/edge-mac`). With SIP on, sends and attachments work; tapbacks and edits require macOS SIP off |
+| iMessage | The Mac Edge worker (`packages/edge-mac`). With SIP on, sending text and files works, and tapbacks, replies and files others send are shown. A file opens only if Messages has downloaded it to the Mac. Adding tapbacks and editing require macOS SIP off |
 | Upwork | Upwork bridge, or `mode: "edge"` on another host |
 | Anything else | `matrix`, `http-bridge`, `webhook`, `edge` or `plugin` mode: see [plugins-and-bridges.md](plugins-and-bridges.md) |
 

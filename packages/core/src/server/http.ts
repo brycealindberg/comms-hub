@@ -13,6 +13,7 @@ import {
 import type { AddressInfo } from "node:net";
 import { constants as zlibConstants, gzip } from "node:zlib";
 import {
+  ATTACHMENT_FAILURES,
   DECISION_ACTIONS,
   type BackfillRequest,
   type CreateWebhookRequest,
@@ -188,6 +189,15 @@ async function readJsonBody<T>(req: IncomingMessage, maxBytes: number): Promise<
   } catch {
     throw new HubError(400, "invalid_json", "Request body is not valid JSON");
   }
+}
+
+/** Header values must be Latin-1, so other names also go in the encoded `filename*` form. */
+function contentDisposition(name: string): string {
+  const plain = name.replace(/[^\x20-\x7e]|["\\]/g, "_");
+  if (plain === name) return `attachment; filename="${name}"`;
+  const encoded = encodeURIComponent(Buffer.from(name).toString("utf8"))
+    .replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `attachment; filename="${plain}"; filename*=UTF-8''${encoded}`;
 }
 
 const GZIP_MIN_BYTES = 1024;
@@ -407,6 +417,26 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
         const body = await readJsonBody<EdgeAckRequest>(req, maxJsonBytes);
         const result = hub.ackEdgeOutbox(body);
         sendJson(res, 200, result);
+        return;
+      }
+
+      const edgeFile = path.match(/^\/api\/edge\/attachments\/([^/]+)$/);
+      if (edgeFile && method === "GET") {
+        const file = await hub.readMacSendAttachment(decodeSegment(edgeFile[1]!));
+        if (!file) throw new HubError(404, "attachment_not_found", "This file is not part of a message being sent");
+        res.writeHead(200, { "content-type": file.mime, "content-length": file.bytes.byteLength, "cache-control": "no-store" });
+        res.end(file.bytes);
+        return;
+      }
+      if (edgeFile && method === "POST") {
+        const id = decodeSegment(edgeFile[1]!);
+        const failure = ATTACHMENT_FAILURES.find((code) => code === url.searchParams.get("failure"));
+        await hub.answerMacAttachment(id, failure ? { failure } : {
+          bytes: await readBodyBytes(req, hub.config.media.maxAttachmentBytes),
+          name: url.searchParams.get("name") ?? "attachment",
+          mime: getHeader(req, "content-type") ?? "application/octet-stream",
+        });
+        sendJson(res, 200, { ok: true });
         return;
       }
 
@@ -798,7 +828,7 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
       res.writeHead(range ? 206 : 200, {
         "content-type": loaded.mime,
         "content-length": end - start + 1,
-        "content-disposition": `attachment; filename="${loaded.name}"`,
+        "content-disposition": contentDisposition(loaded.name),
         "x-content-type-options": "nosniff",
         "cache-control": "private, max-age=3600",
       });

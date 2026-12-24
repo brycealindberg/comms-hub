@@ -203,6 +203,18 @@ export interface AttachmentDownloadResult {
   readonly bytes: Uint8Array;
 }
 
+/** The message a file belongs to, for channels that can only find a file through its message. */
+export interface AttachmentDownloadContext {
+  readonly externalThreadId: string;
+  readonly externalMessageId: string;
+  readonly ts: number;
+  readonly maxBytes: number;
+}
+
+/** Why a file cannot be fetched. An adapter throws an error with one of these as its `code`. */
+export const ATTACHMENT_FAILURES = ["not_on_device", "too_large", "unreadable"] as const;
+export type AttachmentFailure = (typeof ATTACHMENT_FAILURES)[number];
+
 export interface AdapterThreadActionRequest extends ThreadActionRequest {
   readonly accountId: string;
   readonly externalThreadId: string;
@@ -247,5 +259,6 @@ export interface ChannelAdapter {
   downloadAttachment?(
     attachment: Pick<CommsAttachment, "id" | "externalId" | "name" | "mime">,
     accountId: string,
+    message?: AttachmentDownloadContext,
   ): Promise<AttachmentDownloadResult>;
 }

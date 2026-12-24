@@ -24,6 +24,15 @@ export interface ImsgAttachment {
   readonly transfer_name?: string | null;
   readonly mime_type?: string | null;
   readonly total_bytes?: number | null;
+  readonly original_path?: string | null;
+}
+
+export interface ImsgReaction {
+  readonly type?: string | null;
+  readonly emoji?: string | null;
+  readonly sender?: string | null;
+  readonly is_from_me?: boolean;
+  readonly created_at?: string | number | null;
 }
 
 export interface ImsgMessage {
@@ -40,6 +49,9 @@ export interface ImsgMessage {
   readonly attributed_body?: string | Uint8Array | null;
   readonly attributed_body_base64?: string | null;
   readonly attachments?: readonly ImsgAttachment[];
+  readonly reactions?: readonly ImsgReaction[];
+  readonly reply_to_guid?: string | null;
+  readonly reply_to_text?: string | null;
   readonly is_deleted?: boolean;
   readonly service?: string | null;
 }

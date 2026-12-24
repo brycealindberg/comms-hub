@@ -1,18 +1,21 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type {
-  AdapterHealth,
-  AdapterSendResult,
-  BackfillOptions,
-  ChannelAdapter,
-  EdgeAckRequest,
-  EdgeContactsSyncResponse,
-  EdgeSyncedContact,
-  EdgeInboundBatch,
-  EdgePullItem,
-  EdgePullResponse,
-  InboundEvent,
+import {
+  ATTACHMENT_FAILURES,
+  type AdapterHealth,
+  type AdapterSendRequest,
+  type AdapterSendResult,
+  type EdgeAttachmentRequest,
+  type BackfillOptions,
+  type ChannelAdapter,
+  type EdgeAckRequest,
+  type EdgeContactsSyncResponse,
+  type EdgeSyncedContact,
+  type EdgeInboundBatch,
+  type EdgePullItem,
+  type EdgePullResponse,
+  type InboundEvent,
 } from "@comms-hub/contracts";
 import { fingerprintEdgeContacts } from "./macContacts.ts";
 
@@ -197,6 +200,8 @@ export interface MacEdgeWorkerOptions {
   readonly requestTimeoutMs?: number;
   readonly wakeGraceDelayMs?: number;
   readonly maxInboundBatchSize?: number;
+  /** Where files to send wait until Messages has read them. */
+  readonly sendFilesDir?: string;
   readonly logger?: EdgeLogger;
   readonly now?: () => number;
   readonly sleepImpl?: (ms: number) => Promise<void>;
@@ -290,6 +295,10 @@ function retryAfterMs(header: string | null): number | null {
 }
 
 const DEFAULT_BACKFILL_BATCH_DELAY_MS = 150;
+const FILE_TRANSFER_TIMEOUT_MS = 120_000;
+/** Messages can read a file some time after the send call returns. */
+const SEND_FILE_KEEP_MS = 10 * 60_000;
+const NEXT_FILES_DELAY_MS = 250;
 
 function nonNegativeInt(value: number | undefined, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
@@ -313,11 +322,14 @@ export class MacEdgeWorker {
   private readonly requestTimeoutMs: number;
   private readonly wakeGraceDelayMs: number;
   private readonly maxInboundBatchSize: number;
+  private readonly sendFilesDir: string;
   private readonly logger: EdgeLogger;
   private readonly now: () => number;
   private readonly sleepImpl?: (ms: number) => Promise<void>;
 
   private consecutiveFailures = 0;
+  /** Events the hub did not take and no cursor can bring back, such as a tapback on an older message. */
+  private unsent: InboundEvent[] = [];
   private tickInFlight = false;
   private running = false;
   private stopRequested = false;
@@ -345,6 +357,7 @@ export class MacEdgeWorker {
     this.requestTimeoutMs = Math.max(1_000, opts.requestTimeoutMs ?? 30_000);
     this.wakeGraceDelayMs = Math.max(0, opts.wakeGraceDelayMs ?? 8_000);
     this.maxInboundBatchSize = Math.max(1, opts.maxInboundBatchSize ?? 100);
+    this.sendFilesDir = opts.sendFilesDir ?? path.join(os.tmpdir(), "comms-hub-edge-files");
     this.logger = opts.logger ?? SILENT_LOGGER;
     this.now = opts.now ?? Date.now;
     this.sleepImpl = opts.sleepImpl;
@@ -504,6 +517,66 @@ export class MacEdgeWorker {
     return { ok: true };
   }
 
+  private async transferFile(id: string, query = "", upload?: { body: Uint8Array; mime: string }): Promise<Response> {
+    const res = await this.fetchImpl(`${this.hubUrl}/api/edge/attachments/${encodeURIComponent(id)}${query}`, {
+      method: upload ? "POST" : "GET",
+      headers: { ...this.headers(), ...(upload && { "content-type": upload.mime }) },
+      ...(upload && { body: upload.body as BodyInit }),
+      signal: AbortSignal.timeout(FILE_TRANSFER_TIMEOUT_MS),
+    });
+    if (!res.ok) throw new Error(`Hub file transfer failed (${res.status})`);
+    return res;
+  }
+
+  private async fetchSendFiles(item: EdgePullItem): Promise<NonNullable<AdapterSendRequest["attachments"]>> {
+    if (!item.attachments?.length) return [];
+    fs.mkdirSync(this.sendFilesDir, { recursive: true, mode: 0o700 });
+    const folder = fs.mkdtempSync(path.join(this.sendFilesDir, "send-"));
+    return Promise.all(item.attachments.map(async (file, index) => {
+      const res = await this.transferFile(file.id);
+      const own = path.join(folder, String(index));
+      fs.mkdirSync(own, { mode: 0o700 });
+      const name = file.name.replace(/[/\\\0]/g, "_");
+      const localPath = path.join(own, /^\.*$/.test(name) ? "attachment" : name);
+      fs.writeFileSync(localPath, new Uint8Array(await res.arrayBuffer()), { mode: 0o600 });
+      return { ...file, localPath };
+    }));
+  }
+
+  private removeOldSendFiles(): void {
+    try {
+      for (const name of fs.readdirSync(this.sendFilesDir)) {
+        const folder = path.join(this.sendFilesDir, name);
+        if (this.now() - fs.statSync(folder).mtimeMs > SEND_FILE_KEEP_MS) fs.rmSync(folder, { recursive: true, force: true });
+      }
+    } catch (err) {
+      if ((err as { code?: unknown }).code !== "ENOENT") this.logger.warn("Could not remove old files");
+    }
+  }
+
+  /** Answers one opened file. False when the hub did not get an answer, so it will ask again. */
+  private async answerFileRequest(request: EdgeAttachmentRequest): Promise<boolean> {
+    let query: string;
+    let upload: { body: Uint8Array; mime: string } = { body: new Uint8Array(), mime: "application/octet-stream" };
+    try {
+      const adapter = this.adapterMap.get(request.channel);
+      if (!adapter?.downloadAttachment) throw new Error("Channel has no files");
+      const file = await adapter.downloadAttachment(request, request.accountId, request);
+      query = `?name=${encodeURIComponent(file.name)}`;
+      upload = { body: file.bytes, mime: file.mime };
+    } catch (err) {
+      const code = (err as { code?: unknown }).code;
+      query = `?failure=${ATTACHMENT_FAILURES.find((failure) => failure === code) ?? "unreadable"}`;
+    }
+    try {
+      await this.transferFile(request.id, query, upload);
+      return true;
+    } catch (err) {
+      this.logger.warn("Could not hand a file to the hub", { error: errorMessage(err) });
+      return false;
+    }
+  }
+
   private async executeOutboxItem(item: EdgePullItem): Promise<EdgeAckRequest> {
     const adapter = this.adapterMap.get(item.channel);
     let result: AdapterSendResult;
@@ -515,6 +588,15 @@ export class MacEdgeWorker {
         error: `No Mac edge adapter registered for channel "${item.channel}"`,
       };
     } else {
+      let attachments: AdapterSendRequest["attachments"];
+      try {
+        attachments = await this.fetchSendFiles(item);
+      } catch (err) {
+        return {
+          edgeId: this.edgeId, draftId: item.draftId, outcome: "failed_before_send", externalMessageId: null,
+          error: `Could not get the attached file: ${errorMessage(err)}`, ts: this.now(),
+        };
+      }
       try {
         result = await adapter.send({
           clientRequestId: item.clientRequestId,
@@ -525,6 +607,7 @@ export class MacEdgeWorker {
           replyToExternalId: item.replyToExternalId,
           isGroup: item.isGroup,
           voiceNote: item.voiceNote,
+          ...(attachments.length > 0 && { attachments }),
         });
       } catch (err) {
         result = {
@@ -602,6 +685,7 @@ export class MacEdgeWorker {
       }
       const syncNow = this.now();
       this.lastTickAt = syncNow;
+      this.removeOldSendFiles();
       await this.syncContactsIfDue(syncNow);
 
       const pendingAcks = await this.outboxLedger.listPendingAcks();
@@ -630,7 +714,8 @@ export class MacEdgeWorker {
       }
 
       const healthSnapshots: AdapterHealth[] = [];
-      const collectedEvents: InboundEvent[] = [];
+      const collectedEvents = this.unsent;
+      this.unsent = [];
       const candidateCursors = new Map<string, string>();
 
       for (const adapter of this.adapters) {
@@ -684,6 +769,7 @@ export class MacEdgeWorker {
         });
         if (!inboundRes.ok) {
           this.consecutiveFailures += 1;
+          this.unsent = eventChunks.slice(i).flat().filter((ev) => !ev.cursor);
           errors.push(inboundRes.error);
           this.logger.warn("Hub unreachable during inbound push; retaining cursors", {
             error: inboundRes.error,
@@ -758,6 +844,10 @@ export class MacEdgeWorker {
         }
       }
 
+      const requests = pullRes.data?.attachmentRequests ?? [];
+      const answered = await Promise.all(requests.map((request) => this.answerFileRequest(request)));
+      const moreFilesLikely = requests.length > 0 && answered.every(Boolean);
+
       if (hubErrorOccurred) {
         this.consecutiveFailures += 1;
       } else {
@@ -770,7 +860,8 @@ export class MacEdgeWorker {
         outboxPulled,
         outboxAcked,
         consecutiveFailures: this.consecutiveFailures,
-        nextDelayMs: this.currentBackoffMs,
+        nextDelayMs: moreFilesLikely && !hubErrorOccurred
+          ? Math.min(this.currentBackoffMs, NEXT_FILES_DELAY_MS) : this.currentBackoffMs,
         errors,
       };
     } finally {
