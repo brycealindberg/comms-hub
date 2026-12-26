@@ -139,6 +139,16 @@ export interface UpdateThreadStateRequest {
   readonly clearManualOverride?: boolean;
 }
 
+export interface MarkReadRequest {
+  /** The newest message from someone else that a person has on screen. Channels with `readReceipts` tell them. */
+  readonly seenMessageId?: string;
+}
+
+export interface MarkReadResponse {
+  readonly thread: CommsThread;
+  readonly readReceiptSent?: boolean;
+}
+
 export interface UpsertContactRequest {
   readonly id?: string;
   readonly displayName: string;

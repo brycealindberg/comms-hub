@@ -6,7 +6,7 @@ import type {
   ReactMessageRequest, ReactMessageResponse, EditMessageRequest, EditMessageResponse,
   DeleteMessageResponse, SyncNowRequest, SyncNowResponse,
   BackfillRequest, BackfillResponse, ChannelBackfillSummary,
-  DecisionFeedbackRequest, DecisionFeedbackResponse, DecisionStatsResponse,
+  MarkReadResponse, DecisionFeedbackRequest, DecisionFeedbackResponse, DecisionStatsResponse,
   RecomputeDecisionsRequest, RecomputeDecisionsResponse,
   AdapterDisplayMeta,
   AdapterHealth,
@@ -816,6 +816,19 @@ export class CommsHub {
     }
     this.broker.publish({ kind: "thread.updated", thread: updated });
     return updated;
+  }
+
+  /** Marks a thread read because a person looked at it. `markThreadRead` never tells the other side. */
+  async markThreadSeen(threadId: string, seenMessageId: string): Promise<MarkReadResponse> {
+    const message = this.store.getMessageById(seenMessageId);
+    if (!message || message.threadId !== threadId) {
+      throw new HubError(400, "invalid_seen_message", "The seen message belongs to another thread");
+    }
+    const thread = await this.markThreadRead(threadId);
+    const adapter = this.config.channels[thread.channel]?.enabled ? this.adapters.get(thread.channel) : undefined;
+    const readReceiptSent = !message.isFromMe && await adapter
+      ?.sendReadReceipt?.(thread.externalId, message.externalId, thread.accountId).catch(() => false) === true;
+    return { thread, readReceiptSent };
   }
 
   async markThreadRead(threadId: string): Promise<CommsThread> {

@@ -47,6 +47,8 @@ export interface AdapterCapabilities {
   readonly labels?: boolean;
   readonly nativeDrafts?: boolean;
   readonly pushWatch?: boolean;
+  /** The channel can tell the other side that a message was seen, such as WhatsApp's blue ticks. */
+  readonly readReceipts?: boolean;
 }
 
 export interface AdapterManifest {
@@ -268,6 +270,8 @@ export interface ChannelAdapter {
   fetchThreadHistory(externalThreadId: string, opts?: HistoryOptions): Promise<FullReadEnvelope>;
   send(req: AdapterSendRequest): Promise<AdapterSendResult>;
   markRead?(externalThreadId: string, accountId: string): Promise<void>;
+  /** Tells the other side that everything up to this message was seen. Resolves false when it may not or cannot. */
+  sendReadReceipt?(externalThreadId: string, externalMessageId: string, accountId: string): Promise<boolean>;
   downloadAttachment?(
     attachment: Pick<CommsAttachment, "id" | "externalId" | "name" | "mime">,
     accountId: string,

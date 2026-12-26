@@ -94,6 +94,8 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     thread: ref("Thread"), messages: list(ref("Message")), pendingOutbox: list(ref("OutboxRecord")),
     complete: bool, truncated: bool, more: nullable("string"),
   }),
+  MarkReadRequest: obj({ "seenMessageId?": str }),
+  MarkReadResponse: obj({ thread: ref("Thread"), "readReceiptSent?": bool }),
   UpdateThreadRequest: obj({
     "unreadCount?": int, "snoozedUntil?": nullable("integer"), "clientId?": str, "muted?": bool,
     "labels?": list(str), "noiseKind?": orNull(oneOf(NOISE_KINDS)), "clearManualOverride?": bool,
@@ -355,7 +357,10 @@ const OPERATIONS: readonly Operation[] = [
   ["get", "/api/threads/{threadId}/messages", "getThreadMessages", "Threads", "Read a thread", ref("ThreadMessages"), {
     params: [query("limit", int), query("before", str)],
   }],
-  ["post", "/api/threads/{threadId}/read", "markThreadRead", "Threads", "Mark a thread as read", ref("ThreadResponse")],
+  ["post", "/api/threads/{threadId}/read", "markThreadRead", "Threads", "Mark a thread as read", ref("MarkReadResponse"), {
+    description: "seenMessageId can show the sender that a person saw it. Agents and scripts must leave it out.",
+    body: body(ref("MarkReadRequest"), false),
+  }],
   ["post", "/api/threads/{threadId}/actions", "performThreadAction", "Threads", "Apply a mailbox action",
     ref("ThreadActionResponse"), { body: body(ref("ThreadActionRequest")) }],
   ["post", "/api/messages/prepare", "prepareMessage", "Messages", "Check a draft against the outbound policy",

@@ -58,6 +58,7 @@ const CAPABILITY_LABELS: ReadonlyArray<readonly [keyof AdapterCapabilities, stri
   ["voiceNotes", "Voice"],
   ["threads", "Threads"],
   ["markRead", "Mark Read"],
+  ["readReceipts", "Read Receipts"],
   ["archive", "Archive"],
   ["trash", "Trash"],
   ["labels", "Labels"],
