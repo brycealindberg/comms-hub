@@ -230,7 +230,11 @@ export class CommsHub {
         actionSecret: this.config.auth.actionSecret,
         hubToken: this.config.auth.bearerToken,
       }),
-      onThreadUpdated: (thread) => this.broker.publish({ kind: "thread.updated", thread }),
+      onThreadUpdated: (thread, action) =>
+        this.broker.publish({
+          kind: "thread.updated",
+          thread: action === "unmute_sender" ? this.retriageUnhidden(thread) : thread,
+        }),
     });
     this.media =
       opts.media ??
@@ -515,6 +519,7 @@ export class CommsHub {
       let threadsSkipped = 0;
       let error: string | null = null;
       const batch: InboundEvent[] = [];
+      const touched = new Set<string>();
 
       const flush = (): void => {
         if (batch.length === 0) return;
@@ -524,6 +529,7 @@ export class CommsHub {
             const res = this.store.ingestEvent({ ...ev, cursor: null });
             if (res.kind !== "noop") {
               ingested += 1;
+              if (res.thread) touched.add(res.thread.id);
             }
           }
         });
@@ -555,6 +561,7 @@ export class CommsHub {
         flush();
         error = err instanceof Error ? err.message : String(err);
       }
+      this.retriageOvertaken(touched);
 
       results.push({
         channel,
@@ -810,12 +817,33 @@ export class CommsHub {
   }
 
   updateThreadState(threadId: string, patch: UpdateThreadStateRequest): CommsThread {
-    const updated = this.store.updateThreadState(threadId, patch);
-    if (!updated) {
+    const patched = this.store.updateThreadState(threadId, patch);
+    if (!patched) {
       throw new HubError(404, "thread_not_found", `Thread "${threadId}" not found`);
     }
+    const lifted = patch.muted === false || patch.noiseKind === null || patch.snoozedUntil === null;
+    const updated = lifted ? this.retriageUnhidden(patched) : patched;
     this.broker.publish({ kind: "thread.updated", thread: updated });
     return updated;
+  }
+
+  /** A rule or the owner filed this chat as noise or snoozed; once neither holds, that verdict must not keep hiding it. */
+  private retriageUnhidden(thread: CommsThread): CommsThread {
+    const decision = this.store.getThreadDecision(thread.id);
+    if (decision?.tier !== "deterministic") return thread;
+    if (decision.action !== "archive_noise" && decision.action !== "defer_snooze") return thread;
+    if (thread.muted || thread.noiseKind || (thread.snoozedUntil ?? 0) > this.nowFn()) return thread;
+    return { ...thread, decision: this.decisions.retriage(thread) };
+  }
+
+  /** Imported history is never triaged, but a chat triaged before must not keep a verdict on an older message. */
+  private retriageOvertaken(threadIds: ReadonlySet<string>): void {
+    for (const threadId of threadIds) {
+      const decision = this.store.getThreadDecision(threadId);
+      if (!decision || decision.evaluatedMessageId === this.store.getLatestMessageIdForThread(threadId)) continue;
+      const thread = this.store.getThread(threadId);
+      if (thread) this.decisions.evaluateThreadOnEvent(thread);
+    }
   }
 
   /** Marks a thread read because a person looked at it. `markThreadRead` never tells the other side. */
@@ -1570,9 +1598,10 @@ export class CommsHub {
   ingestEdgeBatch(batch: EdgeInboundBatch): { ingested: number } {
     this.authorizeEdgeBatch(batch);
     let healthEvents: AdapterHealth[] = [];
+    const touched = new Set<string>();
     const ingested = this.store.inTransaction(() => {
       healthEvents = this.upsertEdgeHealth(batch);
-      if (batch.mode === "backfill") return this.storeBackfillEvents(this.edgeBatchEvents(batch));
+      if (batch.mode === "backfill") return this.storeBackfillEvents(this.edgeBatchEvents(batch), touched);
       let count = 0;
       for (const ev of this.edgeBatchEvents(batch)) {
         const res = this.ingestInboundEvent(ev);
@@ -1581,6 +1610,7 @@ export class CommsHub {
       return count;
     });
     this.publishEdgeHealth(healthEvents);
+    this.retriageOvertaken(touched);
     return { ingested };
   }
 
@@ -1591,11 +1621,13 @@ export class CommsHub {
     this.publishEdgeHealth(healthEvents);
     const events = this.edgeBatchEvents(batch);
     let ingested = 0;
+    const touched = new Set<string>();
     for (let i = 0; i < events.length; i += EDGE_BACKFILL_CHUNK) {
       const chunk = events.slice(i, i + EDGE_BACKFILL_CHUNK);
-      ingested += this.store.inTransaction(() => this.storeBackfillEvents(chunk));
+      ingested += this.store.inTransaction(() => this.storeBackfillEvents(chunk, touched));
       if (i + EDGE_BACKFILL_CHUNK < events.length) await yieldToEventLoop();
     }
+    this.retriageOvertaken(touched);
     return { ingested };
   }
 
@@ -1653,10 +1685,13 @@ export class CommsHub {
     return (batch.events ?? []).filter(ev => !(skipImessage && ev.channel === "imessage"));
   }
 
-  private storeBackfillEvents(events: readonly InboundEvent[]): number {
+  private storeBackfillEvents(events: readonly InboundEvent[], touched: Set<string>): number {
     let count = 0;
     for (const ev of events) {
-      if (this.store.ingestEvent({ ...ev, cursor: null }).kind !== "noop") count += 1;
+      const res = this.store.ingestEvent({ ...ev, cursor: null });
+      if (res.kind === "noop") continue;
+      count += 1;
+      if (res.thread) touched.add(res.thread.id);
     }
     return count;
   }

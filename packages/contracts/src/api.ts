@@ -18,6 +18,8 @@ export interface ListThreadsQuery {
   readonly channel?: ChannelId;
   readonly clientId?: string;
   readonly needsReply?: boolean;
+  /** Only chats triage says the owner must act on, a subset of `needsReply`. */
+  readonly needsYou?: boolean;
   readonly unreadOnly?: boolean;
   readonly includeSnoozed?: boolean;
   readonly excludeNoise?: boolean;
@@ -31,6 +33,7 @@ export interface ListThreadsResponse {
   readonly clients: readonly ClientRoute[];
   readonly totalUnread: number;
   readonly totalNeedsReply: number;
+  readonly totalNeedsYou?: number;
   readonly noiseCount?: number;
 }
 

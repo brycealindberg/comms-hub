@@ -76,6 +76,12 @@ function patchList(list: List, t: CommsThread) {
     (!q.channel || q.channel === t.channel) &&
     (!q.clientId || q.clientId === t.clientId) &&
     (!q.needsReply || (t.needsReply && !t.muted && !t.noiseKind)) &&
+    (!q.needsYou ||
+      (t.needsReply && !t.muted && !t.noiseKind &&
+        (t.decision
+          ? t.decision.action.startsWith("needs_bryce") || (t.decision.action === "defer_snooze" &&
+              (t.snoozedUntil ?? 0) > (t.decision.updatedAt ?? t.decision.createdAt))
+          : threads.some((v) => v.id === t.id)))) &&
     (!q.unreadOnly || t.unreadCount > 0) &&
     (!q.excludeNoise || !t.noiseKind) &&
     (q.includeSnoozed || !t.snoozedUntil || t.snoozedUntil <= Date.now()) &&
@@ -86,11 +92,8 @@ function patchList(list: List, t: CommsThread) {
   return { ...list, threads: next.slice(0, Math.min(200, Math.max(1, q.limit ?? 50))) };
 }
 function patchListDecision(list: List, threadId: string, decision: ThreadDecision): List {
-  if (!list.threads.some((v) => v.id === threadId)) return list;
-  return {
-    ...list,
-    threads: list.threads.map((v) => (v.id === threadId ? { ...v, decision } : v)),
-  };
+  const thread = list.threads.find((v) => v.id === threadId);
+  return thread ? patchList(list, { ...thread, decision }) : list;
 }
 function patchOutbox(items: readonly OutboxRecord[], item: OutboxRecord) {
   if (["sent", "denied", "failed_before_send"].includes(item.state))

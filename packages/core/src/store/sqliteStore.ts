@@ -492,6 +492,19 @@ CREATE TABLE IF NOT EXISTS muted_senders (
 );
 `;
 
+const UNSCORED_NEEDS_YOU_MS = 14 * 86_400_000;
+
+/**
+ * Waiting on the owner, by triage. A chat comes back once its snooze has passed (callers leave out running snoozes),
+ * but a snooze that ended before triage deferred the chat says nothing about it.
+ * Imported history was never triaged, so an untriaged chat only counts while recent.
+ */
+const NEEDS_YOU_SQL = `t.needs_reply = 1 AND t.muted = 0 AND t.noise_kind IS NULL AND COALESCE(
+  (SELECT d.action IN ('needs_bryce_now', 'needs_bryce_today')
+     OR (d.action = 'defer_snooze' AND COALESCE(t.snoozed_until, 0) > d.updated_at)
+   FROM thread_decisions d WHERE d.thread_id = t.id),
+  t.last_message_at > ?)`;
+
 export function normalizeHandleForMatch(handle: string, channel?: ChannelId): string {
   const trimmed = handle.trim();
   if (!trimmed) return "";
@@ -697,6 +710,12 @@ export class SqliteStore {
       );
     }
 
+    // Older builds kept the source's unread count after the owner's own reply.
+    if (Number((this.db.prepare("PRAGMA user_version").get() as SqlRow).user_version) < 1) {
+      this.db.exec("UPDATE threads SET unread_count = 0 WHERE last_message_from_me = 1 AND unread_count > 0");
+      this.db.exec("PRAGMA user_version = 1");
+    }
+
     this.rebuildMutedHandles();
   }
 
@@ -780,11 +799,12 @@ export class SqliteStore {
     return Number(res.changes) > 0 ? this.getThread(threadId) : null;
   }
 
-  /** Unmute a thread and drop a muted_rule classification that the mute caused. */
+  /** Unmute a thread and drop a muted_rule classification that the mute caused, with the reply it had waived. */
   unmuteThread(threadId: string): CommsThread | null {
     const res = this.db
       .prepare(
         `UPDATE threads SET muted = 0,
+           needs_reply = CASE WHEN noise_kind = 'muted_rule' AND last_message_from_me = 0 THEN 1 ELSE needs_reply END,
            noise_kind = CASE WHEN noise_kind = 'muted_rule' THEN NULL ELSE noise_kind END,
            updated_at = ?
          WHERE id = ?`,
@@ -1742,7 +1762,7 @@ export class SqliteStore {
         if (!row) return { kind: "noop", thread: null };
         const threadId = String(row.id);
         this.db
-          .prepare("UPDATE threads SET unread_count = ?, updated_at = ? WHERE id = ?")
+          .prepare("UPDATE threads SET unread_count = CASE WHEN last_message_from_me = 1 THEN 0 ELSE ? END, updated_at = ? WHERE id = ?")
           .run(Math.max(0, ev.unreadCount), Date.now(), threadId);
         return { kind: "read", thread: this.getThread(threadId) };
       }
@@ -1835,12 +1855,12 @@ export class SqliteStore {
 
     const prevUnread = Number(current.unread_count ?? 0);
     let nextUnread = prevUnread;
-    if (opts.explicitUnreadCount !== undefined) {
+    if (Number(latest.is_from_me) === 1) {
+      nextUnread = 0;
+    } else if (opts.explicitUnreadCount !== undefined) {
       nextUnread = Math.max(0, opts.explicitUnreadCount);
     } else if (opts.incrementUnread) {
       nextUnread = prevUnread + 1;
-    } else if (Number(latest.is_from_me) === 1) {
-      nextUnread = 0;
     }
 
     const preview =
@@ -2418,6 +2438,10 @@ export class SqliteStore {
     if (query.needsReply) {
       conditions.push("t.needs_reply = 1 AND t.muted = 0 AND t.noise_kind IS NULL");
     }
+    if (query.needsYou) {
+      conditions.push(NEEDS_YOU_SQL);
+      params.push(nowMs - UNSCORED_NEEDS_YOU_MS);
+    }
     if (query.excludeNoise) {
       conditions.push("t.noise_kind IS NULL");
     }
@@ -2467,10 +2491,11 @@ export class SqliteStore {
         `SELECT
            COALESCE(SUM(CASE WHEN muted = 0 AND noise_kind IS NULL AND (snoozed_until IS NULL OR snoozed_until <= ?) THEN unread_count ELSE 0 END), 0) AS total_unread,
            COALESCE(SUM(CASE WHEN muted = 0 AND noise_kind IS NULL AND (snoozed_until IS NULL OR snoozed_until <= ?) AND needs_reply = 1 THEN 1 ELSE 0 END), 0) AS total_needs_reply,
+           COALESCE(SUM(CASE WHEN (snoozed_until IS NULL OR snoozed_until <= ?) AND ${NEEDS_YOU_SQL} THEN 1 ELSE 0 END), 0) AS total_needs_you,
            COALESCE(SUM(CASE WHEN noise_kind IS NOT NULL AND (snoozed_until IS NULL OR snoozed_until <= ?) THEN 1 ELSE 0 END), 0) AS noise_count
-         FROM threads`,
+         FROM threads t`,
       )
-      .get(nowMs, nowMs, nowMs) as SqlRow;
+      .get(nowMs, nowMs, nowMs, nowMs - UNSCORED_NEEDS_YOU_MS, nowMs) as SqlRow;
 
     return {
       threads,
@@ -2478,6 +2503,7 @@ export class SqliteStore {
       clients: this.listClients(),
       totalUnread: Number(totals?.total_unread ?? 0),
       totalNeedsReply: Number(totals?.total_needs_reply ?? 0),
+      totalNeedsYou: Number(totals?.total_needs_you ?? 0),
       noiseCount: Number(totals?.noise_count ?? 0),
     };
   }
@@ -3383,7 +3409,7 @@ export class SqliteStore {
       .prepare(
         `SELECT id FROM messages
          WHERE thread_id = ? AND deleted = 0
-         ORDER BY ts DESC, rowid DESC
+         ORDER BY ts DESC, id DESC
          LIMIT 1`,
       )
       .get(threadId) as SqlRow | undefined;

@@ -118,14 +118,24 @@ export class DecisionEngine {
     ) {
       return existing;
     }
+    return this.saveDeterministic(thread.id, det, opts.enqueueModel ?? true);
+  }
 
+  /** Judges a chat again although no message arrived, because what hid it (mute, noise, snooze) was lifted. */
+  retriage(thread: CommsThread): ThreadDecision {
+    return this.saveDeterministic(thread.id, this.evaluateDeterministicForThread(thread), true);
+  }
+
+  private saveDeterministic(
+    threadId: string,
+    det: DeterministicDecisionResult,
+    enqueueModel: boolean,
+  ): ThreadDecision {
     const saved = this.store.upsertThreadDecision(det.decision);
-    this.broker.publish({ kind: "decision.updated", threadId: thread.id, decision: saved });
-
-    if ((opts.enqueueModel ?? true) && det.needsModel && this.provider.enabled) {
-      this.enqueueModelEvaluation(thread.id, det);
+    this.broker.publish({ kind: "decision.updated", threadId, decision: saved });
+    if (enqueueModel && det.needsModel && this.provider.enabled) {
+      this.enqueueModelEvaluation(threadId, det);
     }
-
     return saved;
   }
 
@@ -253,7 +263,7 @@ export class DecisionEngine {
 
     const overridden: ThreadDecision = {
       threadId,
-      evaluatedMessageId: latestMessageId,
+      evaluatedMessageId: this.store.getLatestMessageIdForThread(threadId) ?? latestMessageId,
       policyVersion: this.policyVersion,
       tier: "deterministic",
       action: req.actualAction,
