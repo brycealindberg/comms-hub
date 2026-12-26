@@ -230,7 +230,8 @@ export class CommsHub {
         actionSecret: this.config.auth.actionSecret,
         hubToken: this.config.auth.bearerToken,
       }),
-      onThreadUpdated: (thread) => this.broker.publish({ kind: "thread.updated", thread }),
+      onThreadUpdated: (thread) =>
+        this.broker.publish({ kind: "thread.updated", thread: this.retriageUnhidden(thread) }),
     });
     this.media =
       opts.media ??
@@ -515,6 +516,7 @@ export class CommsHub {
       let threadsSkipped = 0;
       let error: string | null = null;
       const batch: InboundEvent[] = [];
+      const touched = new Set<string>();
 
       const flush = (): void => {
         if (batch.length === 0) return;
@@ -524,6 +526,7 @@ export class CommsHub {
             const res = this.store.ingestEvent({ ...ev, cursor: null });
             if (res.kind !== "noop") {
               ingested += 1;
+              if (res.thread) touched.add(res.thread.id);
             }
           }
         });
@@ -555,6 +558,7 @@ export class CommsHub {
         flush();
         error = err instanceof Error ? err.message : String(err);
       }
+      this.retriageOvertaken(touched);
 
       results.push({
         channel,
@@ -810,12 +814,32 @@ export class CommsHub {
   }
 
   updateThreadState(threadId: string, patch: UpdateThreadStateRequest): CommsThread {
-    const updated = this.store.updateThreadState(threadId, patch);
-    if (!updated) {
+    const patched = this.store.updateThreadState(threadId, patch);
+    if (!patched) {
       throw new HubError(404, "thread_not_found", `Thread "${threadId}" not found`);
     }
+    const updated = this.retriageUnhidden(patched);
     this.broker.publish({ kind: "thread.updated", thread: updated });
     return updated;
+  }
+
+  /** A rule or the owner filed this chat as noise or snoozed; once neither holds, that verdict must not keep hiding it. */
+  private retriageUnhidden(thread: CommsThread): CommsThread {
+    const decision = this.store.getThreadDecision(thread.id);
+    if (decision?.tier !== "deterministic") return thread;
+    if (decision.action !== "archive_noise" && decision.action !== "defer_snooze") return thread;
+    if (thread.muted || thread.noiseKind || (thread.snoozedUntil ?? 0) > this.nowFn()) return thread;
+    return { ...thread, decision: this.decisions.retriage(thread) };
+  }
+
+  /** Imported history is never triaged, but a chat triaged before must not keep a verdict on an older message. */
+  private retriageOvertaken(threadIds: ReadonlySet<string>): void {
+    for (const threadId of threadIds) {
+      const decision = this.store.getThreadDecision(threadId);
+      if (!decision || decision.evaluatedMessageId === this.store.getLatestMessageIdForThread(threadId)) continue;
+      const thread = this.store.getThread(threadId);
+      if (thread) this.decisions.evaluateThreadOnEvent(thread);
+    }
   }
 
   /** Marks a thread read because a person looked at it. `markThreadRead` never tells the other side. */
@@ -1655,9 +1679,14 @@ export class CommsHub {
 
   private storeBackfillEvents(events: readonly InboundEvent[]): number {
     let count = 0;
+    const touched = new Set<string>();
     for (const ev of events) {
-      if (this.store.ingestEvent({ ...ev, cursor: null }).kind !== "noop") count += 1;
+      const res = this.store.ingestEvent({ ...ev, cursor: null });
+      if (res.kind === "noop") continue;
+      count += 1;
+      if (res.thread) touched.add(res.thread.id);
     }
+    this.retriageOvertaken(touched);
     return count;
   }
 

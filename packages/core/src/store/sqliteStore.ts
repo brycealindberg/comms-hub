@@ -494,9 +494,14 @@ CREATE TABLE IF NOT EXISTS muted_senders (
 
 const UNSCORED_NEEDS_YOU_MS = 14 * 86_400_000;
 
-/** Waiting on the owner, by triage. Imported history was never triaged, so an untriaged chat only counts while recent. */
+/**
+ * Waiting on the owner, by triage. A chat comes back once its snooze has passed; callers leave out running snoozes.
+ * Imported history was never triaged, so an untriaged chat only counts while recent.
+ */
 const NEEDS_YOU_SQL = `t.needs_reply = 1 AND t.muted = 0 AND t.noise_kind IS NULL AND COALESCE(
-  (SELECT d.action IN ('needs_bryce_now', 'needs_bryce_today') FROM thread_decisions d WHERE d.thread_id = t.id),
+  (SELECT d.action IN ('needs_bryce_now', 'needs_bryce_today')
+     OR (d.action = 'defer_snooze' AND t.snoozed_until IS NOT NULL)
+   FROM thread_decisions d WHERE d.thread_id = t.id),
   t.last_message_at > ?)`;
 
 export function normalizeHandleForMatch(handle: string, channel?: ChannelId): string {

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Readable } from "node:stream";
 import test from "node:test";
-import type { DecisionAction, InboundEvent } from "@comms-hub/contracts";
+import type { DecisionAction, InboundEvent, UpdateThreadStateRequest } from "@comms-hub/contracts";
 import {
   classifyThread,
   createHubServer,
@@ -612,18 +612,55 @@ test("needsYou keeps only chats triage gave to the owner, and drops untriaged hi
   add("agent", "delegate_or_agent");
   hub.store.updateThreadState(add("muted", "needs_bryce_now"), { muted: true });
   hub.store.updateThreadState(add("snoozed", "needs_bryce_now"), { snoozedUntil: now + 60_000 });
+  hub.store.updateThreadState(add("snooze-over", "defer_snooze"), { snoozedUntil: now - 1 });
+  add("deferred-by-triage", "defer_snooze");
   add("answered", "needs_bryce_now");
   hub.store.ingestEvent(inbound("imessage", "answered", { isFromMe: true, text: "Done", ts: now }));
 
   const page = await invokeServer(handler, "GET", "/api/threads?needsYou=true&limit=1");
   assert.equal((page.json.threads as unknown[]).length, 1);
-  assert.equal(page.json.totalNeedsYou, 3);
-  assert.equal(page.json.totalNeedsReply, 6);
+  assert.equal(page.json.totalNeedsYou, 4);
+  assert.equal(page.json.totalNeedsReply, 8);
   const all = await invokeServer(handler, "GET", "/api/threads?needsYou=true");
   assert.deepEqual(
     (all.json.threads as { externalId: string }[]).map((item) => item.externalId).sort(),
-    ["now", "today-but-old", "untriaged-new"],
+    ["now", "snooze-over", "today-but-old", "untriaged-new"],
   );
+});
+
+test("a hidden chat is triaged again once unhidden or overtaken by an imported message", async (t) => {
+  const hub = createMemoryHub({ config: { auth: { bearerToken: "test-token" } } });
+  t.after(async () => {
+    await hub.stop();
+  });
+  const now = Date.now();
+  const ask = (id: string, ts: number, isFromMe = false) =>
+    inbound("imessage", id, { text: "Can you send me the invoice today?", ts, isFromMe });
+  const waiting = () =>
+    hub.store.listThreads({ needsYou: true }).threads.map((item) => item.externalId).sort();
+  const hide = (id: string, patch: UpdateThreadStateRequest) => {
+    const { thread } = hub.ingestInboundEvent(ask(id, now - 2_000));
+    hub.updateThreadState(thread!.id, patch);
+    hub.ingestInboundEvent(ask(id, now - 1_000));
+    return thread!.id;
+  };
+  const muted = hide("muted", { muted: true });
+  const noise = hide("noise", { noiseKind: "promo" });
+  const snoozed = hide("snoozed", { snoozedUntil: now + 600_000 });
+  assert.deepEqual(waiting(), []);
+  hub.updateThreadState(muted, { muted: false });
+  hub.updateThreadState(noise, { noiseKind: null });
+  hub.updateThreadState(snoozed, { snoozedUntil: null });
+  assert.deepEqual(waiting(), ["muted", "noise", "snoozed"]);
+
+  hub.ingestInboundEvent(ask("missed", now - 1_000, true));
+  hub.ingestEdgeBatch({
+    edgeId: "mac-studio", channels: [], mode: "backfill",
+    events: [ask("missed", now), ask("history", now)],
+  });
+  assert.ok(waiting().includes("missed"));
+  const history = hub.store.listThreads({}).threads.find((item) => item.externalId === "history");
+  assert.equal(hub.store.getThreadDecision(history!.id), null);
 });
 
 test("the owner's reply clears unread whatever count the channel reports", (t) => {
