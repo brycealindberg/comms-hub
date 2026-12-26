@@ -179,6 +179,7 @@ export class CommsHubClient {
         channel: query.channel,
         clientId: query.clientId,
         needsReply: query.needsReply,
+        needsYou: query.needsYou,
         unreadOnly: query.unreadOnly,
         includeSnoozed: query.includeSnoozed,
         excludeNoise: query.excludeNoise,

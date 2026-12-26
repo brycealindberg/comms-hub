@@ -76,6 +76,9 @@ function patchList(list: List, t: CommsThread) {
     (!q.channel || q.channel === t.channel) &&
     (!q.clientId || q.clientId === t.clientId) &&
     (!q.needsReply || (t.needsReply && !t.muted && !t.noiseKind)) &&
+    (!q.needsYou ||
+      (t.needsReply && !t.muted && !t.noiseKind &&
+        (t.decision ? t.decision.action.startsWith("needs_bryce") : threads.some((v) => v.id === t.id)))) &&
     (!q.unreadOnly || t.unreadCount > 0) &&
     (!q.excludeNoise || !t.noiseKind) &&
     (q.includeSnoozed || !t.snoozedUntil || t.snoozedUntil <= Date.now()) &&
