@@ -567,6 +567,7 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
         channel: url.searchParams.get("channel") ?? undefined,
         clientId: url.searchParams.get("clientId") ?? undefined,
         needsReply: parseBoolParam(url.searchParams.get("needsReply")),
+        needsYou: parseBoolParam(url.searchParams.get("needsYou")),
         unreadOnly: parseBoolParam(url.searchParams.get("unreadOnly")),
         includeSnoozed: parseBoolParam(url.searchParams.get("includeSnoozed")),
         excludeNoise: parseBoolParam(url.searchParams.get("excludeNoise")),

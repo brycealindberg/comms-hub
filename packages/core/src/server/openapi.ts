@@ -82,7 +82,7 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
   Client: obj({ id: str, name: str, "slug?": nullable("string"), "repoPath?": nullable("string") }),
   ThreadList: obj({
     threads: list(ref("Thread")), nextCursor: nullable("string"), clients: list(ref("Client")),
-    totalUnread: int, totalNeedsReply: int, "noiseCount?": int,
+    totalUnread: int, totalNeedsReply: int, "totalNeedsYou?": int, "noiseCount?": int,
   }),
   OutboxRecord: obj({
     draftId: str, clientRequestId: nullable("string"), threadId: str, channel: str, targetHost: str,
@@ -347,7 +347,7 @@ const OPERATIONS: readonly Operation[] = [
   }],
   ["get", "/api/threads", "listThreads", "Threads", "List inbox threads", ref("ThreadList"), {
     params: [
-      query("channel", str), query("clientId", str), query("needsReply", bool), query("unreadOnly", bool),
+      query("channel", str), query("clientId", str), query("needsReply", bool), query("needsYou", bool), query("unreadOnly", bool),
       query("includeSnoozed", bool), query("excludeNoise", bool), query("cursor", str), query("limit", int),
     ],
   }],

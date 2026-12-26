@@ -8,6 +8,7 @@ import type {
   PrepareMessageResponse,
   SendMessageRequest,
   CommsHubEvent,
+  ThreadDecision,
 } from "@comms-hub/contracts";
 import { CommsHubStore, type CommsHubClientLike } from "../src/store.ts";
 import { ComposerController } from "../src/composer.ts";
@@ -450,4 +451,20 @@ test("store reconciles mutation responses and forwards uploads and manual sync",
   assert.equal(current().deleted, true);
   assert.equal((await store.uploadAttachment({ name: "a", mime: "text/plain", bytesBase64: "YQ==" })).attachment.name, "a");
   assert.equal((await store.syncNow("slack")).ingested.slack, 2);
+});
+
+test("a needsYou list drops a chat once triage hands it to someone else", async () => {
+  const decision = (action: ThreadDecision["action"]): ThreadDecision => ({
+    threadId: "t", evaluatedMessageId: "m", policyVersion: "v1", tier: "fast_model", action, priority: 1,
+    confidence: 1, owner: "bryce", reason: "", signals: [], latencyMs: 0, createdAt: 1,
+  });
+  const listThreads = async () => ({
+    threads: [{ ...thread, decision: decision("needs_bryce_today") }],
+    nextCursor: null, clients: [], totalUnread: 2, totalNeedsReply: 1,
+  });
+  const store = new CommsHubStore(fake({ listThreads }));
+  await store.loadThreads({ needsYou: true });
+  assert.equal(store.getSnapshot().threads.length, 1);
+  store.applyEvent({ kind: "decision.updated", threadId: "t", seq: 1, ts: 2, decision: decision("fyi_keep") });
+  assert.equal(store.getSnapshot().threads.length, 0);
 });

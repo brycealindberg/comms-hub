@@ -28,7 +28,7 @@ export interface ActionServiceDeps {
   readonly store: SqliteStore;
   readonly secret: () => Buffer | null;
   readonly nowFn: () => number;
-  readonly onThreadUpdated: (thread: CommsThread) => void;
+  readonly onThreadUpdated: (thread: CommsThread, action: CardAction) => void;
 }
 
 type Executed = {
@@ -151,7 +151,7 @@ export class ActionService {
       });
       return out;
     });
-    if (executed.thread) this.deps.onThreadUpdated(executed.thread);
+    if (executed.thread) this.deps.onThreadUpdated(executed.thread, executed.response.action);
     return { ...executed.response, idempotent: false };
   }
 

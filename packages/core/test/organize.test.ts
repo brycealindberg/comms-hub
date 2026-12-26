@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Readable } from "node:stream";
 import test from "node:test";
-import type { InboundEvent } from "@comms-hub/contracts";
+import type { DecisionAction, InboundEvent, UpdateThreadStateRequest } from "@comms-hub/contracts";
 import {
   classifyThread,
   createHubServer,
@@ -580,4 +584,122 @@ test("listThreads excludeNoise, noiseCount, totalNeedsReply and pagination beyon
   assert.equal(acmeThreads[0]?.clientId, "acme");
   assert.equal(acmeThreads[0]?.contactRole, "client");
   assert.equal(acmeThreads[0]?.contactRoleTitle, "CEO");
+});
+
+test("needsYou keeps only chats triage gave to the owner, and drops untriaged history", async (t) => {
+  const hub = createMemoryHub({ config: { auth: { bearerToken: "test-token" } } });
+  t.after(async () => {
+    await hub.stop();
+  });
+  const handler = createHubServer(hub);
+  const now = Date.now();
+  const add = (id: string, action: DecisionAction | null, ageDays = 1, triagedAt = now) => {
+    const { thread } = hub.store.ingestEvent(
+      inbound("imessage", id, { text: "Can you look?", ts: now - ageDays * 86_400_000 }),
+    );
+    if (!action) return thread!.id;
+    hub.store.upsertThreadDecision({
+      threadId: thread!.id, evaluatedMessageId: "m", policyVersion: "v1", tier: "fast_model", action,
+      priority: 1, confidence: 1, owner: "bryce", reason: "", signals: [], latencyMs: 0, createdAt: triagedAt,
+    });
+    return thread!.id;
+  };
+  add("now", "needs_bryce_now");
+  add("today-but-old", "needs_bryce_today", 60);
+  add("untriaged-new", null);
+  add("untriaged-history", null, 60);
+  add("fyi", "fyi_keep");
+  add("agent", "delegate_or_agent");
+  hub.store.updateThreadState(add("muted", "needs_bryce_now"), { muted: true });
+  hub.store.updateThreadState(add("snoozed", "needs_bryce_now"), { snoozedUntil: now + 60_000 });
+  hub.store.updateThreadState(add("snooze-over", "defer_snooze", 1, now - 9), { snoozedUntil: now - 1 });
+  hub.store.updateThreadState(add("deferred-after-snooze", "defer_snooze"), { snoozedUntil: now - 1 });
+  add("deferred-by-triage", "defer_snooze");
+  add("answered", "needs_bryce_now");
+  hub.store.ingestEvent(inbound("imessage", "answered", { isFromMe: true, text: "Done", ts: now }));
+
+  const page = await invokeServer(handler, "GET", "/api/threads?needsYou=true&limit=1");
+  assert.equal((page.json.threads as unknown[]).length, 1);
+  assert.equal(page.json.totalNeedsYou, 4);
+  assert.equal(page.json.totalNeedsReply, 9);
+  const all = await invokeServer(handler, "GET", "/api/threads?needsYou=true");
+  assert.deepEqual(
+    (all.json.threads as { externalId: string }[]).map((item) => item.externalId).sort(),
+    ["now", "snooze-over", "today-but-old", "untriaged-new"],
+  );
+});
+
+test("a hidden chat is triaged again once unhidden or overtaken by an imported message", async (t) => {
+  const hub = createMemoryHub({ config: { auth: { bearerToken: "test-token" } } });
+  t.after(async () => {
+    await hub.stop();
+  });
+  const now = Date.now();
+  const ask = (id: string, ts: number, isFromMe = false) =>
+    inbound("imessage", id, { text: "Can you send me the invoice today?", ts, isFromMe });
+  const waiting = () =>
+    hub.store.listThreads({ needsYou: true }).threads.map((item) => item.externalId).sort();
+  const hide = (id: string, patch: UpdateThreadStateRequest) => {
+    const { thread } = hub.ingestInboundEvent(ask(id, now - 2_000));
+    hub.updateThreadState(thread!.id, patch);
+    hub.ingestInboundEvent(ask(id, now - 1_000));
+    return thread!.id;
+  };
+  const muted = hide("muted", { muted: true });
+  const noise = hide("noise", { noiseKind: "promo" });
+  const snoozed = hide("snoozed", { snoozedUntil: now + 600_000 });
+  assert.deepEqual(waiting(), []);
+  hub.updateThreadState(muted, { muted: false });
+  hub.updateThreadState(noise, { noiseKind: null });
+  hub.updateThreadState(snoozed, { snoozedUntil: null });
+  assert.deepEqual(waiting(), ["muted", "noise", "snoozed"]);
+
+  hub.ingestInboundEvent(ask("missed", now - 1_000, true));
+  hub.ingestEdgeBatch({
+    edgeId: "mac-studio", channels: [], mode: "backfill",
+    events: [ask("missed", now), ask("history", now)],
+  });
+  assert.ok(waiting().includes("missed"));
+  const history = hub.store.listThreads({}).threads.find((item) => item.externalId === "history");
+  assert.equal(hub.store.getThreadDecision(history!.id), null);
+
+  // The owner's mark covers the newest message, so importing an older one must not undo it.
+  const missed = hub.store.listThreads({}).threads.find((item) => item.externalId === "missed")!;
+  hub.store.ingestEvent(ask("missed", now + 1));
+  hub.submitDecisionFeedback(missed.id, { actualAction: "delegate_or_agent" });
+  hub.ingestEdgeBatch({ edgeId: "mac-studio", channels: [], mode: "backfill", events: [ask("missed", now - 500)] });
+  assert.equal(hub.store.getThreadDecision(missed.id)!.action, "delegate_or_agent");
+});
+
+test("the owner's reply clears unread whatever count the channel reports", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "comms-unread-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "hub.db");
+  const store = new SqliteStore(path);
+  const send = (isFromMe: boolean, ts: number, unreadCount: number) => {
+    const event = inbound("whatsapp", "room", { isFromMe, ts });
+    assert.ok(event.kind === "message.upserted");
+    return store.ingestEvent({ ...event, thread: { ...event.thread, unreadCount } }).thread!;
+  };
+  assert.equal(send(false, 1, 45).unreadCount, 45);
+  const { id } = send(true, 2, 45);
+  assert.equal(store.getThread(id)!.unreadCount, 0);
+  store.ingestEvent({ kind: "thread.read", channel: "whatsapp", accountId: "default", externalThreadId: "room", unreadCount: 45 });
+  assert.equal(store.getThread(id)!.unreadCount, 0);
+  assert.equal(send(false, 3, 46).unreadCount, 46);
+  send(true, 4, 46);
+
+  // Marking an answered chat unread by hand is deliberate, so a restart keeps it.
+  store.updateThreadState(id, { unreadCount: 1 });
+  store.close();
+  const reopened = new SqliteStore(path);
+  assert.equal(reopened.getThread(id)!.unreadCount, 1);
+  reopened.close();
+
+  const older = new DatabaseSync(path);
+  older.exec("PRAGMA user_version = 0; UPDATE threads SET unread_count = 45");
+  older.close();
+  const upgraded = new SqliteStore(path);
+  assert.equal(upgraded.getThread(id)!.unreadCount, 0);
+  upgraded.close();
 });
