@@ -593,14 +593,14 @@ test("needsYou keeps only chats triage gave to the owner, and drops untriaged hi
   });
   const handler = createHubServer(hub);
   const now = Date.now();
-  const add = (id: string, action: DecisionAction | null, ageDays = 1) => {
+  const add = (id: string, action: DecisionAction | null, ageDays = 1, triagedAt = now) => {
     const { thread } = hub.store.ingestEvent(
       inbound("imessage", id, { text: "Can you look?", ts: now - ageDays * 86_400_000 }),
     );
     if (!action) return thread!.id;
     hub.store.upsertThreadDecision({
       threadId: thread!.id, evaluatedMessageId: "m", policyVersion: "v1", tier: "fast_model", action,
-      priority: 1, confidence: 1, owner: "bryce", reason: "", signals: [], latencyMs: 0, createdAt: now,
+      priority: 1, confidence: 1, owner: "bryce", reason: "", signals: [], latencyMs: 0, createdAt: triagedAt,
     });
     return thread!.id;
   };
@@ -612,7 +612,8 @@ test("needsYou keeps only chats triage gave to the owner, and drops untriaged hi
   add("agent", "delegate_or_agent");
   hub.store.updateThreadState(add("muted", "needs_bryce_now"), { muted: true });
   hub.store.updateThreadState(add("snoozed", "needs_bryce_now"), { snoozedUntil: now + 60_000 });
-  hub.store.updateThreadState(add("snooze-over", "defer_snooze"), { snoozedUntil: now - 1 });
+  hub.store.updateThreadState(add("snooze-over", "defer_snooze", 1, now - 9), { snoozedUntil: now - 1 });
+  hub.store.updateThreadState(add("deferred-after-snooze", "defer_snooze"), { snoozedUntil: now - 1 });
   add("deferred-by-triage", "defer_snooze");
   add("answered", "needs_bryce_now");
   hub.store.ingestEvent(inbound("imessage", "answered", { isFromMe: true, text: "Done", ts: now }));
@@ -620,7 +621,7 @@ test("needsYou keeps only chats triage gave to the owner, and drops untriaged hi
   const page = await invokeServer(handler, "GET", "/api/threads?needsYou=true&limit=1");
   assert.equal((page.json.threads as unknown[]).length, 1);
   assert.equal(page.json.totalNeedsYou, 4);
-  assert.equal(page.json.totalNeedsReply, 8);
+  assert.equal(page.json.totalNeedsReply, 9);
   const all = await invokeServer(handler, "GET", "/api/threads?needsYou=true");
   assert.deepEqual(
     (all.json.threads as { externalId: string }[]).map((item) => item.externalId).sort(),
@@ -661,6 +662,13 @@ test("a hidden chat is triaged again once unhidden or overtaken by an imported m
   assert.ok(waiting().includes("missed"));
   const history = hub.store.listThreads({}).threads.find((item) => item.externalId === "history");
   assert.equal(hub.store.getThreadDecision(history!.id), null);
+
+  // The owner's mark covers the newest message, so importing an older one must not undo it.
+  const missed = hub.store.listThreads({}).threads.find((item) => item.externalId === "missed")!;
+  hub.store.ingestEvent(ask("missed", now + 1));
+  hub.submitDecisionFeedback(missed.id, { actualAction: "delegate_or_agent" });
+  hub.ingestEdgeBatch({ edgeId: "mac-studio", channels: [], mode: "backfill", events: [ask("missed", now - 500)] });
+  assert.equal(hub.store.getThreadDecision(missed.id)!.action, "delegate_or_agent");
 });
 
 test("the owner's reply clears unread whatever count the channel reports", (t) => {

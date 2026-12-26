@@ -230,8 +230,11 @@ export class CommsHub {
         actionSecret: this.config.auth.actionSecret,
         hubToken: this.config.auth.bearerToken,
       }),
-      onThreadUpdated: (thread) =>
-        this.broker.publish({ kind: "thread.updated", thread: this.retriageUnhidden(thread) }),
+      onThreadUpdated: (thread, action) =>
+        this.broker.publish({
+          kind: "thread.updated",
+          thread: action === "unmute_sender" ? this.retriageUnhidden(thread) : thread,
+        }),
     });
     this.media =
       opts.media ??
@@ -818,7 +821,8 @@ export class CommsHub {
     if (!patched) {
       throw new HubError(404, "thread_not_found", `Thread "${threadId}" not found`);
     }
-    const updated = this.retriageUnhidden(patched);
+    const lifted = patch.muted === false || patch.noiseKind === null || patch.snoozedUntil === null;
+    const updated = lifted ? this.retriageUnhidden(patched) : patched;
     this.broker.publish({ kind: "thread.updated", thread: updated });
     return updated;
   }
@@ -1594,9 +1598,10 @@ export class CommsHub {
   ingestEdgeBatch(batch: EdgeInboundBatch): { ingested: number } {
     this.authorizeEdgeBatch(batch);
     let healthEvents: AdapterHealth[] = [];
+    const touched = new Set<string>();
     const ingested = this.store.inTransaction(() => {
       healthEvents = this.upsertEdgeHealth(batch);
-      if (batch.mode === "backfill") return this.storeBackfillEvents(this.edgeBatchEvents(batch));
+      if (batch.mode === "backfill") return this.storeBackfillEvents(this.edgeBatchEvents(batch), touched);
       let count = 0;
       for (const ev of this.edgeBatchEvents(batch)) {
         const res = this.ingestInboundEvent(ev);
@@ -1605,6 +1610,7 @@ export class CommsHub {
       return count;
     });
     this.publishEdgeHealth(healthEvents);
+    this.retriageOvertaken(touched);
     return { ingested };
   }
 
@@ -1615,11 +1621,13 @@ export class CommsHub {
     this.publishEdgeHealth(healthEvents);
     const events = this.edgeBatchEvents(batch);
     let ingested = 0;
+    const touched = new Set<string>();
     for (let i = 0; i < events.length; i += EDGE_BACKFILL_CHUNK) {
       const chunk = events.slice(i, i + EDGE_BACKFILL_CHUNK);
-      ingested += this.store.inTransaction(() => this.storeBackfillEvents(chunk));
+      ingested += this.store.inTransaction(() => this.storeBackfillEvents(chunk, touched));
       if (i + EDGE_BACKFILL_CHUNK < events.length) await yieldToEventLoop();
     }
+    this.retriageOvertaken(touched);
     return { ingested };
   }
 
@@ -1677,16 +1685,14 @@ export class CommsHub {
     return (batch.events ?? []).filter(ev => !(skipImessage && ev.channel === "imessage"));
   }
 
-  private storeBackfillEvents(events: readonly InboundEvent[]): number {
+  private storeBackfillEvents(events: readonly InboundEvent[], touched: Set<string>): number {
     let count = 0;
-    const touched = new Set<string>();
     for (const ev of events) {
       const res = this.store.ingestEvent({ ...ev, cursor: null });
       if (res.kind === "noop") continue;
       count += 1;
       if (res.thread) touched.add(res.thread.id);
     }
-    this.retriageOvertaken(touched);
     return count;
   }
 

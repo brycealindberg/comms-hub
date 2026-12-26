@@ -190,6 +190,8 @@ test("mute_sender persists a sender mute; its undoDescriptor (unmute_sender) rev
   const restored = hub.store.getThread(thread.id)!;
   assert.equal(restored.muted, false);
   assert.equal(restored.noiseKind ?? null, null);
+  assert.equal(restored.needsReply, true, "the message sent while muted still needs a reply");
+  assert.notEqual(hub.store.getThreadDecision(thread.id)!.action, "archive_noise");
   assert.deepEqual(hub.store.listMutedSenders(), []);
 });
 

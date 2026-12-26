@@ -263,7 +263,7 @@ export class DecisionEngine {
 
     const overridden: ThreadDecision = {
       threadId,
-      evaluatedMessageId: latestMessageId,
+      evaluatedMessageId: this.store.getLatestMessageIdForThread(threadId) ?? latestMessageId,
       policyVersion: this.policyVersion,
       tier: "deterministic",
       action: req.actualAction,
