@@ -358,6 +358,7 @@ const OPERATIONS: readonly Operation[] = [
     params: [query("limit", int), query("before", str)],
   }],
   ["post", "/api/threads/{threadId}/read", "markThreadRead", "Threads", "Mark a thread as read", ref("MarkReadResponse"), {
+    description: "seenMessageId can show the sender that a person saw it. Agents and scripts must leave it out.",
     body: body(ref("MarkReadRequest"), false),
   }],
   ["post", "/api/threads/{threadId}/actions", "performThreadAction", "Threads", "Apply a mailbox action",

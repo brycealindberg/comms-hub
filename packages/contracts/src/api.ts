@@ -140,7 +140,7 @@ export interface UpdateThreadStateRequest {
 }
 
 export interface MarkReadRequest {
-  /** Set only when a person has this message on screen. Channels with `readReceipts` then tell the other side. */
+  /** The newest message from someone else that a person has on screen. Channels with `readReceipts` tell them. */
   readonly seenMessageId?: string;
 }
 
