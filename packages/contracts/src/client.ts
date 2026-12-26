@@ -7,6 +7,8 @@ import type {
   CreateWebhookRequest,
   CreateWebhookResponse,
   DecisionFeedbackRequest,
+  MarkReadRequest,
+  MarkReadResponse,
   DecisionFeedbackResponse,
   DecisionStatsResponse,
   DeleteWebhookResponse,
@@ -212,6 +214,14 @@ export class CommsHubClient {
   markRead(threadId: string, signal?: AbortSignal): Promise<{ thread: CommsThread }> {
     return this.requestJson("POST", `/threads/${encodeURIComponent(threadId)}/read`, {
       body: {},
+      signal,
+    });
+  }
+
+  /** Marks a thread read because a person looked at it, up to this message. The other side may see that. */
+  markSeen(threadId: string, seenMessageId: string, signal?: AbortSignal): Promise<MarkReadResponse> {
+    return this.requestJson("POST", `/threads/${encodeURIComponent(threadId)}/read`, {
+      body: { seenMessageId } satisfies MarkReadRequest,
       signal,
     });
   }

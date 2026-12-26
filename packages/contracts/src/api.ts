@@ -139,6 +139,16 @@ export interface UpdateThreadStateRequest {
   readonly clearManualOverride?: boolean;
 }
 
+export interface MarkReadRequest {
+  /** Set only when a person has this message on screen. Channels with `readReceipts` then tell the other side. */
+  readonly seenMessageId?: string;
+}
+
+export interface MarkReadResponse {
+  readonly thread: CommsThread;
+  readonly readReceiptSent?: boolean;
+}
+
 export interface UpsertContactRequest {
   readonly id?: string;
   readonly displayName: string;

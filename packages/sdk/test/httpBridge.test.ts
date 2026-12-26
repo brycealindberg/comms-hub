@@ -369,6 +369,39 @@ test("Matrix folds annotations and sends guarded reactions, replacements and red
   assert.ok(calls[3]!.path.includes("/redact/$msg/"));
 });
 
+test("Matrix sends a read receipt only where the channel, chat and send settings allow it", async () => {
+  const calls: { method?: string; path: string }[] = [];
+  let status = 200;
+  const jids = { "!direct:example": "1@s.whatsapp.net", "!group:example": "1@g.us", "!news:example": "1@newsletter" };
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const path = decodeURIComponent(new URL(String(input)).pathname);
+    if (path.endsWith("/whoami")) return Response.json({ user_id: "@self:example" });
+    if (path.endsWith("/sync")) return Response.json({ next_batch: "next", rooms: { join: Object.fromEntries(
+      Object.entries(jids).map(([room, id]) => [room, { state: { events: [
+        { type: "m.bridge", content: { protocol: { id: "whatsapp" }, channel: { id } } },
+      ] } }])) } });
+    if (path.endsWith("/messages")) return Response.json({ chunk: [] });
+    calls.push({ method: init?.method, path });
+    return Response.json({}, { status });
+  };
+  const sent = async (options: object) => {
+    const adapter = new MatrixAdapter("whatsapp", { homeserverUrl: "https://matrix.example", bot: "@bridge:example",
+      accessToken: fakeCredential(), managementRoom: "management", allowSends: true, readReceipts: true,
+      fetchImpl, ...options });
+    for await (const event of adapter.syncSince(null)) void event;
+    return Promise.all([...Object.keys(jids), "!unknown:example"].map(room => adapter.sendReadReceipt(room, "$msg")));
+  };
+  assert.deepEqual(await sent({ readReceipts: false, allowGroupSends: true }), [false, false, false, false]);
+  assert.deepEqual(await sent({ allowSends: false, allowGroupSends: true }), [false, false, false, false]);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(await sent({}), [true, false, false, false]);
+  assert.deepEqual(calls, [{ method: "POST",
+    path: "/_matrix/client/v3/rooms/!direct:example/receipt/m.read/$msg" }]);
+  assert.deepEqual(await sent({ allowGroupSends: true }), [true, true, false, false]);
+  status = 403;
+  assert.deepEqual(await sent({}), [false, false, false, false]);
+});
+
 test("Matrix sync delivers reactions, edits and redactions made on the phone", async () => {
   const room = "!room:example";
   const event = (type: string, id: string, sender: string, content: unknown, more = {}) =>

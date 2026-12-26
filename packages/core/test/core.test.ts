@@ -719,6 +719,8 @@ test("End-to-end HTTP + SSE via CommsHubClient + auth middleware (Bearer, Tailsc
     },
   });
   const { adapter, markedRead } = makeFakeCloudAdapter({ channel: "whatsapp" });
+  const receipts: string[] = [];
+  adapter.sendReadReceipt = async (room, message) => receipts.push(`${room} ${message}`) > 0;
   hub.registerAdapter(adapter);
   hub.upsertContact({
     displayName: "Jane Doe",
@@ -822,6 +824,22 @@ test("End-to-end HTTP + SSE via CommsHubClient + auth middleware (Bearer, Tailsc
     const readRes = await client.markRead(thread!.id);
     assert.equal(readRes.thread.unreadCount, 0);
     assert.deepEqual(markedRead, ["!e2e:wa"]);
+    assert.deepEqual(receipts, []);
+
+    const seen = msgs.messages[0]!.id;
+    assert.equal((await client.markSeen(thread!.id, seen)).readReceiptSent, true);
+    assert.deepEqual(receipts, ["!e2e:wa e2e_1"]);
+    const other = hub.ingestInboundEvent(makeInboundMsg({
+      threadExternalId: "!other:wa", msgExternalId: "mine", isFromMe: true, text: "From me",
+    }));
+    await assert.rejects(client.markSeen(other.thread!.id, seen),
+      (err: unknown) => err instanceof CommsHubApiError && err.status === 400);
+    const mine = (await client.getThreadMessages(other.thread!.id)).messages[0]!.id;
+    assert.equal((await client.markSeen(other.thread!.id, mine)).readReceiptSent, false);
+    assert.equal(receipts.length, 1);
+    adapter.sendReadReceipt = async () => { throw new Error("bridge offline"); };
+    const offline = await client.markSeen(thread!.id, seen);
+    assert.deepEqual([offline.readReceiptSent, offline.thread.unreadCount], [false, 0]);
 
     const patched = await client.updateThread(thread!.id, { muted: true });
     assert.equal(patched.thread.muted, true);
