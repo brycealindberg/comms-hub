@@ -31,6 +31,8 @@ export interface MatrixOptions {
   syncTimeoutMs?: number;
   /** Enable background Matrix `/sync` long-polling for near-instant message delivery. */
   realtime?: boolean;
+  /** Lets `sendReadReceipt` tell the other side what was seen. It still needs `allowSends`. */
+  readReceipts?: boolean;
 }
 
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -229,6 +231,7 @@ export class MatrixAdapter implements ChannelAdapter {
         reply: true, react: true, edit: true, delete: true, markRead: false,
         attachments: true, voiceNotes: true, subject: false, threads: true,
         realtime: !!opts.realtime, groupSend: !!opts.allowGroupSends,
+        ...(opts.readReceipts && { readReceipts: true }),
       },
     };
   }
@@ -678,6 +681,17 @@ export class MatrixAdapter implements ChannelAdapter {
     } finally {
       this.sending = false;
     }
+  }
+
+  async sendReadReceipt(id: string, eventId: string): Promise<boolean> {
+    const room = this.rooms.get(id);
+    if (!this.manifest.capabilities.readReceipts || !this.options.allowSends || !room ||
+        (this.describe(id, room).isGroup && !this.options.allowGroupSends) ||
+        /@(newsletter|broadcast)$/.test(room.jid ?? "")) return false;
+    const response = await this.fetchMatrix(
+      `/client/v3${roomPath(id)}/receipt/m.read/${encodeURIComponent(eventId)}`,
+      { method: "POST", contentType: "application/json", body: "{}" });
+    return response.ok;
   }
 
   private async sendEvent(room: string, path: string, content: Content) {

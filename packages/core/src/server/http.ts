@@ -20,6 +20,7 @@ import {
   type ChannelId,
   type DecisionAction,
   type DecisionFeedbackRequest,
+  type MarkReadRequest,
   type EdgeAckRequest,
   type EdgeContactsSyncRequest,
   type EdgeInboundBatch,
@@ -590,8 +591,12 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
     const threadReadMatch = path.match(/^\/api\/threads\/([^/]+)\/read$/);
     if (method === "POST" && threadReadMatch) {
       const threadId = decodeSegment(threadReadMatch[1]!);
-      const thread = await hub.markThreadRead(threadId);
-      sendJson(res, 200, { thread });
+      const seenMessageId = (await readJsonBody<MarkReadRequest | null>(req, maxJsonBytes))?.seenMessageId;
+      if (seenMessageId !== undefined && typeof seenMessageId !== "string") {
+        throw new HubError(400, "invalid_request", "seenMessageId must be a string");
+      }
+      sendJson(res, 200, seenMessageId === undefined
+        ? { thread: await hub.markThreadRead(threadId) } : await hub.markThreadSeen(threadId, seenMessageId));
       return;
     }
 

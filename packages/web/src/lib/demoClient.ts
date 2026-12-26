@@ -35,6 +35,7 @@ import {
   type ListThreadsQuery,
   type ListThreadsResponse,
   type ListWebhooksResponse,
+  type MarkReadResponse,
   type OpenApiDocument,
   type OrganizeResponse,
   type OutboundWebhook,
@@ -879,6 +880,10 @@ export class DemoCommsHubClient implements CommsHubClientLike {
 
   async markRead(threadId: string, signal?: AbortSignal): Promise<{ thread: CommsThread }> {
     return this.updateThread(threadId, { unreadCount: 0 }, signal);
+  }
+
+  async markSeen(threadId: string, _seenMessageId: string, signal?: AbortSignal): Promise<MarkReadResponse> {
+    return { ...(await this.markRead(threadId, signal)), readReceiptSent: false };
   }
 
   async listProfiles(signal?: AbortSignal): Promise<ListProfilesResponse> {
