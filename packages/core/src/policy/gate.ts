@@ -307,25 +307,10 @@ export class PolicyGate {
     nowMs: number,
   ): void {
     const { thread } = input;
-    const address = this.store.newChatAddress(thread.id);
-    if (!address) {
-      if (!input.newChatTo) return;
-      findings.push(approvals.raceOk ? {
-        stage: "first_message",
-        severity: "advisory",
-        code: "chat_started_waived",
-        message: "The chat has started since this first message was written (waived via raceOk)",
-      } : {
-        stage: "first_message",
-        severity: "confirm_required",
-        code: "chat_started",
-        confirmation: "raceOk",
-        message: "The chat has started since this first message was written; read it, then set raceOk",
-      });
-      return;
-    }
+    const opening = this.store.newChatAddress(thread.id);
+    const address = input.newChatTo ?? opening;
+    if (!address) return;
 
-    this.checkFirstMessageLimit(thread, findings, nowMs);
     const details = { address, channel: thread.channel, accountId: thread.accountId };
     findings.push(approvals.newChatTo?.trim() === address ? {
       stage: "first_message",
@@ -342,6 +327,23 @@ export class PolicyGate {
       details,
     });
 
+    if (!opening) {
+      findings.push(approvals.raceOk ? {
+        stage: "first_message",
+        severity: "advisory",
+        code: "chat_started_waived",
+        message: "The chat has started since this first message was written (waived via raceOk)",
+      } : {
+        stage: "first_message",
+        severity: "confirm_required",
+        code: "chat_started",
+        confirmation: "raceOk",
+        message: "The chat has started since this first message was written; read it, then set raceOk",
+      });
+      return;
+    }
+
+    this.checkFirstMessageLimit(thread, findings, nowMs);
     const prior = this.store.findStartedSend(thread.id, input.draftId ?? null);
     if (!prior) return;
     findings.push(approvals.resendOk ? {

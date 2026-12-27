@@ -52,6 +52,11 @@ function toPattern(raw: RegExp | string | undefined): RegExp | null {
   return typeof raw === "string" ? new RegExp(raw) : new RegExp(raw.source, raw.flags.replace(/[gy]/g, ""));
 }
 
+interface BridgedProfile {
+  "com.beeper.bridge.remote_id"?: unknown;
+  "com.beeper.bridge.identifiers"?: unknown;
+}
+
 interface Content {
   name?: string;
   displayname?: string;
@@ -782,9 +787,9 @@ export class MatrixAdapter implements ChannelAdapter {
       if (replies.some(e => e.sender !== bot)) return { error: "The bridge was busy with another command. Try again" };
       for (const { content } of replies) {
         const text = content.formatted_body ?? content.body ?? "";
-        const link = /matrix\.to\/#\/([^\s"'<>()?]+)/.exec(text.replaceAll("\\", ""))?.[1];
-        const id = link && decodeURIComponent(link);
-        if (id?.startsWith("!")) return await this.checkStartedChat(id, number);
+        const links = text.replaceAll("\\", "").matchAll(/matrix\.to\/#\/([^\s"'<>()?]+)/g);
+        const id = [...links].map(link => decodeURIComponent(link[1]!)).find(target => target.startsWith("!"));
+        if (id) return await this.checkStartedChat(id, number);
         if (/not on whatsapp|not found/i.test(text)) return { error: "This number is not on WhatsApp" };
         if (/failed|not logged in|invalid/i.test(text)) return { error: "The bridge could not start this chat" };
       }
@@ -798,8 +803,22 @@ export class MatrixAdapter implements ChannelAdapter {
     // The next sync must still see a room it has not reported as new.
     if (!known) this.rooms.delete(id);
     const [user, server] = room?.jid?.split("@") ?? [];
-    const matches = server === "lid" || (server === "s.whatsapp.net" && user === number);
-    return room && matches ? { id } : { error: "The bridge opened a different chat" };
+    if (user && server === "lid") {
+      return await this.isNumberOfLid(user, number) ? { id } :
+        { error: "WhatsApp did not confirm this number. Start this chat in WhatsApp first" };
+    }
+    return server === "s.whatsapp.net" && user === number ? { id } : { error: "The bridge opened a different chat" };
+  }
+
+  /** Whether the bridge itself says that this hidden WhatsApp id belongs to the number. */
+  private async isNumberOfLid(lid: string, number: string): Promise<boolean> {
+    // WARNING: Only the bridge can write the profile of an id in its own namespace. Trust no other member's profile.
+    const { bot = "" } = this.options;
+    const contact = `@whatsapp_lid-${lid}${bot.slice(bot.indexOf(":"))}`;
+    const profile = await this.request<BridgedProfile>("/profile/" + encodeURIComponent(contact)).catch(() => null);
+    const identifiers = profile?.["com.beeper.bridge.identifiers"];
+    return profile?.["com.beeper.bridge.remote_id"] === "lid-" + lid &&
+      Array.isArray(identifiers) && identifiers.includes("tel:+" + number);
   }
 
   async send(req: AdapterSendRequest): Promise<AdapterSendResult> {

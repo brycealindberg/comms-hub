@@ -43,6 +43,17 @@ Sends stay off until `allowSends` is `true`, and group sends need `allowGroupSen
 
 The hub keeps rooms whose `m.bridge` state names `protocolId`, which defaults to the channel id. User ids that match `botPattern` are left out of the participant list. Sends need the bridge bot in the management room and a bridge delivery receipt, the same as WhatsApp over Matrix.
 
+### New WhatsApp chats over Matrix
+
+The hub opens a new WhatsApp chat with the bridge's `start-chat` command. Since v26.08 the bridge names direct chats by a hidden id (`@lid`), not by the phone number. The hub sends only if the bridge says which number that id has, in the contact's Matrix profile: `tel:+<number>` in `com.beeper.bridge.identifiers`. Otherwise it refuses with "WhatsApp did not confirm this number" and sends nothing.
+
+The bridge leaves this out by default. To allow new chats, set both in its config, on a homeserver that supports custom profile fields:
+
+- `phone_numbers_in_profile: true` under `bridge`
+- `ghost_extra_profile_info: true` under `matrix`
+
+Anyone who can read profiles on that homeserver can then see these phone numbers. Keep the bridge's default `username_template`.
+
 ## HTTP bridge contract
 
 ```json

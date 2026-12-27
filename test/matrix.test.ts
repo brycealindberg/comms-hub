@@ -159,7 +159,7 @@ test("bootstrap config keeps shim and default Mac edge separate from Matrix and 
   assert.equal(build({ imessage: { enabled: true, backend: "imessage-rs" } })[0]?.manifest.hostAffinity, "cloud");
 });
 
-function startChatFixture(answer: string, bridgedTo: string, opts: { intruder?: boolean } = {}) {
+function startChatFixture(answer: string, bridgedTo: string, opts: { intruder?: boolean; profile?: object } = {}) {
   const { opts: base, state } = fixture("whatsapp");
   const room = "!new:example";
   const writes: [string, string][] = [];
@@ -182,6 +182,10 @@ function startChatFixture(answer: string, bridgedTo: string, opts: { intruder?: 
     if (path === `/rooms/${room}/state`) {
       return Response.json([{ type: "m.bridge", content: { protocol: { id: "whatsapp" }, channel: { id: bridgedTo } } }]);
     }
+    if (path.startsWith("/profile/")) {
+      return path === "/profile/@whatsapp_lid-77:example" && opts.profile ? Response.json(opts.profile) :
+        Response.json({ errcode: "M_NOT_FOUND" }, { status: 404 });
+    }
     if (path === `/rooms/${room}/messages`) {
       return Response.json({ chunk: [{ type: "com.beeper.message_send_status", sender: bot, content: {
         status: "SUCCESS", "m.relates_to": { event_id: "$sent" },
@@ -196,11 +200,14 @@ const firstMessage = () => ({
   accountId: "default", externalThreadId: "15550100001@s.whatsapp.net", clientRequestId: randomUUID(), text: "Hi Ada",
   isGroup: false,
 });
-const created = "Created chat with Ada: [Ada](https://matrix.to/#/%21new%3Aexample?via=example)";
+const created = "Created chat with `lid-77` / [Ada](https://matrix.to/#/@whatsapp\\_lid-77:example): " +
+  "[Ada](https://matrix.to/#/%21new%3Aexample?via=example)";
+const profileOf = (number: string, lid = "lid-77") =>
+  ({ displayname: "Ada", "com.beeper.bridge.remote_id": lid, "com.beeper.bridge.identifiers": ["tel:" + number] });
 
 test("Matrix WhatsApp opens a chat through the bridge and sends the first message into the room it names", async () => {
   for (const bridgedTo of ["15550100001@s.whatsapp.net", "77@lid"]) {
-    const { room, writes, options } = startChatFixture(created, bridgedTo);
+    const { room, writes, options } = startChatFixture(created, bridgedTo, { profile: profileOf("+15550100001") });
     const adapter = new WhatsAppMatrixAdapter(options);
     await collect(adapter.syncSince(null));
     assert.deepEqual(await adapter.send(firstMessage()),
@@ -216,6 +223,11 @@ test("Matrix WhatsApp sends nothing when the bridge refuses, answers someone els
     [created, "15550100002@s.whatsapp.net", {}, /different chat/],
     [created, "123@g.us", {}, /different chat/],
     [created, number, { intruder: true }, /another command/],
+    [created, "77@lid", {}, /did not confirm this number/],
+    [created, "77@lid", { profile: { displayname: "+15550100001" } }, /did not confirm this number/],
+    [created, "77@lid", { profile: profileOf("+15550100001", "lid-78") }, /did not confirm this number/],
+    // The late answer to an earlier start-chat for someone else.
+    [created, "77@lid", { profile: profileOf("+15550100009") }, /did not confirm this number/],
   ] as const) {
     const { writes, options } = startChatFixture(answer, bridgedTo, opts);
     const adapter = new WhatsAppMatrixAdapter(options);

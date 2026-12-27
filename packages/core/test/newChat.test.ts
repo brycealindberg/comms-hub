@@ -221,6 +221,20 @@ test("a blocked person, channel or account creates and sends nothing", async (t)
   assert.equal(sent.length, 1);
 });
 
+test("a first message that waits for the Mac keeps counting until it leaves", async (t) => {
+  const { hub, confirm, clock } = await setup(t, { policy: { firstMessagesPerDay: 1 } });
+  await confirm(await hub.prepareNewChat({ channel: "imessage", address: ADA, text: "Hi" }));
+  clock.now += 25 * 3_600_000;
+  hub.ingestEdgeBatch({ edgeId: "mac-1", channels: [{ ...MAC, lastSyncAt: clock.now }], events: [] });
+  const reason = () => hub.newChatOptions({ address: BEA }).options.find((o) => o.channel === "imessage")?.reason;
+  assert.match(reason() ?? "", /limit 1/);
+  const [item] = hub.pullEdgeOutbox({ edgeId: "mac-1", channels: ["imessage"] }).items;
+  hub.ackEdgeOutbox({ edgeId: "mac-1", draftId: item!.draftId, outcome: "sent", externalMessageId: "im-1" });
+  clock.now += 25 * 3_600_000;
+  hub.ingestEdgeBatch({ edgeId: "mac-1", channels: [{ ...MAC, lastSyncAt: clock.now }], events: [] });
+  assert.equal(reason(), null);
+});
+
 test("the chat the provider reports joins the prepared one, whatever it says first", async (t) => {
   const cases: Record<string, { result: AdapterSendResult; report: InboundEvent; messages: number }> = {
     "id in the send result": {
@@ -290,10 +304,13 @@ test("a crash between send and record does not send twice, and the reported chat
 });
 
 test("a first message is not sent into a chat that started while it was being written", async (t) => {
-  const { hub, confirm, sent } = await setup(t);
+  const { hub, confirm, sent } = await setup(t, { policy: { mode: "report" } });
   const draft = await hub.prepareNewChat({ channel: "whatsapp", address: ADA, text: "Hi Ada" });
   hub.ingestInboundEvent(message("whatsapp", ADA, { room: "!ada", text: "Hi, I wrote first" }));
   await assert.rejects(confirm(draft), failsWith("gate_denied", "raceOk"));
+  for (const newChatTo of [undefined, BEA]) {
+    await assert.rejects(confirm(draft, { raceOk: true, newChatTo }), failsWith("gate_denied", "newChatTo"));
+  }
   assert.equal(sent.length, 0);
   await confirm(draft, { raceOk: true });
   assert.equal(sent[0]?.externalThreadId, "!ada");

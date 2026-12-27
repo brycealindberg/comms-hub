@@ -1594,11 +1594,12 @@ export class SqliteStore {
     `).run(now, threadId);
   }
 
+  /** A queued message counts however old it is: it still leaves when its worker comes back. */
   countFirstMessages(channel: ChannelId, accountId: string, sinceTs: number): number {
     const row = this.db.prepare(`
       SELECT COUNT(*) AS count FROM outbox
-      WHERE channel = ? AND account_id = ? AND updated_at >= ?
-        AND state IN ('queued', 'dispatching', 'sent', 'uncertain')
+      WHERE channel = ? AND account_id = ?
+        AND (state = 'queued' OR (updated_at >= ? AND state IN ('dispatching', 'sent', 'uncertain')))
         AND json_extract(options_json, '$.newChatTo') IS NOT NULL
     `).get(channel, accountId, sinceTs) as SqlRow;
     return Number(row.count);

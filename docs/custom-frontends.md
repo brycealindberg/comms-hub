@@ -80,7 +80,7 @@ export function CustomInbox() {
 
 1. `client.listNewChatOptions({ contactId })`, or `{ address }` for one the person typed. It lists every enabled channel with the sending account and address, or a plain `reason` when `available` is false.
 2. `client.prepareNewChat({ channel, contactId, address, accountId, text, subject })`. A new email needs a `subject`. If a one-to-one chat with that address exists, the draft goes there and `newChat` is false.
-3. Show the person the exact `address` and text. Send with `client.sendMessage` as for a reply, plus `confirmations.newChatTo` set to that address when `newChat` is true. The hub refuses a first message without it, also when the policy mode is `report`.
+3. Show the person the exact `address` and text. Send with `client.sendMessage` as for a reply, plus `confirmations.newChatTo` set to that address when `newChat` is true. The hub refuses a first message without it, also when the policy mode is `report`. If the chat started in the meantime, it also needs `raceOk`: show the new messages first.
 
 `policy.firstMessagesPerDay` limits new chats per account in 24 hours. It defaults to 10. Use the `threadId` you get back: it stays valid when the channel reports the chat under its own id.
 
