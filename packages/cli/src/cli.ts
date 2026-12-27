@@ -654,6 +654,8 @@ export function formatEventLine(ev: CommsHubEvent): string {
       return `${prefix} thread=${ev.threadId} action=${ev.decision.action} p=${ev.decision.priority} (${ev.decision.tier})`;
     case "outbox.updated":
       return `${prefix} draft=${ev.outbox.draftId} state=${ev.outbox.state} channel=${ev.outbox.channel}`;
+    case "draft.prepared":
+      return `${prefix} [${getChannelMeta(ev.thread.channel).shortLabel}] ${ev.thread.title} (${ev.thread.id}) draft=${ev.outbox.draftId}`;
     case "channel.health":
       return `${prefix} ${ev.health.channel} status=${ev.health.status} queue=${ev.health.queueDepth}`;
   }

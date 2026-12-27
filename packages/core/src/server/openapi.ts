@@ -89,7 +89,9 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     draftId: str, clientRequestId: nullable("string"), threadId: str, channel: str, targetHost: str,
     state: oneOf(["prepared", "queued", "dispatching", "sent", "uncertain", "failed_before_send", "denied"]),
     text: str, textHash: str, externalMessageId: nullable("string"), error: nullable("string"),
-    createdAt: epochMs, updatedAt: epochMs,
+    createdAt: epochMs, updatedAt: epochMs, "kind?": oneOf(["text", "voice"]), "subject?": nullable("string"),
+    "cc?": list(str), "attachmentIds?": list(str), "replyMode?": oneOf(["reply", "reply_all", "forward_draft"]),
+    "source?": nullable("string"), "verdict?": ref("GateVerdict"), "expiresAt?": epochMs,
   }),
   ThreadMessages: obj({
     thread: ref("Thread"), messages: list(ref("Message")), pendingOutbox: list(ref("OutboxRecord")),
@@ -274,7 +276,7 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     seq: int, ts: epochMs,
     kind: oneOf([
       "hello", "heartbeat", "message.created", "message.updated", "thread.updated", "outbox.updated",
-      "channel.health", "decision.updated",
+      "channel.health", "decision.updated", "draft.prepared",
     ]),
   }),
   JsonRpcMessage: obj({
