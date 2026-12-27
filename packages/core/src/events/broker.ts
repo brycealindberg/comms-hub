@@ -8,6 +8,7 @@ export type PublishableHubEvent =
   | Omit<Extract<CommsHubEvent, { kind: "thread.updated" }>, "seq" | "ts">
   | Omit<Extract<CommsHubEvent, { kind: "decision.updated" }>, "seq" | "ts">
   | Omit<Extract<CommsHubEvent, { kind: "outbox.updated" }>, "seq" | "ts">
+  | Omit<Extract<CommsHubEvent, { kind: "draft.prepared" }>, "seq" | "ts">
   | Omit<Extract<CommsHubEvent, { kind: "channel.health" }>, "seq" | "ts">;
 
 export type EventListener = (event: CommsHubEvent) => void;

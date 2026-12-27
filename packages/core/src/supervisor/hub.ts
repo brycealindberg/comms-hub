@@ -138,6 +138,14 @@ function toPublicOutbox(rec: InternalOutboxRecord): OutboxRecord {
     error: rec.error,
     createdAt: rec.createdAt,
     updatedAt: rec.updatedAt,
+    kind: rec.kind,
+    subject: rec.subject,
+    cc: rec.cc,
+    attachmentIds: rec.attachmentIds,
+    ...(rec.replyMode && { replyMode: rec.replyMode }),
+    source: rec.source,
+    verdict: rec.verdict,
+    expiresAt: rec.expiresAt,
   };
 }
 
@@ -1241,7 +1249,7 @@ export class CommsHub {
     const styleFindings = verdict.findings.flatMap(f => f.stage === "draft_style" && f.details?.style
       ? [f.details.style as StyleFinding] : []);
 
-    this.store.insertOutbox({
+    const outbox = this.store.insertOutbox({
       draftId,
       threadId: thread.id,
       channel: thread.channel,
@@ -1266,6 +1274,9 @@ export class CommsHub {
       expiresAt,
       now,
     });
+    if (outbox.state === "prepared") {
+      this.broker.publish({ kind: "draft.prepared", thread, outbox: toPublicOutbox(outbox) });
+    }
 
     return {
       draftId,

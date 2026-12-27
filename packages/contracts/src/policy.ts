@@ -130,6 +130,15 @@ export interface OutboxRecord {
   readonly error: string | null;
   readonly createdAt: number;
   readonly updatedAt: number;
+  /** The rest of what would go out, so a client can show all of a draft before it approves one. */
+  readonly kind?: "text" | "voice";
+  readonly subject?: string | null;
+  readonly cc?: readonly string[];
+  readonly attachmentIds?: readonly string[];
+  readonly replyMode?: ReplyMode;
+  readonly source?: string | null;
+  readonly verdict?: GateVerdict;
+  readonly expiresAt?: number;
 }
 
 export interface SendMessageResponse {

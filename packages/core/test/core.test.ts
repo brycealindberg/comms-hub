@@ -430,6 +430,44 @@ test("PolicyGate: kill switch, DNC, VIP hold, quiet hours, race guard, dev guard
   assert.equal(sent.deduplicated, false);
 });
 
+test("a prepared draft is announced with all that would go out, and a blocked one is not", async () => {
+  const hub = createMemoryHub({
+    config: { channels: { gmail: { enabled: true, allowSends: true } } },
+  });
+  const thread = hub.ingestInboundEvent(makeInboundMsg({ channel: "gmail" })).thread!;
+  const events: CommsHubEvent[] = [];
+  hub.broker.subscribe(undefined, (event) => events.push(event));
+
+  const prepared = await hub.prepareMessage({
+    threadId: thread.id,
+    text: "Tuesday works for me",
+    subject: "Re: Tuesday",
+    cc: ["copied@example.test"],
+    source: "mcp",
+  });
+  const [announced] = events.filter((event) => event.kind === "draft.prepared");
+  assert.ok(announced);
+  assert.equal(announced.thread.id, thread.id);
+  assert.deepEqual(announced.outbox, hub.getThreadMessages(thread.id).pendingOutbox[0]);
+  assert.equal(announced.outbox.draftId, prepared.draftId);
+  assert.equal(announced.outbox.source, "mcp");
+  assert.equal(announced.outbox.subject, "Re: Tuesday");
+  assert.deepEqual(announced.outbox.cc, ["copied@example.test"]);
+  assert.deepEqual(announced.outbox.attachmentIds, []);
+  assert.deepEqual(announced.outbox.verdict, prepared.verdict);
+  assert.ok(!("accountId" in announced.outbox) && !("options" in announced.outbox));
+
+  events.length = 0;
+  hub.upsertContact({
+    displayName: "Do Not Contact",
+    doNotContact: true,
+    identities: [{ channel: "gmail", handle: thread.participantHandles[0]! }],
+  });
+  const blocked = await hub.prepareMessage({ threadId: thread.id, text: "Hello" });
+  assert.equal(blocked.verdict.hardBlocked, true);
+  assert.deepEqual(events.filter((event) => event.kind === "draft.prepared"), []);
+});
+
 test("PolicyGate: money lock, exact textHash mismatch, duplicate send (24h & 10m short), UUID idempotency, fail-closed error", async () => {
   let fakeNow = 1_700_000_000_000;
   let shouldThrowExtra = false;
