@@ -292,6 +292,13 @@ export type CommsHubEvent =
   | {
       readonly seq: number;
       readonly ts: number;
+      readonly kind: "draft.prepared";
+      readonly thread: CommsThread;
+      readonly outbox: OutboxRecord;
+    }
+  | {
+      readonly seq: number;
+      readonly ts: number;
       readonly kind: "channel.health";
       readonly health: AdapterHealth;
     }

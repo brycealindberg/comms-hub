@@ -3020,7 +3020,8 @@ export class SqliteStore {
     };
   }
 
-  private mapPublicOutbox(row: SqlRow): OutboxRecord {
+  private mapPublicOutbox(row: SqlRow) {
+    const { replyMode } = safeJsonParse<DraftOptions>(row.options_json, {});
     return {
       draftId: String(row.draft_id),
       clientRequestId: row.client_request_id ? String(row.client_request_id) : null,
@@ -3034,7 +3035,22 @@ export class SqliteStore {
       error: row.error ? String(row.error) : null,
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
-    };
+      kind: Number(row.voice_note) === 1 ? "voice" : "text",
+      subject: row.subject ? String(row.subject) : null,
+      cc: safeJsonParse<string[]>(row.cc_json, []),
+      attachmentIds: safeJsonParse<string[]>(row.attachment_ids_json, []),
+      ...(replyMode && { replyMode }),
+      source: row.source ? String(row.source) : null,
+      verdict: safeJsonParse<GateVerdict>(row.verdict_json, {
+        mode: "enforce",
+        allow: false,
+        wouldAllow: false,
+        hardBlocked: true,
+        requiredConfirmations: [],
+        findings: [],
+      }),
+      expiresAt: Number(row.expires_at),
+    } satisfies OutboxRecord;
   }
 
   // WARNING: This arrival sequence assumes in-place upserts and soft deletion, including late arrivals.
@@ -3051,27 +3067,14 @@ export class SqliteStore {
       externalThreadId: String(row.external_thread_id),
       isGroup: Number(row.is_group) === 1,
       dupKey: String(row.dup_key),
-      subject: row.subject ? String(row.subject) : null,
-      cc: safeJsonParse<string[]>(row.cc_json, []),
       replyToId: row.reply_to_id ? String(row.reply_to_id) : null,
       replyToExternalId: row.reply_to_external_id ? String(row.reply_to_external_id) : null,
-      attachmentIds: safeJsonParse<string[]>(row.attachment_ids_json, []),
       sinceMessageId: row.since_message_id ? String(row.since_message_id) : null,
       voiceNote: Number(row.voice_note) === 1,
-      source: row.source ? String(row.source) : null,
-      verdict: safeJsonParse<GateVerdict>(row.verdict_json, {
-        mode: "enforce",
-        allow: false,
-        wouldAllow: false,
-        hardBlocked: true,
-        requiredConfirmations: [],
-        findings: [],
-      }),
-      expiresAt: Number(row.expires_at),
     };
   }
 
-  insertOutbox(input: InsertOutboxInput): OutboxRecord {
+  insertOutbox(input: InsertOutboxInput): InternalOutboxRecord {
     const now = input.now ?? Date.now();
     this.db
       .prepare(
