@@ -50,7 +50,9 @@ export interface ImsgMessage {
   readonly attributed_body_base64?: string | null;
   readonly attachments?: readonly ImsgAttachment[];
   readonly reactions?: readonly ImsgReaction[];
+  /** Messages fills this on nearly every message with the one before it. A reply has `thread_originator_guid`. */
   readonly reply_to_guid?: string | null;
+  readonly thread_originator_guid?: string | null;
   readonly reply_to_text?: string | null;
   readonly is_deleted?: boolean;
   readonly service?: string | null;
