@@ -158,3 +158,76 @@ test("bootstrap config keeps shim and default Mac edge separate from Matrix and 
   assert.ok(build({ whatsapp: { enabled: true, mode: "matrix" } })[0] instanceof WhatsAppMatrixAdapter);
   assert.equal(build({ imessage: { enabled: true, backend: "imessage-rs" } })[0]?.manifest.hostAffinity, "cloud");
 });
+
+function startChatFixture(answer: string, bridgedTo: string, opts: { intruder?: boolean } = {}) {
+  const { opts: base, state } = fixture("whatsapp");
+  const room = "!new:example";
+  const writes: [string, string][] = [];
+  const reply = (id: string, sender: string, body: string) =>
+    ({ type: "m.room.message", event_id: id, sender, origin_server_ts: initial, content: { msgtype: "m.notice", body } });
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const path = decodeURIComponent(new URL(String(input)).pathname.replace("/_matrix/client/v3", ""));
+    if (path.includes("/send/m.room.message/")) {
+      const target = path.split("/")[2]!;
+      writes.push([target, (JSON.parse(String(init?.body)) as { body: string }).body]);
+      return Response.json({ event_id: target === managementRoom ? "$command" : "$sent" });
+    }
+    if (path === `/rooms/${managementRoom}/messages`) {
+      return Response.json({ chunk: [
+        reply("$answer", bot, answer), ...(opts.intruder ? [reply("$other", me, "start-chat +15550100009")] : []),
+        { event_id: "$command", type: "m.room.message", sender: me, content: {} },
+        reply("$older", bot, "Created chat with Bea: [Bea](https://matrix.to/#/!older:example)"),
+      ] });
+    }
+    if (path === `/rooms/${room}/state`) {
+      return Response.json([{ type: "m.bridge", content: { protocol: { id: "whatsapp" }, channel: { id: bridgedTo } } }]);
+    }
+    if (path === `/rooms/${room}/messages`) {
+      return Response.json({ chunk: [{ type: "com.beeper.message_send_status", sender: bot, content: {
+        status: "SUCCESS", "m.relates_to": { event_id: "$sent" },
+      } }] });
+    }
+    return base.fetchImpl(input, init);
+  };
+  return { room, writes, state, options: { ...base, fetchImpl } };
+}
+
+const firstMessage = () => ({
+  accountId: "default", externalThreadId: "15550100001@s.whatsapp.net", clientRequestId: randomUUID(), text: "Hi Ada",
+  isGroup: false,
+});
+const created = "Created chat with Ada: [Ada](https://matrix.to/#/%21new%3Aexample?via=example)";
+
+test("Matrix WhatsApp opens a chat through the bridge and sends the first message into the room it names", async () => {
+  for (const bridgedTo of ["15550100001@s.whatsapp.net", "77@lid"]) {
+    const { room, writes, options } = startChatFixture(created, bridgedTo);
+    const adapter = new WhatsAppMatrixAdapter(options);
+    await collect(adapter.syncSince(null));
+    assert.deepEqual(await adapter.send(firstMessage()),
+      { outcome: "sent", externalMessageId: "$sent", externalThreadId: room });
+    assert.deepEqual(writes, [[managementRoom, "start-chat +15550100001"], [room, "Hi Ada"]]);
+  }
+});
+
+test("Matrix WhatsApp sends nothing when the bridge refuses, answers someone else or opens another chat", async () => {
+  const number = "15550100001@s.whatsapp.net";
+  for (const [answer, bridgedTo, opts, error] of [
+    ["Failed to resolve identifier: the server said +15550100001 is not on WhatsApp", number, {}, /not on WhatsApp/],
+    [created, "15550100002@s.whatsapp.net", {}, /different chat/],
+    [created, "123@g.us", {}, /different chat/],
+    [created, number, { intruder: true }, /another command/],
+  ] as const) {
+    const { writes, options } = startChatFixture(answer, bridgedTo, opts);
+    const adapter = new WhatsAppMatrixAdapter(options);
+    await collect(adapter.syncSince(null));
+    const result = await adapter.send(firstMessage());
+    assert.equal(result.outcome, "failed_before_send");
+    assert.match(result.error ?? "", error);
+    assert.deepEqual(writes, [[managementRoom, "start-chat +15550100001"]]);
+  }
+  const { writes, options } = startChatFixture(created, number);
+  const locked = new WhatsAppMatrixAdapter({ ...options, allowSends: false });
+  await collect(locked.syncSince(null));
+  assert.equal((await locked.send(firstMessage())).outcome, "failed_before_send");
+  assert.equal(writes.length, 0);
+});

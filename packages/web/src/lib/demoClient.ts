@@ -75,7 +75,9 @@ import {
 } from "@comms-hub/contracts";
 
 /** The public surface of `CommsHubClient`, so a demo or a real client can be swapped in. */
-export type CommsHubClientLike = { [K in keyof CommsHubClient]: CommsHubClient[K] };
+export type CommsHubClientLike = {
+  [K in Exclude<keyof CommsHubClient, "listNewChatOptions" | "prepareNewChat" | "getContactLatestThread">]: CommsHubClient[K]
+};
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -1689,6 +1691,8 @@ function confirmed(kind: RequiredConfirmation, req: SendMessageRequest): boolean
       return typeof c.overrideReason === "string" && c.overrideReason.trim().length > 0;
     case "typedYes":
       return c.typedYes?.trim().toLowerCase() === "yes";
+    case "newChatTo":
+      return false;
   }
 }
 

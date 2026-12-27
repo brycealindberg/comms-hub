@@ -66,7 +66,7 @@ The bridge serves JSON on these routes:
 | `GET /health` | `{ "status"?: "connected" \| "degraded" \| ..., "lastError"?: string, "details"?: {} }` |
 | `GET /events?since=<cursor>` | `{ "events": InboundEvent[], "cursor"?: string }` or a bare `InboundEvent[]`. The cursor is left out on the first poll. |
 | `GET /threads/:id/messages?limit=&before=&accountId=` | A `msgschema/2` `FullReadEnvelope` |
-| `POST /send` | Body: the `AdapterSendRequest`, with `Idempotency-Key: <clientRequestId>`. Reply: `{ "outcome": "sent" \| "uncertain" \| "failed_before_send", "externalMessageId"?, "ts"?, "error"? }` |
+| `POST /send` | Body: the `AdapterSendRequest`, with `Idempotency-Key: <clientRequestId>`. Reply: `{ "outcome": "sent" \| "uncertain" \| "failed_before_send", "externalMessageId"?, "externalThreadId"?, "ts"?, "error"? }` |
 | `POST /threads/:id/read` | Any 2xx. Called only when `capabilities.markRead` is true. |
 | `POST /threads/:id/actions` | `{ "ok": boolean, "externalDraftId"?, "applied"? }` |
 
@@ -75,6 +75,12 @@ Events can leave out `channel`, because the hub fills it in. Events for another 
 A later edit or reaction can be sent as its own `message.edited` event (`externalThreadId`, `externalMessageId`, `text`, `ts`) or `message.reaction` event (`externalThreadId`, `externalMessageId`, `reaction` with `key` and `sender`, and `removed` to take it back). If a channel does this, set `partial: true` on `message.upserted`, so a repeated message keeps the edits and reactions already stored.
 
 Outcomes: a 4xx response becomes `failed_before_send`. A 5xx response, a timeout or an invalid reply becomes `uncertain`, so the hub never retries a send that may have been delivered. The bridge must treat a repeated `clientRequestId` as the same send.
+
+### Starting new chats
+
+Set `capabilities.startChats` to `true` only if `POST /send` can open a chat. `externalThreadId` is then the address: `+` and digits, or an email. Name the sending account in the `GET /health` details, as `accountId` or as `accounts: [{ "accountId", "email"?, "status"? }]`. Without it the hub refuses new chats.
+
+Return the channel's own id for the new chat as `externalThreadId`. If the bridge cannot, the hub joins the two when an event reports a one-to-one chat with that address in `thread.participantHandles`, or with the `externalMessageId` that the send returned.
 
 ## Push webhooks
 

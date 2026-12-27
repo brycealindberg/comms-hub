@@ -87,6 +87,10 @@ export interface ContactsResponse {
   readonly contacts: readonly CommsContact[];
 }
 
+export interface ContactLatestThreadResponse {
+  readonly thread: CommsThread | null;
+}
+
 export interface ReactMessageRequest { readonly emoji: string; readonly remove?: boolean }
 export interface ReactMessageResponse { readonly ok: boolean; readonly message: CommsMessage }
 export interface EditMessageRequest { readonly text: string }

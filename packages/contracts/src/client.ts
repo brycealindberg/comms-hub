@@ -3,6 +3,7 @@ import type {
   DeleteMessageResponse, SyncNowRequest, SyncNowResponse,
   AttachmentUploadRequest, AttachmentUploadResponse,
   CommsHubEvent,
+  ContactLatestThreadResponse,
   ContactsResponse,
   CreateWebhookRequest,
   CreateWebhookResponse,
@@ -48,8 +49,12 @@ import type {
 } from "./api.ts";
 import type { CommsThread } from "./msgschema.ts";
 import type {
+  NewChatOptionsResponse,
+  NewChatTarget,
   PrepareMessageRequest,
   PrepareMessageResponse,
+  PrepareNewChatRequest,
+  PrepareNewChatResponse,
   SendMessageRequest,
   SendMessageResponse,
 } from "./policy.ts";
@@ -267,6 +272,16 @@ export class CommsHubClient {
     return this.requestJson("POST", "/messages/prepare", { body: req, signal });
   }
 
+  listNewChatOptions(target: NewChatTarget, signal?: AbortSignal): Promise<NewChatOptionsResponse> {
+    return this.requestJson("GET", "/new-chat/options", {
+      query: { contactId: target.contactId, address: target.address }, signal,
+    });
+  }
+
+  prepareNewChat(req: PrepareNewChatRequest, signal?: AbortSignal): Promise<PrepareNewChatResponse> {
+    return this.requestJson("POST", "/new-chat/prepare", { body: req, signal });
+  }
+
   sendMessage(req: SendMessageRequest, signal?: AbortSignal): Promise<SendMessageResponse> {
     return this.requestJson("POST", "/messages/send", { body: req, signal });
   }
@@ -285,6 +300,17 @@ export class CommsHubClient {
 
   listContacts(signal?: AbortSignal): Promise<ContactsResponse> {
     return this.requestJson("GET", "/contacts", { signal });
+  }
+
+  /** The newest one-to-one chat with a contact, matched by address or number. */
+  getContactLatestThread(
+    contactId: string,
+    channel?: string,
+    signal?: AbortSignal,
+  ): Promise<ContactLatestThreadResponse> {
+    return this.requestJson("GET", `/contacts/${encodeURIComponent(contactId)}/latest-thread`, {
+      query: { channel }, signal,
+    });
   }
 
   upsertContact(

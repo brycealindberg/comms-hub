@@ -110,6 +110,7 @@ export const GMAIL_MANIFEST: AdapterManifest = {
     labels: true,
     nativeDrafts: true,
     pushWatch: true,
+    startChats: true,
   },
 };
 
@@ -1629,6 +1630,7 @@ export class GmailAdapter implements ChannelAdapter {
         outcome: "sent",
         externalMessageId: sent.id ?? null,
         ts: this.now(),
+        ...(isNewConversation && sent.threadId && { externalThreadId: sent.threadId }),
       };
       this.sentReceipts.set(req.clientRequestId, result);
       return result;

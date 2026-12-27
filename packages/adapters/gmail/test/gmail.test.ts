@@ -1384,3 +1384,20 @@ test("gmail HTML-to-text drops Outlook conditionals, tracking pixels and empty a
     "<div><br></div><div><br></div><div><br></div><p>End</p>";
   assert.equal(stripHtmlToText(html), "Visible\n\nEnd");
 });
+
+test("gmail opens a new conversation for an address and returns the id Gmail gave it", async () => {
+  const store = makeSampleStore("alex@primary.dev", "rt_primary", "thr_old");
+  const { adapter, harness: { sentPayloads } } = makeAdapter([store]);
+  const sent = await adapter.send({
+    clientRequestId: "00000000-0000-4000-8000-000000000050", accountId: store.email,
+    externalThreadId: "new@person.example", subject: "Hello", text: "First message", isGroup: false,
+  });
+  assert.deepEqual([sent.outcome, sent.externalThreadId], ["sent", "thr_new_1"]);
+  assert.equal(sentPayloads[0]?.threadId, undefined);
+  assert.match(sentPayloads[0]?.decodedRfc2822 ?? "", /^To: new@person\.example\r?$/m);
+  const reply = await adapter.send({
+    clientRequestId: "00000000-0000-4000-8000-000000000051", accountId: store.email,
+    externalThreadId: "thr_old", text: "A reply", isGroup: false,
+  });
+  assert.equal(reply.externalThreadId, undefined);
+});

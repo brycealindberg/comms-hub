@@ -42,7 +42,7 @@ const prompts = {
   quietHoursYes: "Quiet hours",
   typedYes: "Policy approval",
 };
-type Key = keyof typeof checks | keyof typeof prompts | "overrideReason";
+type Key = keyof typeof checks | keyof typeof prompts | "overrideReason" | "newChatTo";
 
 async function verify(text: string, hash: string) {
   const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));

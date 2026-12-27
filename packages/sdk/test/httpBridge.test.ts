@@ -182,6 +182,9 @@ test("HttpBridgeAdapter maps bridge send responses to outcomes", async () => {
   assert.equal((await thrown.send(sendRequest)).outcome, "uncertain");
   const passthrough = await respond(() => Response.json({ outcome: "uncertain", error: "queued upstream" })).send(sendRequest);
   assert.deepEqual(passthrough, { outcome: "uncertain", externalMessageId: null, error: "queued upstream" });
+  const opened = await respond(() => Response.json({ outcome: "sent", externalMessageId: "m1", externalThreadId: "room 2" }))
+    .send(sendRequest);
+  assert.equal(opened.externalThreadId, "room 2");
 });
 
 test("HttpBridgeAdapter marks read and runs thread actions through the bridge", async () => {

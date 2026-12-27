@@ -33,6 +33,8 @@ export interface MatrixOptions {
   realtime?: boolean;
   /** Lets `sendReadReceipt` tell the other side what was seen. It still needs `allowSends`. */
   readReceipts?: boolean;
+  /** Lets `send` open a WhatsApp chat for a phone number JID, with the bridge's `start-chat` command. */
+  startChats?: boolean;
 }
 
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -57,6 +59,7 @@ interface Content {
   protocol?: { id?: string };
   channel?: { id?: string; displayname?: string };
   body?: string;
+  formatted_body?: string;
   filename?: string;
   url?: string;
   info?: { mimetype?: string; size?: number; duration?: number };
@@ -232,6 +235,7 @@ export class MatrixAdapter implements ChannelAdapter {
         attachments: true, voiceNotes: true, subject: false, threads: true,
         realtime: !!opts.realtime, groupSend: !!opts.allowGroupSends,
         ...(opts.readReceipts && { readReceipts: true }),
+        ...(opts.startChats && { startChats: true }),
       },
     };
   }
@@ -638,7 +642,8 @@ export class MatrixAdapter implements ChannelAdapter {
     return createHealthSnapshot(this.manifest, {
       allowSends: !!this.options.allowSends, allowGroupSends: !!this.options.allowGroupSends,
       status: this.error || !this.lastSyncAt ? "degraded" : "connected",
-      lastSyncAt: this.lastSyncAt, lastError: this.error, details: { portals: this.rooms.size },
+      lastSyncAt: this.lastSyncAt, lastError: this.error,
+      details: { accountId: "default", portals: this.rooms.size },
     });
   }
 
@@ -763,17 +768,52 @@ export class MatrixAdapter implements ChannelAdapter {
     return contents;
   }
 
+  /** Has the bridge open a chat with a phone number. Nothing reaches the other person yet. */
+  private async startChat(number: string): Promise<{ id: string } | { error: string }> {
+    const { managementRoom, bot } = this.options;
+    const command = await this.putMessage(managementRoom, crypto.randomUUID(),
+      { msgtype: "m.text", body: "start-chat +" + number });
+    for (const delay of [0, 250, 500, ...Array<number>(15).fill(1000)]) {
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+      const { chunk } = await this.messages(managementRoom, 20);
+      const at = chunk.findIndex(e => e.event_id === command);
+      const replies = chunk.slice(0, Math.max(at, 0)).filter(e => e.type === "m.room.message").reverse();
+      // WARNING: The bridge's answer names no command. Another command in between could make it open someone else's chat.
+      if (replies.some(e => e.sender !== bot)) return { error: "The bridge was busy with another command. Try again" };
+      for (const { content } of replies) {
+        const text = content.formatted_body ?? content.body ?? "";
+        const link = /matrix\.to\/#\/([^\s"'<>()?]+)/.exec(text.replaceAll("\\", ""))?.[1];
+        const id = link && decodeURIComponent(link);
+        if (id?.startsWith("!")) return await this.checkStartedChat(id, number);
+        if (/not on whatsapp|not found/i.test(text)) return { error: "This number is not on WhatsApp" };
+        if (/failed|not logged in|invalid/i.test(text)) return { error: "The bridge could not start this chat" };
+      }
+    }
+    return { error: "The bridge did not answer in time" };
+  }
+
+  private async checkStartedChat(id: string, number: string): Promise<{ id: string } | { error: string }> {
+    const known = this.rooms.has(id);
+    const room = this.updateRoom(id, { state: { events: await this.request<MatrixEvent[]>(roomPath(id) + "/state") } });
+    // The next sync must still see a room it has not reported as new.
+    if (!known) this.rooms.delete(id);
+    const [user, server] = room?.jid?.split("@") ?? [];
+    const matches = server === "lid" || (server === "s.whatsapp.net" && user === number);
+    return room && matches ? { id } : { error: "The bridge opened a different chat" };
+  }
+
   async send(req: AdapterSendRequest): Promise<AdapterSendResult> {
-    const id = req.externalThreadId;
+    let id = req.externalThreadId;
     const room = this.rooms.get(id);
+    const newNumber = this.options.startChats && !room ? /^(\d+)@s\.whatsapp\.net$/.exec(id)?.[1] : undefined;
     const blocked = (error: string): AdapterSendResult => ({ outcome: "failed_before_send", error });
     const voice = !!req.voiceNote || req.kind === "voice";
     const hasMedia = !!req.attachments?.length || (voice && !!req.audioBytes?.byteLength);
-    if (!this.options.allowSends || !room || !this.managementJoined || !this.botPresent || !this.options.bot ||
-        this.error || this.sending || !this.lastSyncAt || this.now() - this.lastSyncAt > 600_000 ||
-        req.isGroup !== this.describe(id, room).isGroup || (req.isGroup && !this.options.allowGroupSends) ||
+    if (!this.options.allowSends || (!room && !newNumber) || !this.managementJoined || !this.botPresent ||
+        !this.options.bot || this.error || this.sending || !this.lastSyncAt || this.now() - this.lastSyncAt > 600_000 ||
+        req.isGroup !== (!!room && this.describe(id, room).isGroup) || (req.isGroup && !this.options.allowGroupSends) ||
         (voice ? !hasMedia : !hasMedia && !req.text.trim()) || !req.clientRequestId ||
-        /@(newsletter|broadcast)$/.test(room.jid ?? "")) return blocked("Matrix send unavailable");
+        /@(newsletter|broadcast)$/.test(room?.jid ?? "")) return blocked("Matrix send unavailable");
     this.sending = true;
     let attempted = false;
     let failure = "Attachment could not be read";
@@ -786,6 +826,12 @@ export class MatrixAdapter implements ChannelAdapter {
       }
       failure = "Bridge safety check failed";
       await this.beforeSend();
+      if (newNumber) {
+        failure = "The bridge opened no chat this account can write in";
+        const started = await this.startChat(newNumber);
+        if ("error" in started) return blocked(started.error);
+        id = started.id;
+      }
       failure = "Matrix media upload failed";
       for (const [i, item] of media.entries()) contents[i]!.url = await this.uploadMedia(item);
       attempted = true;
@@ -810,7 +856,9 @@ export class MatrixAdapter implements ChannelAdapter {
           this.checkRestriction(JSON.stringify(failed.content));
           break;
         }
-        if (!pending.size) return { outcome: "sent", externalMessageId: eventId };
+        if (!pending.size) {
+          return { outcome: "sent", externalMessageId: eventId, ...(newNumber && { externalThreadId: id }) };
+        }
       }
     } catch {
       if (!attempted) return blocked(failure);
