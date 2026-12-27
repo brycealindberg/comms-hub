@@ -327,6 +327,25 @@ export class PolicyGate {
       details,
     });
 
+    const prior = this.store.findStartedSend(thread.id, input.draftId ?? null);
+    if (prior) {
+      const priorDetails = { priorDraftId: prior.draftId, priorState: prior.state };
+      findings.push(approvals.resendOk ? {
+        stage: "first_message",
+        severity: "advisory",
+        code: "first_message_pending_waived",
+        message: `An earlier message to ${address} is ${prior.state} (waived via resendOk)`,
+        details: priorDetails,
+      } : {
+        stage: "first_message",
+        severity: "confirm_required",
+        code: "first_message_pending",
+        confirmation: "resendOk",
+        message: `An earlier message to ${address} may have gone out (${prior.state}); set resendOk to send another`,
+        details: priorDetails,
+      });
+    }
+
     if (!opening) {
       findings.push(approvals.raceOk ? {
         stage: "first_message",
@@ -340,26 +359,11 @@ export class PolicyGate {
         confirmation: "raceOk",
         message: "The chat has started since this first message was written; read it, then set raceOk",
       });
+      // The daily limit is on chats this account opens. Here the other person wrote first, or the draft that opened it counted.
       return;
     }
 
     this.checkFirstMessageLimit(thread, findings, nowMs);
-    const prior = this.store.findStartedSend(thread.id, input.draftId ?? null);
-    if (!prior) return;
-    findings.push(approvals.resendOk ? {
-      stage: "first_message",
-      severity: "advisory",
-      code: "first_message_pending_waived",
-      message: `An earlier first message to ${address} is ${prior.state} (waived via resendOk)`,
-      details: { priorDraftId: prior.draftId, priorState: prior.state },
-    } : {
-      stage: "first_message",
-      severity: "confirm_required",
-      code: "first_message_pending",
-      confirmation: "resendOk",
-      message: `An earlier first message to ${address} may have gone out (${prior.state}); set resendOk to send another`,
-      details: { priorDraftId: prior.draftId, priorState: prior.state },
-    });
   }
 
   private checkMarkupAndSecrets(input: PolicyEvaluationInput, findings: GateFinding[]): void {

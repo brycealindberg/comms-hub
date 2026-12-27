@@ -1654,7 +1654,9 @@ export class SqliteStore {
     const from = String(opened.id);
     const channel = String(opened.channel);
     const accountId = String(opened.account_id);
-    const reported = this.db.prepare("SELECT id FROM threads WHERE channel = ? AND account_id = ? AND external_id = ?")
+    const reported = this.db.prepare(`
+      SELECT id, participant_handles_json FROM threads WHERE channel = ? AND account_id = ? AND external_id = ?
+    `)
       .get(channel, accountId, externalId) as SqlRow | undefined;
     const drafts = this.db.prepare("SELECT draft_id, text, attachment_ids_json FROM outbox WHERE thread_id = ?")
       .all(from) as SqlRow[];
@@ -1674,6 +1676,11 @@ export class SqliteStore {
       return;
     }
     const to = String(reported.id);
+    // WARNING: The channel may know this chat by a hidden id only. Without the address, the next draft would open it again.
+    const handles = new Set([
+      ...safeJsonParse<string[]>(reported.participant_handles_json, []), String(opened.new_chat_address),
+    ]);
+    this.db.prepare("UPDATE threads SET participant_handles_json = ? WHERE id = ?").run(JSON.stringify([...handles]), to);
     this.db.prepare(`
       UPDATE messages_fts SET thread_id = ? WHERE rowid IN (
         SELECT f.fts_rowid FROM messages_fts_map f JOIN messages m ON m.id = f.message_id WHERE m.thread_id = ?)

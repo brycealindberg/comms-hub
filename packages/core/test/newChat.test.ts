@@ -284,6 +284,45 @@ test("a chat the hub already had under another id takes over the prepared one, a
   assert.deepEqual(opened.messages.map((m) => m.text), ["Old", "Hi Ada"]);
   assert.equal(hub.getThreadMessages(bystander.id).messages.length, 1);
   assert.deepEqual(hub.search({ q: "Ada" }).hits.map((h) => h.message.threadId), [known.id]);
+  const next = await hub.prepareNewChat({ channel: "whatsapp", address: ADA, text: "One more thing" });
+  assert.deepEqual([next.newChat, next.threadId], [false, known.id]);
+});
+
+test("a second first message says that an earlier one may have gone out, whatever became of it", async (t) => {
+  const sentAs = (externalThreadId?: string): AdapterSendResult =>
+    ({ outcome: "sent", externalMessageId: "$first", ts: NOW, externalThreadId });
+  const cases: Record<string, { result: AdapterSendResult; needs: string[] }> = {
+    uncertain: { result: { outcome: "uncertain", error: "no answer" }, needs: ["newChatTo", "resendOk"] },
+    recorded: { result: sentAs(), needs: ["newChatTo", "raceOk", "resendOk"] },
+    "joined to a chat the channel had": { result: sentAs("!hidden"), needs: ["newChatTo", "raceOk", "resendOk"] },
+  };
+  for (const mode of ["enforce", "report"] as const) {
+    for (const [name, { result, needs }] of Object.entries(cases)) {
+      await t.test(`${name}, ${mode}`, async (t) => {
+        const { hub, confirm, sent } = await setup(t, { policy: { mode }, onSend: () => result });
+        hub.ingestInboundEvent(message("whatsapp", "1@lid", { room: "!hidden", text: "Old" }));
+        const first = await hub.prepareNewChat({ channel: "whatsapp", address: ADA, text: "Hi Ada" });
+        const second = await hub.prepareNewChat({ channel: "whatsapp", address: ADA, text: "Hello Ada, a question" });
+        await confirm(first);
+        const all = { newChatTo: ADA, raceOk: true, resendOk: true };
+        for (const missing of needs) {
+          await assert.rejects(confirm(second, { ...all, [missing]: undefined }), failsWith("gate_denied", missing));
+        }
+        assert.equal(sent.length, 1);
+        await confirm(second, Object.fromEntries(needs.map((key) => [key, all[key as keyof typeof all]])));
+        assert.equal(sent.length, 2);
+      });
+    }
+  }
+});
+
+test("the daily limit does not stop an answer to someone who wrote first", async (t) => {
+  const { hub, confirm, sent } = await setup(t, { policy: { firstMessagesPerDay: 1 } });
+  const waiting = await hub.prepareNewChat({ channel: "whatsapp", address: BEA, text: "Hi Bea" });
+  await confirm(await hub.prepareNewChat({ channel: "whatsapp", address: ADA, text: "Hi Ada" }));
+  hub.ingestInboundEvent(message("whatsapp", BEA, { room: "!bea", text: "Hi, I wrote first" }));
+  await confirm(waiting, { raceOk: true });
+  assert.deepEqual(sent.map((r) => r.externalThreadId), [jid(ADA), "!bea"]);
 });
 
 test("a crash between send and record does not send twice, and the reported chat still joins", async (t) => {
@@ -335,7 +374,9 @@ test("the Mac worker gets the address, and its numeric chat id joins the same th
   const { hub, confirm } = await setup(t);
   const draft = await hub.prepareNewChat({ channel: "imessage", address: ADA, text: "Hi Ada" });
   assert.equal(hub.pullEdgeOutbox({ edgeId: "mac-1", channels: ["imessage"] }).items.length, 0);
+  const second = await hub.prepareNewChat({ channel: "imessage", address: ADA, text: "Hello again" });
   await confirm(draft);
+  await assert.rejects(confirm(second), failsWith("gate_denied", "resendOk"));
   const { items } = hub.pullEdgeOutbox({ edgeId: "mac-1", channels: ["imessage"] });
   assert.deepEqual(items.map((i) => i.externalThreadId), [ADA]);
   hub.ackEdgeOutbox({ edgeId: "mac-1", draftId: draft.draftId, outcome: "sent", externalMessageId: "im-1", ts: NOW });
