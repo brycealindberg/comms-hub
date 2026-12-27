@@ -59,6 +59,10 @@ test("only senders that are clearly machines count as automated billers", () => 
   ]) assert.ok(biller(from), from);
   assert.ok(biller("billing@acme.example", "Acme", { labelIds: ["CATEGORY_UPDATES"] }));
   assert.ok(biller("hello@acme.example", "Acme", { autoSubmitted: "auto-generated" }));
+  assert.equal(biller("acme@notification.acme.example", "Acme | Gold Card")?.key, "acme.example", "the company's own notices");
+  assert.equal(biller("jane@notification.acme.example", "Jane"), null, "a name other than the company's");
+  assert.equal(biller("acme@acme.example", "Acme"), null, "a mailbox people answer from");
+  assert.equal(biller("acme@notifications.acme.example", "jane", { listId: "team" }), null, "a relayed comment");
 
   assert.equal(biller("jane@acme.example", "Jane"), null);
   assert.equal(biller("billing@acme.example", "Jane at Acme"), null, "a shared mailbox alone proves nothing");
@@ -254,6 +258,37 @@ test("alerts stored under the old rule are ranked and grouped when the hub opens
     assert.equal(after.getThread(ids.get("old")!)?.needsReply, true);
     after.close();
   }
+});
+
+test("mail judged by an earlier billing rule is judged again on the next open", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "comms-rule-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "hub.db");
+  const before = new SqliteStore(path);
+  const ids = ["older", "newer"].map((id, i) => {
+    const { thread } = before.ingestEvent(mail({ id, from: "acme@notification.acme.example", name: "Acme", ts: NOW - 2_000 + i }));
+    before.upsertThreadDecision({
+      threadId: thread!.id, evaluatedMessageId: "m", policyVersion: "v1", tier: "deterministic", action: "needs_bryce_now",
+      priority: 0, confidence: 1, owner: "bryce", reason: "old", signals: ["billing_alert"], latencyMs: 0, createdAt: NOW,
+    });
+    return thread!.id;
+  });
+  before.close();
+
+  // The first rule took these for a person's mail and stored the bare message id.
+  const old = new DatabaseSync(path);
+  for (const id of ids) {
+    old.prepare(
+      `UPDATE threads SET alert_key = NULL, alert_name = NULL, alert_sender = NULL,
+         alert_checked_id = (SELECT id FROM messages WHERE thread_id = threads.id) WHERE id = ?`,
+    ).run(id);
+  }
+  old.close();
+
+  const after = new SqliteStore(path);
+  t.after(() => after.close());
+  const { threads } = after.listThreads({ needsYou: true }, NOW);
+  assert.deepEqual(threads.map((x) => [x.externalId, x.decision?.priority, x.alertGroup?.count]), [["newer", 2, 2]]);
 });
 
 test("a bill that also reports an outage, expiry or lockout stays urgent and on its own row", (t) => {
