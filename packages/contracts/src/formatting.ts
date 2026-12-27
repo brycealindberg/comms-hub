@@ -84,11 +84,27 @@ export function isThreadSnoozed(thread: Pick<CommsThread, "snoozedUntil">, nowMs
   return thread.snoozedUntil !== null && thread.snoozedUntil > nowMs;
 }
 
+/** Keeps only the newest thread of each alert group. Pass every loaded thread, so a handled newest one still counts. */
+export function newestOfAlertGroups(
+  threads: readonly CommsThread[],
+  all: readonly CommsThread[] = threads,
+): CommsThread[] {
+  const newest = new Map<string, CommsThread>();
+  for (const t of all) {
+    if (!t.alertGroup) continue;
+    const seen = newest.get(t.alertGroup.key);
+    if (!seen || t.lastMessageAt > seen.lastMessageAt || (t.lastMessageAt === seen.lastMessageAt && t.id > seen.id)) {
+      newest.set(t.alertGroup.key, t);
+    }
+  }
+  return threads.filter((t) => !t.alertGroup || newest.get(t.alertGroup.key)?.id === t.id);
+}
+
 export function filterNeedsYou(
   threads: readonly CommsThread[],
   nowMs: number = Date.now(),
 ): CommsThread[] {
-  return threads
+  return newestOfAlertGroups(threads)
     .filter((t) => !t.muted && !isThreadSnoozed(t, nowMs) && (t.needsReply || t.unreadCount > 0))
     .sort((a, b) => b.lastMessageAt - a.lastMessageAt);
 }
