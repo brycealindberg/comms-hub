@@ -322,6 +322,9 @@ test("the Mac worker gets the address, and its numeric chat id joins the same th
   const { items } = hub.pullEdgeOutbox({ edgeId: "mac-1", channels: ["imessage"] });
   assert.deepEqual(items.map((i) => i.externalThreadId), [ADA]);
   hub.ackEdgeOutbox({ edgeId: "mac-1", draftId: draft.draftId, outcome: "sent", externalMessageId: "im-1", ts: NOW });
+  const listed = message("imessage", "42", { room: "42", id: "7001", fromMe: true, text: "Hi Ada" });
+  hub.ingestEdgeBatch({ edgeId: "mac-1", channels: [], events: [{ ...listed, sentExternalId: "im-1" } as InboundEvent] });
+  assert.deepEqual(hub.listThreads().threads.map((x) => [x.id, x.externalId]), [[draft.threadId, "42"]]);
   hub.ingestEdgeBatch({ edgeId: "mac-1", channels: [], events: [message("imessage", ADA, { room: "42" })] });
   assert.deepEqual(hub.listThreads().threads.map((x) => [x.id, x.externalId]), [[draft.threadId, "42"]]);
   assert.equal(hub.getThreadMessages(draft.threadId).messages.length, 2);

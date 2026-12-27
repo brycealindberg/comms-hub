@@ -1632,8 +1632,8 @@ export class SqliteStore {
     if (!opened.length || opened.some((row) => row.external_id === externalId)) return;
 
     const message = this.db.prepare(
-      "SELECT thread_id FROM messages WHERE channel = ? AND account_id = ? AND external_id = ?",
-    ).get(ev.channel, ev.accountId, ev.message.externalId) as SqlRow | undefined;
+      "SELECT thread_id FROM messages WHERE channel = ? AND account_id = ? AND external_id IN (?, ?)",
+    ).get(ev.channel, ev.accountId, ev.message.externalId, ev.sentExternalId ?? null) as SqlRow | undefined;
     const handles = [externalId, ...(ev.thread.participantHandles ?? []),
       ...(ev.message.isFromMe ? [] : [ev.message.senderId ?? "", ev.message.sender])];
     const match = opened.find((row) => row.id === message?.thread_id) ?? opened.find((row) =>
