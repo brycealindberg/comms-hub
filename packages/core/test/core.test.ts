@@ -1158,6 +1158,23 @@ test("a sent reply stays in its conversation when the channel files it under a t
   assert.equal(hub.getThreadMessages(thread!.id).messages.length, 1);
 });
 
+test("a sent message is one message whichever of its two ids the hub saves first", t => {
+  const mine = { channel: "imessage", isFromMe: true, text: "On my way" };
+  const saved = makeInboundMsg({ ...mine, msgExternalId: "guid-1" });
+  const unlinked = makeInboundMsg({ ...mine, msgExternalId: "7001", ts: 1_700_000_000_039 });
+  const listed = { ...unlinked, sentExternalId: "guid-1" };
+  const again = { ...makeInboundMsg({ ...mine, msgExternalId: "7002", ts: 1_700_000_060_000 }), sentExternalId: "guid-2" };
+  for (const order of [[saved, listed], [listed, saved], [saved, unlinked, listed]]) {
+    const hub = createMemoryHub();
+    t.after(() => hub.stop());
+    const { thread } = hub.ingestInboundEvent(order[0]!);
+    for (const ev of [...order, ...order, again]) hub.ingestInboundEvent(ev);
+    assert.deepEqual(hub.getThreadMessages(thread!.id).messages.map(m => [m.externalId, m.ts]),
+      [["7001", 1_700_000_000_039], ["7002", 1_700_000_060_000]]);
+    assert.equal(hub.search({ q: "way" }).hits.length, 2);
+  }
+});
+
 test("message endpoints reject disabled sends, groups, non-authors and unsupported operations", async t => {
   for (const mode of ["disabled", "group", "other", "unsupported", "failure"]) {
     const hub = createMemoryHub({ config: {

@@ -505,6 +505,17 @@ function createMultiChatRunner(count: number): FakeImsgRunner {
   return new FakeImsgRunner(chats, history);
 }
 
+test("my own messages carry the id their send returned, in live sync and in history", async () => {
+  const runner = createSampleRunner();
+  runner.historyByChat.set("104", runner.historyByChat.get("104")!.map((r) => ({ ...r, guid: `guid-${r.id}` })));
+  const adapter = new IMessageAdapter({ runner });
+  for (const source of [adapter.syncSince(null), adapter.backfill()]) {
+    const ids: unknown[] = [];
+    for await (const ev of source) if (ev.kind === "message.upserted") ids.push([ev.message.externalId, ev.sentExternalId]);
+    assert.deepEqual(ids, [["5001", undefined], ["5002", "guid-5002"]]);
+  }
+});
+
 test("IMessageAdapter.backfill skipThreads resumes after the first N chats with absolute progress", async () => {
   const runner = createMultiChatRunner(6);
   const adapter = new IMessageAdapter({ runner });

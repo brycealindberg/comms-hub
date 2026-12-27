@@ -213,10 +213,30 @@ test("every attached file is sent, in order, and a half-sent message is never re
   assert.match(half.error!, /Sent 1 of 2 files/);
 });
 
+test("a message sent through the hub shows once after the Mac lists it, and quotes nothing it did not answer", async (t) => {
+  const rows = [row(1)];
+  const s = await setup(t, rows);
+  await s.worker.runTick();
+  const threadId = s.hub.listThreads({ channel: "imessage" }).threads[0]!.id;
+  const draft = await s.hub.prepareMessage({ threadId, text: "On my way" });
+  await s.hub.sendMessage({ draftId: draft.draftId, clientRequestId: randomUUID(), textHash: draft.textHash });
+  await s.worker.runTick();
+  const mine = () => s.messages().filter((m) => m.isFromMe).map((m) => [m.id, m.externalId, m.text, m.replyTo]);
+  const id = mine()[0]![0];
+  assert.deepEqual(mine(), [[id, "sent-1", "On my way", null]]);
+
+  rows.push(row(2, {
+    guid: "sent-1", is_from_me: true, text: "On my way", created_at: "2026-12-19T10:05:00.000Z",
+    reply_to_guid: "guid-1", reply_to_text: "m1",
+  }));
+  await s.worker.runTick();
+  assert.deepEqual(mine(), [[id, "2", "On my way", null]]);
+});
+
 test("tapbacks and replies reach the hub, also when the hub was away while they changed", async (t) => {
   const like = { type: "like", emoji: "\u{1F44D}", sender: "+15551112222", is_from_me: false, created_at: AT };
   const love = { type: "love", emoji: null, sender: null, is_from_me: true, created_at: AT };
-  const rows = [row(1, { reactions: [like] }), row(2, { reply_to_guid: "guid-1", reply_to_text: "m1" })];
+  const rows = [row(1, { reactions: [like] }), row(2, { thread_originator_guid: "guid-1", reply_to_text: "m1" })];
   const s = await setup(t, rows);
   await s.worker.runTick();
   const shown = () => s.messages().find((m) => m.externalId === "1")!.reactions.map((r) => [r.key, r.senderId]);

@@ -212,6 +212,12 @@ function mapAttachment(att: ImsgAttachment, messageId: string, index: number): C
   };
 }
 
+type SentId = Pick<Extract<InboundEvent, { kind: "message.upserted" }>, "sentExternalId">;
+
+function sentIdOf(row: ImsgMessage): SentId {
+  return row.is_from_me === true && row.guid ? { sentExternalId: row.guid } : {};
+}
+
 function deriveIsGroup(chat: ImsgChat): boolean {
   if (typeof chat.is_group === "boolean") return chat.is_group;
   if (typeof chat.guid === "string" && chat.guid.includes(";+;")) return true;
@@ -247,6 +253,14 @@ function extractDirectChatHandle(chat: ImsgChat, participants: readonly string[]
     return normalized || null;
   }
   return null;
+}
+
+interface PendingItem {
+  readonly ts: number;
+  readonly externalId: string;
+  readonly thread: InboundThreadUpsert;
+  readonly message: Omit<CommsMessage, "id" | "threadId">;
+  readonly sentId: SentId;
 }
 
 export class IMessageAdapter implements ChannelAdapter {
@@ -425,8 +439,8 @@ export class IMessageAdapter implements ChannelAdapter {
   }
 
   private mapReply(row: ImsgMessage, page: readonly ImsgMessage[]): CommsMessage["replyTo"] {
-    if (!row.reply_to_guid) return null;
-    const target = page.find((other) => other.guid === row.reply_to_guid);
+    if (!row.thread_originator_guid) return null;
+    const target = page.find((other) => other.guid === row.thread_originator_guid);
     return { id: target ? String(target.id ?? target.guid) : null, text: row.reply_to_text ?? null };
   }
 
@@ -514,13 +528,6 @@ export class IMessageAdapter implements ChannelAdapter {
     const parsedCursor = parseCursor(cursor);
     const contactCache = new Map<string, string | null>();
 
-    interface PendingItem {
-      readonly ts: number;
-      readonly externalId: string;
-      readonly thread: InboundThreadUpsert;
-      readonly message: Omit<CommsMessage, "id" | "threadId">;
-    }
-
     const pending: PendingItem[] = [];
     const older: { readonly chatId: string; readonly message: PendingItem["message"] }[] = [];
 
@@ -562,6 +569,7 @@ export class IMessageAdapter implements ChannelAdapter {
             externalId: message.externalId,
             thread,
             message,
+            sentId: sentIdOf(row),
           });
         }
       }
@@ -579,6 +587,7 @@ export class IMessageAdapter implements ChannelAdapter {
           accountId: this.accountId,
           thread: item.thread,
           message: item.message,
+          ...item.sentId,
           cursor: encodeCursor(item.ts, item.externalId),
         };
       }
@@ -644,7 +653,7 @@ export class IMessageAdapter implements ChannelAdapter {
           });
           if (rows.length === 0) break;
 
-          const batch: Omit<CommsMessage, "id" | "threadId">[] = [];
+          const batch: Pick<PendingItem, "message" | "sentId">[] = [];
           let oldestTsInPage = Number.POSITIVE_INFINITY;
 
           for (const row of rows) {
@@ -659,18 +668,18 @@ export class IMessageAdapter implements ChannelAdapter {
               continue;
             }
             seenIds.add(payload.externalId);
-            batch.push(payload);
+            batch.push({ message: payload, sentId: sentIdOf(row) });
           }
 
           if (batch.length === 0) break;
 
-          batch.sort((a, b) => {
+          batch.sort(({ message: a }, { message: b }) => {
             if (a.ts !== b.ts) return a.ts - b.ts;
             return compareMessageIds(a.externalId, b.externalId);
           });
 
           const thread = await this.buildThreadUpsert(chat, contactCache, chatNewestTs);
-          for (const message of batch) {
+          for (const { message, sentId } of batch) {
             messagesEmitted += 1;
             emittedForChat += 1;
             yield {
@@ -679,6 +688,7 @@ export class IMessageAdapter implements ChannelAdapter {
               accountId: this.accountId,
               thread,
               message,
+              ...sentId,
             };
           }
 
