@@ -94,6 +94,8 @@ export type InboundEvent =
       readonly accountId: string;
       readonly thread: InboundThreadUpsert;
       readonly message: Omit<CommsMessage, "id" | "threadId">;
+      /** The id `send` returned for this message, from a channel that lists it under another one. */
+      readonly sentExternalId?: string;
       /** Reactions, edits and deletes arrive as their own events, so a repeat of this one keeps the stored ones. */
       readonly partial?: boolean;
       readonly cursor?: string | null;

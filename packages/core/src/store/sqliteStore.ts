@@ -292,6 +292,7 @@ CREATE TABLE IF NOT EXISTS messages (
   truncated INTEGER NOT NULL DEFAULT 0,
   more TEXT,
   extra_json TEXT,
+  sent_external_id TEXT,
   UNIQUE(channel, account_id, external_id)
 );
 
@@ -717,6 +718,12 @@ export class SqliteStore {
         this.db.exec(`ALTER TABLE contacts ADD COLUMN ${column} ${ddl}`);
       }
     }
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'sent_external_id'").get()) {
+      this.db.exec("ALTER TABLE messages ADD COLUMN sent_external_id TEXT");
+    }
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_messages_sent_id ON messages(channel, account_id, sent_external_id) WHERE sent_external_id IS NOT NULL",
+    );
     this.ensureUnsortedClient();
     if (
       !this.db.prepare("SELECT 1 FROM messages_fts_map LIMIT 1").get() &&
@@ -1579,11 +1586,11 @@ export class SqliteStore {
 
       if (ev.kind === "message.upserted") {
         const now = Date.now();
-        const existingMsg = this.db
-          .prepare(
-            "SELECT * FROM messages WHERE channel = ? AND account_id = ? AND external_id = ?",
-          )
+        const alreadyListed = this.db
+          .prepare("SELECT thread_id FROM messages WHERE channel = ? AND account_id = ? AND sent_external_id = ?")
           .get(ev.channel, ev.accountId, ev.message.externalId) as SqlRow | undefined;
+        if (alreadyListed) return { kind: "noop", thread: this.getThread(String(alreadyListed.thread_id)) };
+        const existingMsg = this.findMessageOrItsSentCopy(ev);
         const namedThread = this.db
           .prepare(
             "SELECT * FROM threads WHERE channel = ? AND account_id = ? AND external_id = ?",
@@ -1748,6 +1755,10 @@ export class SqliteStore {
               msgId,
             );
         }
+        if (ev.sentExternalId && ev.sentExternalId !== ev.message.externalId) {
+          this.db.prepare("UPDATE messages SET external_id = ?, sent_external_id = ? WHERE id = ?")
+            .run(ev.message.externalId, ev.sentExternalId, msgId);
+        }
 
         // History imports use the same upsert but must never wake proactive consumers.
         if (options?.live && created && !ev.message.isFromMe && !ev.message.deleted) {
@@ -1878,6 +1889,18 @@ export class SqliteStore {
 
       return { kind: "noop", thread: null };
     });
+  }
+
+  private findMessageOrItsSentCopy(ev: InboundEvent & { kind: "message.upserted" }): SqlRow | undefined {
+    const find = this.db.prepare("SELECT * FROM messages WHERE channel = ? AND account_id = ? AND external_id = ?");
+    const listed = find.get(ev.channel, ev.accountId, ev.message.externalId) as SqlRow | undefined;
+    if (!ev.sentExternalId || ev.sentExternalId === ev.message.externalId) return listed;
+    const sent = find.get(ev.channel, ev.accountId, ev.sentExternalId) as SqlRow | undefined;
+    if (!listed || !sent) return listed ?? sent;
+    this.db.prepare("UPDATE attachments SET message_id = ? WHERE message_id = ?").run(String(listed.id), String(sent.id));
+    this.deleteMessageFts(String(sent.id));
+    this.db.prepare("DELETE FROM messages WHERE id = ?").run(String(sent.id));
+    return listed;
   }
 
   private findExternalMessage(channel: ChannelId, accountId: string, externalId: string): SqlRow | undefined {
