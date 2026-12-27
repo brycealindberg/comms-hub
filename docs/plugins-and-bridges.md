@@ -45,14 +45,16 @@ The hub keeps rooms whose `m.bridge` state names `protocolId`, which defaults to
 
 ### New WhatsApp chats over Matrix
 
-The hub opens a new WhatsApp chat with the bridge's `start-chat` command. Since v26.08 the bridge names direct chats by a hidden id (`@lid`), not by the phone number. The hub sends only if the bridge says which number that id has, in the contact's Matrix profile: `tel:+<number>` in `com.beeper.bridge.identifiers`. Otherwise it refuses with "WhatsApp did not confirm this number" and sends nothing.
+Since v26.08 the bridge names direct chats by a hidden id (`@lid`), not by the phone number. So the hub first asks the bridge, in the management room, which id the number has (`resolve-identifier`). It then opens the chat (`start-chat`), and sends only if the new room belongs to exactly that id.
 
-The bridge leaves this out by default. To allow new chats, set both in its config, on a homeserver that supports custom profile fields:
+The bridge's answers do not name their command. The hub accepts only a single answer between its command and the bridge's own finished event for that command. It sends nothing, and says why, when:
 
-- `phone_numbers_in_profile: true` under `bridge`
-- `ghost_extra_profile_info: true` under `matrix`
+- the finished event does not come in time
+- there is no answer, or more than one
+- an earlier command in the room has not finished, or someone else uses the room at the same time
+- the id is missing, or the room belongs to another id
 
-Anyone who can read profiles on that homeserver can then see these phone numbers. Keep the bridge's default `username_template`.
+No extra bridge setting is needed. The finished event is the same `com.beeper.message_send_status` event that every send over Matrix already waits for (`message_status_events` under `matrix` in the bridge config). Phone numbers do not have to be in Matrix profiles.
 
 ## HTTP bridge contract
 

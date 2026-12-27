@@ -33,7 +33,7 @@ export interface MatrixOptions {
   realtime?: boolean;
   /** Lets `sendReadReceipt` tell the other side what was seen. It still needs `allowSends`. */
   readReceipts?: boolean;
-  /** Lets `send` open a WhatsApp chat for a phone number JID, with the bridge's `start-chat` command. */
+  /** Lets `send` open a WhatsApp chat for a phone number JID, with the bridge's own commands. */
   startChats?: boolean;
 }
 
@@ -50,11 +50,6 @@ function toPattern(raw: RegExp | string | undefined): RegExp | null {
   if (raw === undefined || raw === "") return null;
   // WARNING: Global and sticky flags make RegExp.test stateful.
   return typeof raw === "string" ? new RegExp(raw) : new RegExp(raw.source, raw.flags.replace(/[gy]/g, ""));
-}
-
-interface BridgedProfile {
-  "com.beeper.bridge.remote_id"?: unknown;
-  "com.beeper.bridge.identifiers"?: unknown;
 }
 
 interface Content {
@@ -773,52 +768,71 @@ export class MatrixAdapter implements ChannelAdapter {
     return contents;
   }
 
-  /** Has the bridge open a chat with a phone number. Nothing reaches the other person yet. */
+  /**
+   * Has the bridge look up a phone number and then open a chat with it. Nothing reaches the other person yet.
+   * The room must belong to exactly the contact that the lookup names.
+   */
   private async startChat(number: string): Promise<{ id: string } | { error: string }> {
-    const { managementRoom, bot } = this.options;
-    const command = await this.putMessage(managementRoom, crypto.randomUUID(),
-      { msgtype: "m.text", body: "start-chat +" + number });
-    for (const delay of [0, 250, 500, ...Array<number>(15).fill(1000)]) {
-      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
-      const { chunk } = await this.messages(managementRoom, 20);
-      const at = chunk.findIndex(e => e.event_id === command);
-      const replies = chunk.slice(0, Math.max(at, 0)).filter(e => e.type === "m.room.message").reverse();
-      // WARNING: The bridge's answer names no command. Another command in between could make it open someone else's chat.
-      if (replies.some(e => e.sender !== bot)) return { error: "The bridge was busy with another command. Try again" };
-      for (const { content } of replies) {
-        const text = content.formatted_body ?? content.body ?? "";
-        const links = text.replaceAll("\\", "").matchAll(/matrix\.to\/#\/([^\s"'<>()?]+)/g);
-        const id = [...links].map(link => decodeURIComponent(link[1]!)).find(target => target.startsWith("!"));
-        if (id) return await this.checkStartedChat(id, number);
-        if (/not on whatsapp|not found/i.test(text)) return { error: "This number is not on WhatsApp" };
-        if (/failed|not logged in|invalid/i.test(text)) return { error: "The bridge could not start this chat" };
-      }
+    const lookup = await this.runBridgeCommand("resolve-identifier +" + number);
+    if ("error" in lookup) return lookup;
+    const answer = lookup.reply.body ?? "";
+    // WARNING: The contact chooses the name after the id. Only the fixed start of the answer may decide.
+    const contact = /^Found `(lid-\d+|\d+)`(?= \/|$)/.exec(answer)?.[1];
+    if (!contact) {
+      return { error: /^(Failed to resolve identifier: .* not on WhatsApp|Identifier .* not found)/i.test(answer) ?
+        "This number is not on WhatsApp" : "The bridge could not look up this number" };
     }
-    return { error: "The bridge did not answer in time" };
+    const lid = contact.startsWith("lid-");
+    if (!lid && contact !== number) return { error: "WhatsApp did not confirm this number" };
+
+    const started = await this.runBridgeCommand("start-chat +" + number);
+    if ("error" in started) return started;
+    const text = started.reply.formatted_body ?? started.reply.body ?? "";
+    const links = text.replaceAll("\\", "").matchAll(/matrix\.to\/#\/([^\s"'<>()?]+)/g);
+    const rooms = new Set([...links].map(link => decodeURIComponent(link[1]!)).filter(target => target.startsWith("!")));
+    const [id] = rooms;
+    // WARNING: A contact's name can hold a room link too, so more than one room is no answer.
+    if (!id || rooms.size > 1) return { error: "The bridge could not start this chat" };
+    return this.checkStartedChat(id, lid ? contact.slice(4) + "@lid" : contact + "@s.whatsapp.net");
   }
 
-  private async checkStartedChat(id: string, number: string): Promise<{ id: string } | { error: string }> {
+  /** Runs one command in the management room and returns its only answer. */
+  private async runBridgeCommand(body: string): Promise<{ reply: Content } | { error: string }> {
+    const { managementRoom, bot } = this.options;
+    const command = await this.putMessage(managementRoom, crypto.randomUUID(), { msgtype: "m.text", body });
+    const isEndOf = (e: MatrixEvent, id: string) => e.type === "com.beeper.message_send_status" && e.sender === bot &&
+      e.content["m.relates_to"]?.event_id === id && /^(SUCCESS|FAIL)/.test(e.content.status ?? "");
+    for (const delay of [0, 250, 500, ...Array<number>(15).fill(1000)]) {
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+      const { chunk } = await this.messages(managementRoom, 50);
+      const events = chunk.reverse();
+      const at = events.findIndex(e => e.event_id === command);
+      if (at < 0) continue;
+      // WARNING: The bridge runs commands side by side and its answers name none, so a late one can look like ours.
+      const before = events.slice(0, at);
+      if (before.some((e, i) => e.type === "m.room.message" && e.sender !== bot &&
+          !before.slice(i).some(end => isEndOf(end, e.event_id)))) {
+        return { error: "An earlier bridge command has not finished. Try again later" };
+      }
+      const after = events.slice(at + 1);
+      const end = after.findIndex(e => isEndOf(e, command));
+      if (end < 0) continue;
+      const replies = after.slice(0, end).filter(e => e.type === "m.room.message");
+      if (replies.some(e => e.sender !== bot)) return { error: "The bridge was busy with another command. Try again" };
+      if (replies.length !== 1 || after[end]!.content.status !== "SUCCESS") {
+        return { error: "The bridge did not give one clear answer. Try again" };
+      }
+      return { reply: replies[0]!.content };
+    }
+    return { error: "The bridge did not finish in time" };
+  }
+
+  private async checkStartedChat(id: string, jid: string): Promise<{ id: string } | { error: string }> {
     const known = this.rooms.has(id);
     const room = this.updateRoom(id, { state: { events: await this.request<MatrixEvent[]>(roomPath(id) + "/state") } });
     // The next sync must still see a room it has not reported as new.
     if (!known) this.rooms.delete(id);
-    const [user, server] = room?.jid?.split("@") ?? [];
-    if (user && server === "lid") {
-      return await this.isNumberOfLid(user, number) ? { id } :
-        { error: "WhatsApp did not confirm this number. Start this chat in WhatsApp first" };
-    }
-    return server === "s.whatsapp.net" && user === number ? { id } : { error: "The bridge opened a different chat" };
-  }
-
-  /** Whether the bridge itself says that this hidden WhatsApp id belongs to the number. */
-  private async isNumberOfLid(lid: string, number: string): Promise<boolean> {
-    // WARNING: Only the bridge can write the profile of an id in its own namespace. Trust no other member's profile.
-    const { bot = "" } = this.options;
-    const contact = `@whatsapp_lid-${lid}${bot.slice(bot.indexOf(":"))}`;
-    const profile = await this.request<BridgedProfile>("/profile/" + encodeURIComponent(contact)).catch(() => null);
-    const identifiers = profile?.["com.beeper.bridge.identifiers"];
-    return profile?.["com.beeper.bridge.remote_id"] === "lid-" + lid &&
-      Array.isArray(identifiers) && identifiers.includes("tel:+" + number);
+    return room?.jid === jid ? { id } : { error: "The bridge opened a different chat" };
   }
 
   async send(req: AdapterSendRequest): Promise<AdapterSendResult> {
