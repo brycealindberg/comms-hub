@@ -57,7 +57,9 @@ import { formatMessage, formatMessagePlainText, formatMessagePreview, stripInvis
 import { normalizeEmail, normalizePhoneE164 } from "@comms-hub/adapter-sdk";
 import type { ClientConfig } from "../config.ts";
 import { HubError } from "../errors.ts";
-import { AUTOMATED_BILLING_REASON, automatedBiller, isPersonContact, URGENT_BILLING_REASON } from "../decision/billing.ts";
+import {
+  AUTOMATED_BILLING_REASON, automatedBiller, BILLING_RULE_VERSION, isPersonContact, URGENT_BILLING_REASON,
+} from "../decision/billing.ts";
 import { classifyThread } from "./classifier.ts";
 
 export interface StoredAttachmentRecord {
@@ -737,7 +739,7 @@ export class SqliteStore {
 
   /**
    * Brings threads this build has not judged under the billing rule. Runs on every open, because an older build may
-   * have used the database since. The owner's own marks stay.
+   * have used the database since, or judged them by an earlier rule. The owner's own marks stay.
    */
   private adoptBillingRule(): void {
     // Older builds mark billing by triage or by label. Parsing every email again would hold up the start.
@@ -746,9 +748,9 @@ export class SqliteStore {
        WHERE t.channel IN ('gmail', 'email')
          AND (t.alert_key IS NOT NULL OR d.signals_json LIKE '%"billing_alert"%' OR t.labels_json LIKE '%"Billing Alert"%')
          AND t.alert_checked_id IS NOT (
-           SELECT m.id FROM messages m WHERE m.thread_id = t.id AND m.is_from_me = 0 AND m.deleted = 0
+           SELECT ? || m.id FROM messages m WHERE m.thread_id = t.id AND m.is_from_me = 0 AND m.deleted = 0
            ORDER BY m.ts DESC, m.id DESC LIMIT 1)`,
-    ).all() as SqlRow[];
+    ).all(`${BILLING_RULE_VERSION}:`) as SqlRow[];
     for (const row of rows) this.refreshAlertGroup(String(row.id));
     this.releaseContactAlerts();
     this.db.prepare(
@@ -775,7 +777,8 @@ export class SqliteStore {
       const text = formatMessagePlainText({ text: message.text, channel: thread.channel, extra: message.extra });
       biller = automatedBiller(`${thread.title}\n${text}`, message, this.findContactsForThread(thread));
     }
-    const next = [biller?.key ?? null, biller?.name ?? null, biller?.sender ?? null, latest ? String(latest.id) : null];
+    const checked = latest ? `${BILLING_RULE_VERSION}:${String(latest.id)}` : null;
+    const next = [biller?.key ?? null, biller?.name ?? null, biller?.sender ?? null, checked];
     const current = [row.alert_key, row.alert_name, row.alert_sender, row.alert_checked_id];
     if (next.some((value, i) => value !== (current[i] ?? null))) {
       this.db.prepare(

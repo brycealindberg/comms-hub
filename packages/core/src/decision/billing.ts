@@ -8,6 +8,9 @@ const BILLING_ALERT_RE =
 const SERVICE_ALERT_RE =
   /\b(?:outage|logged out|(?:site|server|service|production) (?:is |are )?(?:currently )?down|(?:api key|token|certificate|credentials?|domain)\b[^\n]{0,40}\b(?:expir(?:es|ed|ing)|revoked)|account (?:(?:has been|is|was) )?(?:now |temporarily )?(?:suspended|locked|compromised))\b/i;
 
+/** Raise this when a change to `automatedBiller` must also apply to stored mail. The next open then judges it again. */
+export const BILLING_RULE_VERSION = 2;
+
 export const URGENT_BILLING_REASON = "Billing or payment failure alert needs immediate attention";
 export const AUTOMATED_BILLING_REASON = "Automated billing alert: payment needs fixing, not an emergency";
 
@@ -42,6 +45,7 @@ const FILING_CLIENT_IDS = new Set(["unsorted", "notifications", "self_notes"]);
 const MACHINE_LOCAL_RE =
   /(?:^|[-_.])(?:no[-_.]?reply|do[-_.]?not[-_.]?reply|automated|alerts?|failed[-_.]?payments?|payment[-_.]?failed|dunning)(?:$|[-_.\d])/i;
 const NOTIFICATION_LOCAL_RE = /^notifications?$/i;
+const NOTIFICATION_HOST_RE = /^(?:notifications?|alerts?)\./;
 /** Shared mailboxes. A person may answer from one, so these need bulk-mail evidence too. */
 const BILLING_LOCAL_RE =
   /^(?:billing|invoices?|invoicing|receipts?|payments?|statements?|subscriptions?|autopay)$/i;
@@ -124,11 +128,13 @@ export function automatedBiller(
   if (RELAY_LOCAL_RE.test(local) || RELAY_NAME_RE.test(display)) return null;
 
   const processor = processorOf(domain);
+  // `acme@notification.acme.com`: the company itself, on a host that only sends.
+  const companyNotice = NOTIFICATION_HOST_RE.test(domain) && local === billerDomain(domain).split(".")[0];
   const automated =
     textExtra(message, "autoSubmitted").startsWith("auto-generated") ||
     MACHINE_LOCAL_RE.test(local) ||
     // GitHub, GitLab and forums relay people from notifications@, always with a List-Id.
-    (NOTIFICATION_LOCAL_RE.test(local) && !textExtra(message, "listId")) ||
+    ((NOTIFICATION_LOCAL_RE.test(local) || companyNotice) && !textExtra(message, "listId")) ||
     (BILLING_LOCAL_RE.test(local) && (processor !== null || hasBulkEvidence(message))) ||
     (processor !== null && (local === "service" || (/^(?:help|support)$/.test(local) && hasBulkEvidence(message))));
   if (!automated) return null;
