@@ -41,6 +41,7 @@ import type {
   SearchHit,
   SearchQuery,
   SearchResponse,
+  ThreadAlertGroup,
   ThreadDecision,
   ThreadMessagesResponse,
   TranscriptStatus,
@@ -52,10 +53,11 @@ import type {
   WebhookDelivery,
   WebhookEventFilter,
 } from "@comms-hub/contracts";
-import { formatMessage, formatMessagePreview, stripInvisiblePreheaderNoise, truncatePreview } from "@comms-hub/contracts";
+import { formatMessage, formatMessagePlainText, formatMessagePreview, stripInvisiblePreheaderNoise, truncatePreview } from "@comms-hub/contracts";
 import { normalizeEmail, normalizePhoneE164 } from "@comms-hub/adapter-sdk";
 import type { ClientConfig } from "../config.ts";
 import { HubError } from "../errors.ts";
+import { AUTOMATED_BILLING_REASON, automatedBiller, isPersonContact, URGENT_BILLING_REASON } from "../decision/billing.ts";
 import { classifyThread } from "./classifier.ts";
 
 export interface StoredAttachmentRecord {
@@ -498,8 +500,13 @@ const UNSCORED_NEEDS_YOU_MS = 14 * 86_400_000;
  * Waiting on the owner, by triage. A chat comes back once its snooze has passed (callers leave out running snoozes),
  * but a snooze that ended before triage deferred the chat says nothing about it.
  * Imported history was never triaged, so an untriaged chat only counts while recent.
+ * Only a biller's newest alert counts, whatever became of it, so handling that one does not bring back an older repeat.
  */
-const NEEDS_YOU_SQL = `t.needs_reply = 1 AND t.muted = 0 AND t.noise_kind IS NULL AND COALESCE(
+const NEEDS_YOU_SQL = `t.needs_reply = 1 AND t.muted = 0 AND t.noise_kind IS NULL AND (
+  t.alert_key IS NULL OR NOT EXISTS (
+    SELECT 1 FROM threads n WHERE n.alert_key = t.alert_key
+      AND (n.last_message_at > t.last_message_at OR (n.last_message_at = t.last_message_at AND n.id > t.id)))
+) AND COALESCE(
   (SELECT d.action IN ('needs_bryce_now', 'needs_bryce_today')
      OR (d.action = 'defer_snooze' AND COALESCE(t.snoozed_until, 0) > d.updated_at)
    FROM thread_decisions d WHERE d.thread_id = t.id),
@@ -684,12 +691,20 @@ export class SqliteStore {
       ["contact_role", "TEXT"],
       ["contact_role_title", "TEXT"],
       ["manual_override", "INTEGER NOT NULL DEFAULT 0"],
+      ["alert_key", "TEXT"],
+      ["alert_name", "TEXT"],
+      ["alert_sender", "TEXT"],
+      ["alert_checked_id", "TEXT"],
     ];
     for (const [column, ddl] of threadColumns) {
       if (!this.db.prepare("SELECT 1 FROM pragma_table_info('threads') WHERE name = ?").get(column)) {
         this.db.exec(`ALTER TABLE threads ADD COLUMN ${column} ${ddl}`);
       }
     }
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_threads_alert ON threads(alert_key, last_message_at, id) WHERE alert_key IS NOT NULL",
+    );
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_threads_alert_sender ON threads(alert_sender) WHERE alert_key IS NOT NULL");
     const contactColumns: readonly [string, string][] = [
       ["role", "TEXT"],
       ["role_title", "TEXT"],
@@ -715,8 +730,96 @@ export class SqliteStore {
       this.db.exec("UPDATE threads SET unread_count = 0 WHERE last_message_from_me = 1 AND unread_count > 0");
       this.db.exec("PRAGMA user_version = 1");
     }
+    this.withTransaction(() => this.adoptBillingRule());
 
     this.rebuildMutedHandles();
+  }
+
+  /**
+   * Brings threads this build has not judged under the billing rule. Runs on every open, because an older build may
+   * have used the database since. The owner's own marks stay.
+   */
+  private adoptBillingRule(): void {
+    // Older builds mark billing by triage or by label. Parsing every email again would hold up the start.
+    const rows = this.db.prepare(
+      `SELECT t.id FROM threads t LEFT JOIN thread_decisions d ON d.thread_id = t.id
+       WHERE t.channel IN ('gmail', 'email')
+         AND (t.alert_key IS NOT NULL OR d.signals_json LIKE '%"billing_alert"%' OR t.labels_json LIKE '%"Billing Alert"%')
+         AND t.alert_checked_id IS NOT (
+           SELECT m.id FROM messages m WHERE m.thread_id = t.id AND m.is_from_me = 0 AND m.deleted = 0
+           ORDER BY m.ts DESC, m.id DESC LIMIT 1)`,
+    ).all() as SqlRow[];
+    for (const row of rows) this.refreshAlertGroup(String(row.id));
+    this.releaseContactAlerts();
+    this.db.prepare(
+      `UPDATE thread_decisions SET action = 'needs_bryce_today', priority = 2, reason = ?
+       WHERE thread_id IN (SELECT id FROM threads WHERE alert_key IS NOT NULL) AND action = 'needs_bryce_now'
+         AND signals_json LIKE '%"billing_alert"%' AND signals_json NOT LIKE '%"user_override"%'`,
+    ).run(AUTOMATED_BILLING_REASON);
+  }
+
+  /** Files a thread under its biller while its newest inbound message is an automated billing alert. */
+  refreshAlertGroup(threadId: string): boolean {
+    const row = this.db.prepare("SELECT * FROM threads WHERE id = ?").get(threadId) as SqlRow | undefined;
+    if (!row || (row.channel !== "gmail" && row.channel !== "email")) return false;
+    const latest = this.db
+      .prepare(
+        `SELECT * FROM messages WHERE thread_id = ? AND is_from_me = 0 AND deleted = 0
+         ORDER BY ts DESC, id DESC LIMIT 1`,
+      )
+      .get(threadId) as SqlRow | undefined;
+    let biller: ReturnType<typeof automatedBiller> = null;
+    if (latest) {
+      const thread = this.mapThreadRow(row);
+      const message = this.mapMessageRow(latest);
+      const text = formatMessagePlainText({ text: message.text, channel: thread.channel, extra: message.extra });
+      biller = automatedBiller(`${thread.title}\n${text}`, message, this.findContactsForThread(thread));
+    }
+    const next = [biller?.key ?? null, biller?.name ?? null, biller?.sender ?? null, latest ? String(latest.id) : null];
+    const current = [row.alert_key, row.alert_name, row.alert_sender, row.alert_checked_id];
+    if (next.some((value, i) => value !== (current[i] ?? null))) {
+      this.db.prepare(
+        "UPDATE threads SET alert_key = ?, alert_name = ?, alert_sender = ?, alert_checked_id = ? WHERE id = ?",
+      ).run(...next, threadId);
+    }
+    return biller !== null;
+  }
+
+  /** Gives grouped alerts back their urgency once their sender is a contact who counts as a person. */
+  private releaseContactAlerts(contact?: CommsContact): void {
+    const rows = (contact
+      ? isPersonContact(contact)
+        ? contact.identities.flatMap((i) => this.db
+          .prepare("SELECT id FROM threads WHERE alert_key IS NOT NULL AND alert_sender = ?")
+          .all(normalizeEmail(i.handle)))
+        : []
+      : this.db.prepare(
+          `SELECT DISTINCT t.id FROM threads t
+           JOIN contact_identities i ON i.normalized_handle = t.alert_sender
+           JOIN contacts c ON c.id = i.contact_id
+           WHERE t.alert_key IS NOT NULL
+             AND (c.vip_hold = 1 OR c.role IS NOT NULL OR c.client_id IS NOT NULL OR c.extra_client_ids_json != '[]')`,
+        ).all()) as SqlRow[];
+    const restore = this.db.prepare(
+      `UPDATE thread_decisions SET action = 'needs_bryce_now', priority = 0, reason = ?
+       WHERE thread_id = ? AND action = 'needs_bryce_today' AND priority = 2
+         AND signals_json LIKE '%"billing_alert"%' AND signals_json NOT LIKE '%"user_override"%'`,
+    );
+    for (const id of new Set(rows.map((row) => String(row.id)))) {
+      if (!this.refreshAlertGroup(id)) restore.run(URGENT_BILLING_REASON, id);
+    }
+  }
+
+  private alertGroup(row: SqlRow): ThreadAlertGroup | null {
+    if (!row.alert_key) return null;
+    const ts = Number(row.last_message_at);
+    const { count } = this.db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM threads
+         WHERE alert_key = ? AND (last_message_at < ? OR (last_message_at = ? AND id <= ?))`,
+      )
+      .get(String(row.alert_key), ts, ts, String(row.id)) as SqlRow;
+    return { kind: "billing", key: String(row.alert_key), name: String(row.alert_name), count: Number(count) };
   }
 
   setSelfHandles(handles: readonly string[]): void {
@@ -1267,7 +1370,9 @@ export class SqliteStore {
         );
       }
       this.contactIndex = null;
-      return this.getContactById(contactId)!;
+      const contact = this.getContactById(contactId)!;
+      this.releaseContactAlerts(contact);
+      return contact;
     });
   }
 
@@ -1312,6 +1417,7 @@ export class SqliteStore {
       }
       this.contactIndex = null;
       const threadsUpdated = this.backfillContactNames(now);
+      this.releaseContactAlerts();
       return { ok: true, synced: req.contacts.length, identities, threadsUpdated };
     });
   }
@@ -1962,6 +2068,7 @@ export class SqliteStore {
         Date.now(),
         threadId,
       );
+    this.refreshAlertGroup(threadId);
   }
 
   private classifyThreadRow(input: {
@@ -2291,6 +2398,7 @@ export class SqliteStore {
     const noiseKind = row.noise_kind ? (String(row.noise_kind) as NoiseKind) : null;
     const contactRole = row.contact_role ? (String(row.contact_role) as ContactRole) : null;
     const contactRoleTitle = row.contact_role_title ? String(row.contact_role_title) : null;
+    const alertGroup = this.alertGroup(row);
     return {
       id: String(row.id),
       channel: String(row.channel),
@@ -2316,6 +2424,7 @@ export class SqliteStore {
       ...(noiseKind ? { noiseKind } : {}),
       ...(contactRole ? { contactRole } : {}),
       ...(contactRoleTitle ? { contactRoleTitle } : {}),
+      ...(alertGroup ? { alertGroup } : {}),
     };
   }
 

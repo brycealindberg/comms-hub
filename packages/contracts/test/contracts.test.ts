@@ -78,6 +78,13 @@ test("grouping, needs-you filtering, unread summary, and relative age are Hermes
     ["t1", "t3"],
   );
 
+  const alert = (id: string, lastMessageAt: number, over: Partial<CommsThread> = {}) => makeThread({
+    id, lastMessageAt, needsReply: true, alertGroup: { kind: "billing", key: "host.example", name: "Host", count: 1 }, ...over,
+  });
+  const ids = (threads: CommsThread[]) => filterNeedsYou(threads, now).map((t) => t.id);
+  assert.deepEqual(ids([alert("a1", now - 2), alert("a2", now - 1), t3]), ["a2", "t3"]);
+  assert.deepEqual(ids([alert("a1", now - 2), alert("a2", now - 1, { snoozedUntil: now + 1 }), t3]), ["t3"]);
+
   const groups = groupThreadsByClient([t1, t2, t3], [], now);
   assert.equal(groups.length, 2);
   assert.equal(groups[0]!.clientId, "acme");

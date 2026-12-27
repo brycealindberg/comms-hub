@@ -71,6 +71,7 @@ export class DecisionEngine {
     const recent = this.store.getRecentMessages(thread.id, this.maxMessagesContext);
     const latest = recent[recent.length - 1] ?? null;
     const contacts = this.store.findContactsForThread(thread);
+    this.store.refreshAlertGroup(thread.id);
     return evaluateDeterministicDecision({
       thread,
       latestMessage: latest,
@@ -183,6 +184,7 @@ export class DecisionEngine {
       hoursSinceLastMessage,
       allowNoiseDowngrade: det.allowNoiseDowngrade,
       floorAction: det.floorAction,
+      automatedBilling: det.automatedBilling,
     });
 
     // Skip stale write if a newer message arrived while the model was running.
