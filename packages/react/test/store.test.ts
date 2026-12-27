@@ -468,3 +468,25 @@ test("a needsYou list drops a chat once triage hands it to someone else", async 
   store.applyEvent({ kind: "decision.updated", threadId: "t", seq: 1, ts: 2, decision: decision("fyi_keep") });
   assert.equal(store.getSnapshot().threads.length, 0);
 });
+
+test("a needsYou list keeps one row per biller as repeats arrive", async () => {
+  const alert = (id: string, lastMessageAt: number, needsReply = true): CommsThread => ({
+    ...thread, id, lastMessageAt, needsReply,
+    alertGroup: { kind: "billing", key: "host.example", name: "Host", count: 1 },
+    decision: {
+      threadId: id, evaluatedMessageId: "m", policyVersion: "v1", tier: "deterministic", action: "needs_bryce_today",
+      priority: 2, confidence: 1, owner: "bryce", reason: "", signals: ["billing_alert"], latencyMs: 0, createdAt: 1,
+    },
+  });
+  const store = new CommsHubStore(fake({
+    listThreads: async () => ({ threads: [alert("a", 10)], nextCursor: null, clients: [], totalUnread: 0, totalNeedsReply: 1 }),
+  }));
+  await store.loadThreads({ needsYou: true });
+  const ids = () => store.getSnapshot().threads.map((v) => v.id);
+  store.applyEvent({ kind: "thread.updated", thread: alert("b", 20), seq: 1, ts: 2 });
+  assert.deepEqual(ids(), ["b"]);
+  store.applyEvent({ kind: "thread.updated", thread: alert("a", 10), seq: 2, ts: 3 });
+  assert.deepEqual(ids(), ["b"]);
+  store.applyEvent({ kind: "thread.updated", thread: alert("b", 20, false), seq: 3, ts: 4 });
+  assert.deepEqual(ids(), []);
+});

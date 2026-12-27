@@ -9,6 +9,7 @@ import {
   type ThreadDecision,
 } from "@comms-hub/contracts";
 import { MONEY_RE } from "../policy/gate.ts";
+import { AUTOMATED_BILLING_REASON, automatedBiller, isBillingAlertText } from "./billing.ts";
 
 export interface DeterministicDecisionInput {
   readonly thread: CommsThread;
@@ -26,10 +27,9 @@ export interface DeterministicDecisionResult {
   readonly needsModel: boolean;
   readonly allowNoiseDowngrade: boolean;
   readonly floorAction: DecisionAction | null;
+  /** An automated billing alert. The model may not make it more urgent. */
+  readonly automatedBilling?: boolean;
 }
-
-const BILLING_URGENT_RE =
-  /\b(card declined|not enough credit|payment\b[^.\n]{0,40}\b(unsuccessful|failed|declined|could not be processed)|unable to renew|nonsufficient funds|\bnsf\b|account balance is getting low|low account balance|spending cutoff|avoid account closure|payment failed|past due)\b/i;
 
 const ACTIONABLE_URGENT_ALERT_RE =
   /\b(whatsapp alerts number was logged out|action required:|api key\b[^.\n]{0,40}\b(?:expir(?:es|ing)|revok)|(?:token|certificate|credential|domain)\b[^.\n]{0,30}\bexpir(?:es|ing)\b|account (?:suspended|locked|compromised)|production (?:down|outage)|site is down|server is down)\b/i;
@@ -217,8 +217,20 @@ export function evaluateDeterministicDecision(
     };
   }
 
-  if (BILLING_URGENT_RE.test(combined)) {
+  if (isBillingAlertText(combined)) {
     signals.push("billing_alert");
+    if (latestMessage && automatedBiller(latestMessage, contacts)) {
+      return {
+        decision: makeDecision("needs_bryce_today", 0.96, AUTOMATED_BILLING_REASON, {
+          priority: 2,
+          suggestedReplyIntent: "Check billing account and resolve payment issue",
+        }),
+        needsModel: false,
+        allowNoiseDowngrade: false,
+        floorAction: "needs_bryce_today",
+        automatedBilling: true,
+      };
+    }
     return {
       decision: makeDecision(
         "needs_bryce_now",

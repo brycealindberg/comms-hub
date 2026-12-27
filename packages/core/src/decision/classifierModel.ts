@@ -16,6 +16,7 @@ export interface DecisionModelInput {
   readonly hoursSinceLastMessage: number;
   readonly allowNoiseDowngrade: boolean;
   readonly floorAction: DecisionAction | null;
+  readonly automatedBilling?: boolean;
 }
 
 export interface DecisionModelOutput {
@@ -43,8 +44,8 @@ const SYSTEM_PROMPT = [
   "You are a fast, strict message triage classifier for a solo founder/engineer.",
   "Classify the thread into ONE action bucket and return ONLY a single JSON object (no markdown, no prose).",
   "Actions:",
-  "- needs_bryce_now (priority 0): Urgent decision, billing/money failure, live outage, blocked/angry client, time-sensitive VIP/personal ask.",
-  "- needs_bryce_today (priority 1): Real human expecting the owner's reply, question, or approval (non-emergency).",
+  "- needs_bryce_now (priority 0): Urgent decision, billing/money failure reported by a person, live outage, blocked/angry client, time-sensitive VIP/personal ask.",
+  "- needs_bryce_today (priority 1): Real human expecting the owner's reply, question, or approval (non-emergency). An automated billing alert (payment failed, past due) also goes here, with priority 2.",
   "- delegate_or_agent (priority 2): Actionable dev/ops/research task an AI agent or team member can handle first and report back.",
   "- waiting_on_other (priority 3): Ball is in the other person's court; nothing for the owner right now.",
   "- defer_snooze (priority 3): Real human / low urgency; safe to review tomorrow or in a digest.",
@@ -88,6 +89,7 @@ function applyGuardrails(
   confidence: number,
   input: DecisionModelInput,
 ): DecisionAction {
+  if (input.automatedBilling) return "needs_bryce_today";
   let action = rawAction;
 
   if (!input.allowNoiseDowngrade && action === "archive_noise") {
@@ -239,8 +241,9 @@ export class HttpDecisionModelProvider implements DecisionModelProvider {
         : "needs_bryce_today";
     const confidence = clampConfidence(parsed.confidence);
     const action = applyGuardrails(rawAction, confidence, input);
-    const priority =
-      action === rawAction ? clampPriority(parsed.priority, action) : actionPriority(action);
+    const priority = input.automatedBilling
+      ? 2
+      : action === rawAction ? clampPriority(parsed.priority, action) : actionPriority(action);
     const owner: DecisionOwner =
       action === rawAction && typeof parsed.owner === "string" && VALID_OWNERS.has(parsed.owner)
         ? (parsed.owner as DecisionOwner)

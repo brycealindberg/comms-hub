@@ -66,6 +66,7 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     snoozedUntil: nullable("integer"), muted: bool, pendingOutboxCount: int, "labels?": list(str),
     "noiseKind?": orNull(oneOf(NOISE_KINDS)), "contactRole?": orNull(oneOf(CONTACT_ROLES)),
     "contactRoleTitle?": nullable("string"), "decision?": orNull(ref("ThreadDecision")),
+    "alertGroup?": orNull(obj({ kind: oneOf(["billing"]), key: str, name: str, count: int })),
   }),
   ThreadResponse: obj({ thread: ref("Thread") }),
   ChannelHealth: obj({

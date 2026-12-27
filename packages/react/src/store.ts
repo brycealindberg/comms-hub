@@ -1,3 +1,4 @@
+import { newestOfAlertGroups } from "@comms-hub/contracts";
 import type {
   AttachmentUploadRequest,
   ChannelId,
@@ -86,8 +87,9 @@ function patchList(list: List, t: CommsThread) {
     (!q.excludeNoise || !t.noiseKind) &&
     (q.includeSnoozed || !t.snoozedUntil || t.snoozedUntil <= Date.now()) &&
     (!q.cursor || threads.some((v) => v.id === t.id));
-  const next = threads.filter((v) => v.id !== t.id);
+  let next = threads.filter((v) => v.id !== t.id);
   if (include) next.push(t);
+  if (q.needsYou) next = newestOfAlertGroups(next, [...threads, t]);
   next.sort((a, b) => b.lastMessageAt - a.lastMessageAt || b.id.localeCompare(a.id));
   return { ...list, threads: next.slice(0, Math.min(200, Math.max(1, q.limit ?? 50))) };
 }

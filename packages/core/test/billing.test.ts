@@ -1,0 +1,239 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test, { type TestContext } from "node:test";
+import type { CommsContact, CommsMessage, CommsThread, InboundEvent } from "@comms-hub/contracts";
+import { createMemoryHub, evaluateDeterministicDecision, SqliteStore } from "../src/index.ts";
+import { automatedBiller } from "../src/decision/billing.ts";
+
+const NOW = 1_798_000_000_000;
+const DAY = 86_400_000;
+
+interface Mail {
+  readonly id: string;
+  readonly from: string;
+  readonly name?: string;
+  readonly ts?: number;
+}
+
+function mail({ id, from, name = from, ts = NOW - 1_000 }: Mail): InboundEvent {
+  return {
+    kind: "message.upserted", channel: "gmail", accountId: "acct",
+    thread: { externalId: id, accountId: "acct", title: "Payment failed", isGroup: false, participantHandles: [from] },
+    message: {
+      channel: "gmail", externalId: `${id}:${ts}`, sender: name, senderId: from, isFromMe: false, ts,
+      text: "Your payment failed. Please update your card.", edits: [], deleted: false, reactions: [],
+      attachments: [], truncated: false,
+    },
+  };
+}
+
+function setup(t: TestContext) {
+  const hub = createMemoryHub({
+    nowFn: () => NOW,
+    fetchImpl: async () => { throw new Error("No upstream requests permitted"); },
+  });
+  t.after(() => hub.stop());
+  const add = (m: Mail) => hub.ingestInboundEvent(mail(m)).thread!;
+  const rows = () => {
+    const page = hub.listThreads({ needsYou: true });
+    assert.equal(page.totalNeedsYou, page.threads.length, "the count matches the rows");
+    return page.threads.map((x) => x.externalId);
+  };
+  return { hub, add, rows };
+}
+
+const message = (from: string, name: string, extra: Record<string, unknown> = {}, threadId = "t"): CommsMessage => ({
+  id: "m", externalId: "m", threadId, channel: "gmail", sender: name, senderId: from, isFromMe: false, ts: NOW,
+  text: "Payment failed", edits: [], deleted: false, reactions: [], attachments: [], truncated: false, extra,
+});
+
+test("only senders that are clearly machines count as automated billers", () => {
+  const biller = (from: string, name = "Acme", extra = {}) => automatedBiller(message(from, name, extra), []);
+  for (const from of [
+    "no-reply@acme.example", "noreply-123@acme.example", "acme-noreply@acme.example", "alerts@acme.example",
+    "notifications@acme.example", "failed-payments@acme.example", "billing@stripe.com", "service@paypal.com",
+  ]) assert.ok(biller(from), from);
+  assert.ok(biller("billing@acme.example", "Acme", { labelIds: ["CATEGORY_UPDATES"] }));
+  assert.ok(biller("hello@acme.example", "Acme", { autoSubmitted: "auto-generated" }));
+
+  assert.equal(biller("jane@acme.example", "Jane"), null);
+  assert.equal(biller("billing@acme.example", "Jane at Acme"), null, "a shared mailbox alone proves nothing");
+  assert.equal(biller("jane@stripe.com", "Jane"), null, "an employee of a processor");
+  assert.equal(biller("jane@acme.example", "Jane", { precedence: "list", listUnsubscribe: "<x>" }), null, "a mailing list");
+  assert.equal(biller("jane@acme.example", "Jane", { autoSubmitted: "auto-replied" }), null, "an out-of-office reply");
+  assert.equal(biller("notifications@github.com", "jane", { listId: "org/repo" }), null, "a relayed comment");
+  assert.equal(biller("comments-noreply@docs.google.com", "Jane (Google Docs)"), null);
+  assert.equal(biller("no-reply@helpdesk.example", "Jane via Helpdesk"), null);
+  assert.equal(automatedBiller({ ...message("no-reply@acme.example", "A"), channel: "imessage" }, []), null);
+});
+
+test("a biller is its domain, plus the merchant when a processor mails for many", () => {
+  const biller = (from: string, name: string, threadId = "t") => automatedBiller(message(from, name, {}, threadId), [])!;
+  const key = (...args: Parameters<typeof biller>) => biller(...args).key;
+  assert.equal(key("no-reply@acme.example", "Acme"), key("alerts@mail.acme.example", "Acme Billing"));
+  assert.equal(biller("no-reply@acme.example", "Acme Billing").name, "Acme");
+  assert.equal(biller("no-reply@mail.acme.example", "no-reply@mail.acme.example").name, "Acme");
+  assert.equal(key("no-reply@shop.co.uk", "Shop"), "shop.co.uk");
+  assert.equal(key("no-reply@mail.co.uk", "Mail"), "mail.co.uk");
+
+  assert.equal(key("billing@stripe.com", "Fig LLC"), key("failed-payments@stripe.com", "FIG  LLC"));
+  assert.notEqual(key("billing@stripe.com", "Fig LLC"), key("billing@stripe.com", "Plum Inc"));
+  // Signed by the processor itself, so the merchant is unknown.
+  assert.notEqual(key("billing@stripe.com", "Stripe", "a"), key("billing@stripe.com", "Stripe", "b"));
+  assert.notEqual(key("billing@paddle.com", "Paddle.com", "a"), key("billing@paddle.com", "Paddle.com", "b"));
+  assert.equal(
+    key("failed-payments+acct_1x@stripe.com", "Stripe", "a"), key("failed-payments+acct_1x@stripe.com", "Stripe", "b"),
+  );
+});
+
+test("a person, client or VIP reporting a failed payment stays urgent, and so do other alerts", () => {
+  const thread: CommsThread = {
+    id: "t", channel: "gmail", accountId: "acct", externalId: "t", clientId: "acme", title: "Account",
+    isGroup: false, participantHandles: [], lastMessageAt: NOW, lastMessagePreview: "", lastMessageSender: "",
+    lastMessageFromMe: false, needsReply: true, unreadCount: 1, snoozedUntil: null, muted: false, pendingOutboxCount: 0,
+  };
+  const contact = (handle: string, extra: Partial<CommsContact>): CommsContact => ({
+    id: "c", displayName: "C", doNotContact: false, vipHold: false, identities: [{ channel: "gmail", handle }],
+    updatedAt: NOW, ...extra,
+  });
+  const judge = (latestMessage: CommsMessage, contacts: CommsContact[] = []) => evaluateDeterministicDecision({
+    thread, latestMessage, recentMessages: [], contacts, policyVersion: "v1", now: NOW,
+  });
+  for (const urgent of [
+    judge(message("jane@acme.example", "Jane")),
+    judge(message("no-reply@acme.example", "Acme"), [contact("no-reply@acme.example", { role: "client" })]),
+    judge(message("no-reply@acme.example", "Acme"), [contact("no-reply@acme.example", { vipHold: true })]),
+  ]) {
+    assert.deepEqual([urgent.decision.action, urgent.decision.priority], ["needs_bryce_now", 0]);
+    assert.equal(urgent.floorAction, "needs_bryce_now");
+    assert.ok(urgent.decision.signals.includes("billing_alert"));
+  }
+  // A client who is merely copied in did not write the alert.
+  const copied = judge(message("no-reply@host.example", "Host"), [contact("jane@acme.example", { role: "client" })]);
+  assert.deepEqual([copied.decision.action, copied.decision.priority], ["needs_bryce_today", 2]);
+
+  for (const text of ["Your API key expires tomorrow", "Your account is locked: account locked", "Production outage"]) {
+    const { decision } = judge({ ...message("no-reply@host.example", "Host"), text });
+    assert.deepEqual([decision.action, decision.priority], ["needs_bryce_now", 0], text);
+  }
+});
+
+test("needs me shows a biller's newest alert, and Done or Snooze on it brings no older one back", (t) => {
+  const { hub, add, rows } = setup(t);
+  const from = "no-reply@host.example";
+  const name = "Host Billing";
+  const oldest = add({ id: "try-1", from, name, ts: NOW - 4 * DAY });
+  add({ id: "jane", from: "jane@acme.example", name: "Jane", ts: NOW - 3 * DAY });
+  add({ id: "try-2", from, name, ts: NOW - 2 * DAY });
+  const newest = add({ id: "try-3", from, name, ts: NOW - DAY });
+  assert.deepEqual(newest.alertGroup, { kind: "billing", key: "host.example", name: "Host", count: 3 });
+  assert.deepEqual(rows(), ["try-3", "jane"]);
+
+  hub.submitDecisionFeedback(newest.id, { actualAction: "fyi_keep" });
+  assert.deepEqual(rows(), ["jane"]);
+
+  const repeat = add({ id: "try-4", from, name, ts: NOW - 5_000 });
+  assert.equal(repeat.alertGroup?.count, 4);
+  assert.deepEqual(rows(), ["try-4", "jane"], "a repeat after Done is one new row");
+
+  hub.updateThreadState(repeat.id, { snoozedUntil: NOW + DAY });
+  assert.deepEqual(rows(), ["jane"]);
+  const last = add({ id: "try-5", from, name, ts: NOW - 1_000 });
+  assert.deepEqual(rows(), ["try-5", "jane"], "a repeat after Snooze is one new row");
+
+  hub.updateThreadState(last.id, { muted: true });
+  assert.deepEqual(rows(), ["jane"]);
+
+  // Older alerts stay in All and in search, untouched.
+  const all = hub.listThreads({ includeSnoozed: true }).threads;
+  assert.equal(all.filter((x) => x.alertGroup?.key === "host.example").length, 5);
+  assert.equal(all.find((x) => x.id === oldest.id)?.alertGroup?.count, 1);
+  assert.equal(all.find((x) => x.id === oldest.id)?.needsReply, true);
+  assert.equal(all.find((x) => x.externalId === "jane")?.alertGroup, undefined);
+  assert.ok(hub.search({ q: "payment failed" }).hits.some((h) => h.message.threadId === oldest.id));
+});
+
+test("merchants on one processor keep their own rows", (t) => {
+  const { add, rows } = setup(t);
+  add({ id: "fig-1", from: "billing@stripe.com", name: "Fig LLC", ts: NOW - 4_000 });
+  add({ id: "plum-1", from: "billing@stripe.com", name: "Plum Inc", ts: NOW - 3_000 });
+  add({ id: "fig-2", from: "billing@stripe.com", name: "Fig LLC", ts: NOW - 2_000 });
+  assert.deepEqual(rows(), ["fig-2", "plum-1"]);
+});
+
+test("a person writing in a billing thread takes it out of the group", (t) => {
+  const { add, rows } = setup(t);
+  const from = "no-reply@host.example";
+  add({ id: "a", from, ts: NOW - 4_000 });
+  add({ id: "b", from, ts: NOW - 3_000 });
+  const taken = add({ id: "a", from: "jane@host.example", name: "Jane", ts: NOW - 2_000 });
+  assert.equal(taken.alertGroup, undefined);
+  assert.equal(taken.decision?.priority, 0);
+  assert.deepEqual(rows(), ["a", "b"]);
+});
+
+test("paging across folded rows neither skips nor repeats one", (t) => {
+  const { hub, add, rows } = setup(t);
+  for (let i = 0; i < 24; i += 1) {
+    const ts = NOW - 100_000 + Math.floor(i / 3) * 1_000; // Three threads share each timestamp.
+    if (i % 4 === 0) add({ id: `person-${i}`, from: `p${i}@acme.example`, name: `P${i}`, ts });
+    else add({ id: `bill-${i}`, from: `no-reply@host${i % 4}.example`, ts });
+  }
+  const seen: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = hub.listThreads({ needsYou: true, limit: 2, cursor });
+    assert.equal(page.totalNeedsYou, 9);
+    seen.push(...page.threads.map((x) => x.externalId));
+    cursor = page.nextCursor ?? undefined;
+  } while (cursor);
+  assert.equal(seen.length, 9, "six people and three billers");
+  assert.equal(new Set(seen).size, 9);
+  assert.deepEqual(seen, rows());
+});
+
+test("alerts stored under the old rule are ranked and grouped when the hub opens the database", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "comms-billing-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "hub.db");
+  const before = new SqliteStore(path);
+  const ids = new Map<string, string>();
+  const store = (m: Mail, signals: string[]) => {
+    const { thread } = before.ingestEvent(mail(m));
+    ids.set(m.id, thread!.id);
+    before.upsertThreadDecision({
+      threadId: thread!.id, evaluatedMessageId: "m", policyVersion: "v1", tier: "deterministic", action: "needs_bryce_now",
+      priority: 0, confidence: 1, owner: "bryce", reason: "old", signals, latencyMs: 0, createdAt: NOW,
+    });
+  };
+  const from = "no-reply@host.example";
+  store({ id: "old", from, ts: NOW - 3_000 }, ["billing_alert"]);
+  store({ id: "new", from, ts: NOW - 2_000 }, ["billing_alert"]);
+  store({ id: "person", from: "jane@acme.example", name: "Jane", ts: NOW - 1_000 }, ["billing_alert"]);
+  store({ id: "marked", from: "no-reply@other.example", ts: NOW - 500 }, ["billing_alert", "user_override"]);
+  // Imported, so labelled but never triaged.
+  before.ingestEvent(mail({ id: "imported", from, ts: NOW - 4_000 }));
+  before.close();
+
+  // The shape an older build left behind.
+  const old = new DatabaseSync(path);
+  old.exec(`DROP INDEX idx_threads_alert;
+    ALTER TABLE threads DROP COLUMN alert_key; ALTER TABLE threads DROP COLUMN alert_name; PRAGMA user_version = 1`);
+  old.close();
+
+  for (const run of ["upgrade", "restart"]) {
+    const after = new SqliteStore(path);
+    const page = after.listThreads({ needsYou: true }, NOW);
+    assert.deepEqual(page.threads.map((x) => x.externalId), ["marked", "person", "new"], run);
+    assert.equal(page.totalNeedsYou, 3);
+    assert.deepEqual(page.threads.map((x) => x.decision?.priority), [0, 0, 2]);
+    assert.equal(page.threads[2]?.decision?.action, "needs_bryce_today");
+    assert.equal(page.threads[2]?.alertGroup?.count, 3);
+    assert.equal(after.getThreadDecision(ids.get("old")!)?.priority, 2);
+    assert.equal(after.getThread(ids.get("old")!)?.needsReply, true);
+    after.close();
+  }
+});

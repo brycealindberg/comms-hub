@@ -165,6 +165,16 @@ export interface ClientRoute {
   readonly repoPath?: string | null;
 }
 
+/** Repeat automated alerts from one sender, shown as one row in Needs me. */
+export interface ThreadAlertGroup {
+  readonly kind: "billing";
+  /** Opaque. Equal keys mean the same biller. */
+  readonly key: string;
+  readonly name: string;
+  /** Billing threads from this biller up to and including this one. On the newest thread, that is all of them. */
+  readonly count: number;
+}
+
 export interface CommsThread {
   readonly id: string;
   readonly channel: ChannelId;
@@ -189,6 +199,7 @@ export interface CommsThread {
   readonly contactRole?: ContactRole | null;
   readonly contactRoleTitle?: string | null;
   readonly decision?: ThreadDecision | null;
+  readonly alertGroup?: ThreadAlertGroup | null;
 }
 
 export interface FullReadEnvelope {
