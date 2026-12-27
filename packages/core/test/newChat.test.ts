@@ -288,6 +288,92 @@ test("a chat the hub already had under another id takes over the prepared one, a
   assert.deepEqual([next.newChat, next.threadId], [false, known.id]);
 });
 
+test("a first message never joins a group or a chat that holds someone else's address", async (t) => {
+  const bea = message("whatsapp", BEA, { room: "!bea", text: "Bea's chat" });
+  const inGroup = (event: InboundEvent): InboundEvent =>
+    event.kind === "message.upserted" ? { ...event, thread: { ...event.thread, isGroup: true } } : event;
+  const mine = { room: "!bea", id: "$first", fromMe: true, text: "Hi Ada" };
+  const LOOKALIKE = `+44${ADA.slice(2)}`;
+  const cases: Record<string, { had?: InboundEvent; sentTo?: string; report?: InboundEvent }> = {
+    "id in the send result": { had: bea, sentTo: "!bea" },
+    "id in the send result, a number with the same last digits": {
+      had: message("whatsapp", LOOKALIKE, { room: "!bea" }), sentTo: "!bea",
+    },
+    "id in the send result, only the sender is known": {
+      had: message("whatsapp", BEA, { room: "!bea", handles: ["1@lid"] }), sentTo: "!bea",
+    },
+    "id in the send result, a group": {
+      had: inGroup(message("whatsapp", "1@lid", { room: "!bea", handles: ["1@lid", ADA] })), sentTo: "!bea",
+    },
+    "same message": { had: bea, report: message("whatsapp", BEA, mine) },
+    "same message, hidden id in the report": { had: bea, report: message("whatsapp", "1@lid", mine) },
+    "same message, a chat the hub did not have": { report: message("whatsapp", BEA, mine) },
+    "same message, a group": { report: inGroup(message("whatsapp", "1@lid", mine)) },
+    "same number": { had: bea, report: message("whatsapp", ADA, { room: "!bea" }) },
+  };
+  for (const [name, { had, sentTo, report }] of Object.entries(cases)) {
+    await t.test(name, async (t) => {
+      const log = t.mock.method(console, "error", () => {});
+      const { hub, contact, confirm, sent } = await setup(t, {
+        onSend: () => ({ outcome: "sent", externalMessageId: `$${sent.length === 1 ? "first" : sent.length}`, externalThreadId: sentTo, ts: NOW }),
+      });
+      contact("c-ada", "Ada", { whatsapp: ADA });
+      const other = had && hub.ingestInboundEvent(had).thread!;
+      const first = await hub.prepareNewChat({ channel: "whatsapp", address: ADA, text: "Hi Ada" });
+      const second = await hub.prepareNewChat({ channel: "whatsapp", address: ADA, text: "Hello Ada, a question" });
+      await confirm(first);
+      // A channel repeats its reports on every sync.
+      for (const event of report ? [report, report] : []) hub.ingestInboundEvent(event);
+
+      assert.equal(hub.store.getThread(first.threadId)?.externalId, jid(ADA));
+      assert.deepEqual(hub.getThreadMessages(first.threadId).messages.map((m) => m.text), ["Hi Ada"]);
+      assert.equal(hub.store.getOutboxByDraftId(second.draftId)?.threadId, first.threadId);
+      if (other) {
+        assert.deepEqual(hub.store.getThread(other.id)?.participantHandles, other.participantHandles);
+        assert.ok(hub.getThreadMessages(other.id).messages.every((m) => !m.isFromMe));
+      } else {
+        assert.equal(hub.store.getThreadByExternal("whatsapp", "default", "!bea"), null);
+      }
+      await assert.rejects(confirm(second, { raceOk: true }), failsWith("gate_denied", "resendOk"));
+
+      const next = await hub.prepareNewChat({ channel: "whatsapp", address: ADA, text: "One more thing" });
+      assert.equal(next.threadId, first.threadId);
+      await confirm(next);
+      assert.deepEqual(sent.map((r) => r.externalThreadId), [jid(ADA), jid(ADA)]);
+
+      const lines = log.mock.calls.map((call) => call.arguments.join(" "));
+      assert.equal(lines.length, 1, lines.join("\n"));
+      assert.match(lines[0]!, /whatsapp reported a new chat/);
+      assert.doesNotMatch(lines[0]!, /5550100|Ada|Bea|!bea/);
+    });
+  }
+});
+
+test("a first message joins a chat with only a hidden id, or with another number of the same contact", async (t) => {
+  for (const [name, handle] of [["hidden id", "1@lid"], ["same contact", BEA]] as const) {
+    for (const way of ["send result", "same message"] as const) {
+      await t.test(`${name}, ${way}`, async (t) => {
+        const { hub, confirm } = await setup(t, {
+          onSend: () => ({
+            outcome: "sent", externalMessageId: "$first", ts: NOW, externalThreadId: way === "send result" ? "!known" : undefined,
+          }),
+        });
+        hub.upsertContact({
+          id: "c-ada", displayName: "Ada",
+          identities: [ADA, BEA].map((number) => ({ channel: "whatsapp", handle: number })),
+        });
+        const known = hub.ingestInboundEvent(message("whatsapp", handle, { room: "!known", text: "Old" })).thread!;
+        const draft = await hub.prepareNewChat({ channel: "whatsapp", address: ADA, text: "Hi Ada" });
+        await confirm(draft);
+        hub.ingestInboundEvent(message("whatsapp", handle, { room: "!known", id: "$first", fromMe: true, text: "Hi Ada" }));
+        assert.deepEqual(hub.listThreads().threads.map((x) => x.id), [known.id]);
+        const next = await hub.prepareNewChat({ channel: "whatsapp", address: ADA, text: "One more thing" });
+        assert.deepEqual([next.newChat, next.threadId], [false, known.id]);
+      });
+    }
+  }
+});
+
 test("a second first message says that an earlier one may have gone out, whatever became of it", async (t) => {
   const sentAs = (externalThreadId?: string): AdapterSendResult =>
     ({ outcome: "sent", externalMessageId: "$first", ts: NOW, externalThreadId });

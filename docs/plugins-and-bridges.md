@@ -91,7 +91,7 @@ Outcomes: a 4xx response becomes `failed_before_send`. A 5xx response, a timeout
 
 Set `capabilities.startChats` to `true` only if `POST /send` can open a chat. `externalThreadId` is then the address: `+` and digits, or an email. Name the sending account in the `GET /health` details, as `accountId` or as `accounts: [{ "accountId", "email"?, "status"? }]`. Without it the hub refuses new chats.
 
-Return the channel's own id for the new chat as `externalThreadId`. If the bridge cannot, the hub joins the two when an event reports a one-to-one chat with that address in `thread.participantHandles`, or with the `externalMessageId` that the send returned.
+Return the channel's own id for the new chat as `externalThreadId`. If the bridge cannot, the hub joins the two when an event reports a one-to-one chat with that address in `thread.participantHandles`, or with the `externalMessageId` that the send returned. It never joins a group, or a chat that holds a phone number or email of someone else. It then logs the mismatch and keeps the two chats apart.
 
 ## Push webhooks
 
