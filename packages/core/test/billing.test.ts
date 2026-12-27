@@ -88,6 +88,16 @@ test("a biller is its domain, plus the merchant when a processor mails for many"
   assert.equal(
     key("failed-payments+acct_1x@stripe.com", "Stripe", "a"), key("failed-payments+acct_1x@stripe.com", "Stripe", "b"),
   );
+  // A name every merchant could use says no more than the processor's own.
+  for (const name of ["Billing", "Payments Team", "Accounts Receivable", "No-Reply", "Billing & Support"]) {
+    assert.notEqual(key("billing@stripe.com", name, "a"), key("billing@stripe.com", name, "b"), name);
+    assert.equal(biller("billing@stripe.com", name).name, "Stripe");
+  }
+  assert.equal(key("billing@stripe.com", "Billing Boss", "a"), key("billing@stripe.com", "Billing Boss", "b"));
+  // Two merchants can share a name. Their accounts still differ.
+  const invoice = (account: string, threadId: string) => key(`invoice+statements+${account}@stripe.com`, "Apex", threadId);
+  assert.notEqual(invoice("acct_1x", "a"), invoice("acct_2y", "b"));
+  assert.equal(invoice("acct_1x", "a"), invoice("acct_1x", "b"));
 });
 
 test("a person, client or VIP reporting a failed payment stays urgent, and so do other alerts", () => {

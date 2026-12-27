@@ -91,6 +91,10 @@ export function isPersonContact(contact: CommsContact): boolean {
     [contact.clientId, ...(contact.clientIds ?? [])].some((id) => Boolean(id) && !FILING_CLIENT_IDS.has(id!));
 }
 
+/** A processor's mail signed only "Billing" or "Payments Team" does not say which merchant it is for. */
+const GENERIC_NAME_RE =
+  /^(?:[^\p{L}\p{N}]*(?:the|your|our|and|billing|payments?|invoices?|invoicing|receipts?|statements?|subscriptions?|accounts?|receivables?|payables?|finance|support|customer|service|care|team|department|dept|office|admin|notifications?|alerts?|updates?|info|hello|no|reply|noreply|do|not)(?![\p{L}\p{N}]))+[^\p{L}\p{N}]*$/u;
+
 function readableName(display: string): string {
   return display.replace(/\s+(?:billing|payments?|invoices?|notifications?|alerts?|no-?reply)$/i, "").trim() || display;
 }
@@ -138,10 +142,10 @@ export function automatedBiller(
 
   const brand = processor.split(".")[0]!;
   const merchant = display.normalize("NFKC").toLowerCase();
-  if (merchant && !merchant.startsWith(brand) && !merchant.startsWith("quickbooks")) {
-    return { key: `${processor}|${merchant}`, name: display, sender };
-  }
-  // The processor signed with its own name. Only the account tag or the conversation still tells merchants apart.
-  const account = /^acct_\w+$/.test(tag) ? tag : message.threadId;
-  return { key: `${processor}|${account}`, name: display || brand.charAt(0).toUpperCase() + brand.slice(1), sender };
+  const named = Boolean(merchant) && !merchant.startsWith(brand) && !merchant.startsWith("quickbooks") &&
+    !GENERIC_NAME_RE.test(merchant);
+  const name = display && !GENERIC_NAME_RE.test(merchant) ? display : brand.charAt(0).toUpperCase() + brand.slice(1);
+  // The account tag is the only sure sign of one merchant. With neither a tag nor a name, the thread stays on its own.
+  const account = /(?:^|\+)(acct_\w+)(?:\+|$)/.exec(tag)?.[1] ?? (named ? merchant : message.threadId);
+  return { key: `${processor}|${account}`, name, sender };
 }
