@@ -9,7 +9,7 @@ import {
   type ThreadDecision,
 } from "@comms-hub/contracts";
 import { MONEY_RE } from "../policy/gate.ts";
-import { AUTOMATED_BILLING_REASON, automatedBiller, isBillingAlertText } from "./billing.ts";
+import { AUTOMATED_BILLING_REASON, automatedBiller, isBillingAlertText, URGENT_BILLING_REASON } from "./billing.ts";
 
 export interface DeterministicDecisionInput {
   readonly thread: CommsThread;
@@ -219,7 +219,7 @@ export function evaluateDeterministicDecision(
 
   if (isBillingAlertText(combined)) {
     signals.push("billing_alert");
-    if (latestMessage && automatedBiller(latestMessage, contacts)) {
+    if (latestMessage && automatedBiller(combined, latestMessage, contacts)) {
       return {
         decision: makeDecision("needs_bryce_today", 0.96, AUTOMATED_BILLING_REASON, {
           priority: 2,
@@ -235,7 +235,7 @@ export function evaluateDeterministicDecision(
       decision: makeDecision(
         "needs_bryce_now",
         0.96,
-        "Billing or payment failure alert needs immediate attention",
+        URGENT_BILLING_REASON,
         { suggestedReplyIntent: "Check billing account and resolve payment issue" },
       ),
       needsModel: false,

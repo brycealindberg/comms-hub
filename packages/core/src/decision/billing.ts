@@ -1,13 +1,20 @@
+import { normalizeEmail } from "@comms-hub/adapter-sdk";
 import type { CommsContact, CommsMessage } from "@comms-hub/contracts";
 
 const BILLING_ALERT_RE =
   /\b(card declined|not enough credit|payment\b[^.\n]{0,40}\b(unsuccessful|failed|declined|could not be processed)|unable to renew|nonsufficient funds|\bnsf\b|account balance is getting low|low account balance|spending cutoff|avoid account closure|payment failed|past due)\b/i;
 
+/** Trouble that is urgent whatever the bill says. A bare "Action required:" is left out: many bills open with it. */
+const SERVICE_ALERT_RE =
+  /\b(?:outage|logged out|(?:site|server|service|production) (?:is |are )?(?:currently )?down|(?:api key|token|certificate|credentials?|domain)\b[^\n]{0,40}\b(?:expir(?:es|ed|ing)|revoked)|account (?:(?:has been|is|was) )?(?:now |temporarily )?(?:suspended|locked|compromised))\b/i;
+
+export const URGENT_BILLING_REASON = "Billing or payment failure alert needs immediate attention";
 export const AUTOMATED_BILLING_REASON = "Automated billing alert: payment needs fixing, not an emergency";
 
 export interface AutomatedBiller {
   readonly key: string;
   readonly name: string;
+  readonly sender: string;
 }
 
 export function isBillingAlertText(text: string): boolean {
@@ -28,6 +35,8 @@ const FREE_MAIL = new Set([
 ]);
 
 const HUMAN_ROLES = new Set(["client", "client_staff", "staff", "partner", "personal"]);
+/** Client ids that file mail rather than name someone. */
+const FILING_CLIENT_IDS = new Set(["unsorted", "notifications", "self_notes"]);
 
 /** Addresses nobody writes from. */
 const MACHINE_LOCAL_RE =
@@ -77,10 +86,9 @@ function hasBulkEvidence(message: CommsMessage): boolean {
     labels.includes("CATEGORY_UPDATES") || labels.includes("CATEGORY_PROMOTIONS");
 }
 
-function isPersonContact(address: string, contacts: readonly CommsContact[]): boolean {
-  return contacts.some((c) =>
-    (c.vipHold || Boolean(c.role && HUMAN_ROLES.has(c.role))) &&
-    c.identities.some((i) => i.handle.trim().toLowerCase() === address));
+export function isPersonContact(contact: CommsContact): boolean {
+  return contact.vipHold || Boolean(contact.role && HUMAN_ROLES.has(contact.role)) ||
+    [contact.clientId, ...(contact.clientIds ?? [])].some((id) => Boolean(id) && !FILING_CLIENT_IDS.has(id!));
 }
 
 function readableName(display: string): string {
@@ -92,17 +100,20 @@ function readableName(display: string): string {
  * someone's message costs more than leaving a machine's alert urgent.
  */
 export function automatedBiller(
+  text: string,
   message: CommsMessage,
   contacts: readonly CommsContact[],
 ): AutomatedBiller | null {
   if (message.channel !== "gmail" && message.channel !== "email") return null;
-  if (message.isFromMe) return null;
+  if (message.isFromMe || !isBillingAlertText(text) || SERVICE_ALERT_RE.test(text)) return null;
   const rawAddress = message.senderId?.includes("@") ? message.senderId : message.sender;
   const address = parseAddress(rawAddress);
   if (!address || FREE_MAIL.has(address.domain)) return null;
   const { local, tag, domain } = address;
-  const full = `${local}${tag ? `+${tag}` : ""}@${domain}`;
-  if (isPersonContact(full, contacts)) return null;
+  const sender = `${local}${tag ? `+${tag}` : ""}@${domain}`;
+  if (contacts.some((c) => isPersonContact(c) && c.identities.some((i) => normalizeEmail(i.handle) === sender))) {
+    return null;
+  }
 
   const display = message.sender.includes("@") || message.sender.trim().toLowerCase() === "unknown"
     ? "" : message.sender.replace(/["']/g, "").replace(/\s+/g, " ").trim();
@@ -122,15 +133,15 @@ export function automatedBiller(
     const biller = billerDomain(domain);
     const labels = biller.split(".");
     const fallback = labels[0]!.charAt(0).toUpperCase() + labels[0]!.slice(1);
-    return { key: biller, name: display ? readableName(display) : fallback };
+    return { key: biller, name: display ? readableName(display) : fallback, sender };
   }
 
   const brand = processor.split(".")[0]!;
   const merchant = display.normalize("NFKC").toLowerCase();
   if (merchant && !merchant.startsWith(brand) && !merchant.startsWith("quickbooks")) {
-    return { key: `${processor}|${merchant}`, name: display };
+    return { key: `${processor}|${merchant}`, name: display, sender };
   }
   // The processor signed with its own name. Only the account tag or the conversation still tells merchants apart.
   const account = /^acct_\w+$/.test(tag) ? tag : message.threadId;
-  return { key: `${processor}|${account}`, name: display || brand.charAt(0).toUpperCase() + brand.slice(1) };
+  return { key: `${processor}|${account}`, name: display || brand.charAt(0).toUpperCase() + brand.slice(1), sender };
 }

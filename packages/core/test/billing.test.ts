@@ -16,15 +16,16 @@ interface Mail {
   readonly from: string;
   readonly name?: string;
   readonly ts?: number;
+  readonly text?: string;
 }
 
-function mail({ id, from, name = from, ts = NOW - 1_000 }: Mail): InboundEvent {
+function mail({ id, from, name = from, ts = NOW - 1_000, text = "Your payment failed. Please update your card." }: Mail): InboundEvent {
   return {
     kind: "message.upserted", channel: "gmail", accountId: "acct",
     thread: { externalId: id, accountId: "acct", title: "Payment failed", isGroup: false, participantHandles: [from] },
     message: {
       channel: "gmail", externalId: `${id}:${ts}`, sender: name, senderId: from, isFromMe: false, ts,
-      text: "Your payment failed. Please update your card.", edits: [], deleted: false, reactions: [],
+      text, edits: [], deleted: false, reactions: [],
       attachments: [], truncated: false,
     },
   };
@@ -51,7 +52,7 @@ const message = (from: string, name: string, extra: Record<string, unknown> = {}
 });
 
 test("only senders that are clearly machines count as automated billers", () => {
-  const biller = (from: string, name = "Acme", extra = {}) => automatedBiller(message(from, name, extra), []);
+  const biller = (from: string, name = "Acme", extra = {}) => automatedBiller("Payment failed", message(from, name, extra), []);
   for (const from of [
     "no-reply@acme.example", "noreply-123@acme.example", "acme-noreply@acme.example", "alerts@acme.example",
     "notifications@acme.example", "failed-payments@acme.example", "billing@stripe.com", "service@paypal.com",
@@ -67,11 +68,11 @@ test("only senders that are clearly machines count as automated billers", () => 
   assert.equal(biller("notifications@github.com", "jane", { listId: "org/repo" }), null, "a relayed comment");
   assert.equal(biller("comments-noreply@docs.google.com", "Jane (Google Docs)"), null);
   assert.equal(biller("no-reply@helpdesk.example", "Jane via Helpdesk"), null);
-  assert.equal(automatedBiller({ ...message("no-reply@acme.example", "A"), channel: "imessage" }, []), null);
+  assert.equal(automatedBiller("Payment failed", { ...message("no-reply@acme.example", "A"), channel: "imessage" }, []), null);
 });
 
 test("a biller is its domain, plus the merchant when a processor mails for many", () => {
-  const biller = (from: string, name: string, threadId = "t") => automatedBiller(message(from, name, {}, threadId), [])!;
+  const biller = (from: string, name: string, threadId = "t") => automatedBiller("Payment failed", message(from, name, {}, threadId), [])!;
   const key = (...args: Parameters<typeof biller>) => biller(...args).key;
   assert.equal(key("no-reply@acme.example", "Acme"), key("alerts@mail.acme.example", "Acme Billing"));
   assert.equal(biller("no-reply@acme.example", "Acme Billing").name, "Acme");
@@ -106,14 +107,21 @@ test("a person, client or VIP reporting a failed payment stays urgent, and so do
     judge(message("jane@acme.example", "Jane")),
     judge(message("no-reply@acme.example", "Acme"), [contact("no-reply@acme.example", { role: "client" })]),
     judge(message("no-reply@acme.example", "Acme"), [contact("no-reply@acme.example", { vipHold: true })]),
+    judge(message("no-reply@acme.example", "Acme"), [contact("no-reply@acme.example", { clientId: "acme" })]),
+    judge(message("no-reply@acme.example", "Acme"), [contact("No-Reply@acme.example", { clientIds: ["acme"] })]),
   ]) {
     assert.deepEqual([urgent.decision.action, urgent.decision.priority], ["needs_bryce_now", 0]);
     assert.equal(urgent.floorAction, "needs_bryce_now");
     assert.ok(urgent.decision.signals.includes("billing_alert"));
   }
   // A client who is merely copied in did not write the alert.
-  const copied = judge(message("no-reply@host.example", "Host"), [contact("jane@acme.example", { role: "client" })]);
-  assert.deepEqual([copied.decision.action, copied.decision.priority], ["needs_bryce_today", 2]);
+  for (const contacts of [
+    [contact("jane@acme.example", { role: "client", clientId: "acme" })],
+    [contact("no-reply@host.example", { clientId: "notifications" })],
+  ]) {
+    const { decision } = judge(message("no-reply@host.example", "Host"), contacts);
+    assert.deepEqual([decision.action, decision.priority], ["needs_bryce_today", 2]);
+  }
 
   for (const text of ["Your API key expires tomorrow", "Your account is locked: account locked", "Production outage"]) {
     const { decision } = judge({ ...message("no-reply@host.example", "Host"), text });
@@ -220,8 +228,8 @@ test("alerts stored under the old rule are ranked and grouped when the hub opens
 
   // The shape an older build left behind.
   const old = new DatabaseSync(path);
-  old.exec(`DROP INDEX idx_threads_alert;
-    ALTER TABLE threads DROP COLUMN alert_key; ALTER TABLE threads DROP COLUMN alert_name; PRAGMA user_version = 1`);
+  old.exec("DROP INDEX idx_threads_alert; DROP INDEX idx_threads_alert_sender");
+  for (const column of ["key", "name", "sender", "checked_id"]) old.exec(`ALTER TABLE threads DROP COLUMN alert_${column}`);
   old.close();
 
   for (const run of ["upgrade", "restart"]) {
@@ -236,4 +244,109 @@ test("alerts stored under the old rule are ranked and grouped when the hub opens
     assert.equal(after.getThread(ids.get("old")!)?.needsReply, true);
     after.close();
   }
+});
+
+test("a bill that also reports an outage, expiry or lockout stays urgent and on its own row", (t) => {
+  const { add, rows } = setup(t);
+  const from = "no-reply@host.example";
+  const urgent = [
+    "Payment failed during a production outage", "Payment failed and your API key expires tomorrow",
+    "Payment failed. Your certificate has expired", "Payment failed: domain acme.example expires soon",
+    "Payment failed, so your account has been suspended", "Payment failed. Account locked",
+  ];
+  urgent.forEach((text, i) => {
+    const thread = add({ id: `urgent-${i}`, from, text, ts: NOW - 10_000 + i });
+    assert.deepEqual([thread.decision?.priority, thread.alertGroup], [0, undefined], text);
+  });
+  for (const text of ["Action required: your payment failed", "Payment failed. Pay now or your account will be suspended"]) {
+    const plain = add({ id: "plain", from, text, ts: NOW - 1_000 });
+    assert.deepEqual([plain.decision?.priority, plain.alertGroup?.count], [2, 1], text);
+  }
+  assert.deepEqual(rows(), ["plain", ...urgent.map((_, i) => `urgent-${i}`).reverse()], "a newer bill hides none of them");
+});
+
+test("alerts stored by an older build during a rollback are picked up on the next open", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "comms-rollback-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "hub.db");
+  const from = "no-reply@host.example";
+  const first = new SqliteStore(path);
+  const known = first.ingestEvent(mail({ id: "known", from, ts: NOW - 9_000 })).thread!;
+  const joined = first.ingestEvent(mail({ id: "joined", from, ts: NOW - 8_000 })).thread!;
+  for (const id of ["later", "marked"]) first.ingestEvent(mail({ id, from, ts: NOW - 7_000, text: "Welcome" }));
+  first.close();
+
+  // An older build knows none of the new columns: it adds messages and decisions and leaves the columns as they were.
+  const old = new DatabaseSync(path);
+  const say = (thread: string, sender: string, ts: number, text: string) => {
+    const row = old.prepare("SELECT * FROM messages LIMIT 1").get() as Record<string, string | number | null>;
+    const next = { ...row, id: `old-${ts}`, external_id: `old-${ts}`, thread_id: thread, sender, sender_id: sender, ts, text };
+    old.prepare(`INSERT INTO messages (${Object.keys(next).join(",")}) VALUES (${Object.keys(next).map(() => "?").join(",")})`)
+      .run(...Object.values(next));
+    old.prepare("UPDATE threads SET last_message_at = ?, needs_reply = 1, participant_handles_json = ? WHERE id = ?")
+      .run(ts, JSON.stringify([sender]), thread);
+  };
+  const judge = (thread: string, signals: string[]) => old.prepare(
+    `INSERT INTO thread_decisions (thread_id, evaluated_message_id, policy_version, tier, action, priority, confidence, owner,
+       reason, signals_json, created_at, updated_at)
+     VALUES (?, 'm', 'v1', 'deterministic', 'needs_bryce_now', 0, 1, 'bryce', 'old', ?, 1, 1)`,
+  ).run(thread, JSON.stringify(signals));
+  const idOf = (external: string) =>
+    String((old.prepare("SELECT id FROM threads WHERE external_id = ?").get(external) as { id: string }).id);
+  judge(known.id, ["billing_alert"]);
+  say(joined.id, "jane@host.example", NOW - 3_000, "The payment failed, can you help?");
+  judge(joined.id, ["billing_alert"]);
+  say(idOf("later"), from, NOW - 2_000, "Your payment failed.");
+  judge(idOf("later"), ["billing_alert"]);
+  say(idOf("marked"), "no-reply@other.example", NOW - 1_000, "Your payment failed.");
+  judge(idOf("marked"), ["billing_alert", "user_override"]);
+  old.close();
+
+  for (const run of ["upgrade", "restart"]) {
+    const store = new SqliteStore(path);
+    const { threads, totalNeedsYou } = store.listThreads({ needsYou: true }, NOW);
+    assert.deepEqual(
+      threads.map((x) => [x.externalId, x.decision?.priority, x.alertGroup?.count]),
+      [["marked", 0, 1], ["later", 2, 2], ["joined", 0, undefined]], run,
+    );
+    assert.equal(totalNeedsYou, 3);
+    store.close();
+  }
+});
+
+test("a stored alert is urgent again once its sender becomes a client, a person or a VIP", (t) => {
+  const { hub, add } = setup(t);
+  const seen = (id: string) => {
+    const thread = hub.store.getThreadByExternal("gmail", "acct", id)!;
+    return [hub.store.getThreadDecision(thread.id)?.priority, thread.alertGroup?.count];
+  };
+  hub.store.upsertClient({ id: "acme", name: "Acme", slug: "acme", rules: [] });
+  const identities = (handle: string) => [{ channel: "gmail", handle }];
+  const cases = { client: { clientId: "acme" }, person: { role: "partner" }, vip: { vipHold: true } } as const;
+  for (const [name, change] of Object.entries(cases)) {
+    const from = `no-reply@${name}.example`;
+    add({ id: name, from });
+    assert.deepEqual(seen(name), [2, 1]);
+    hub.store.upsertContact({ displayName: name, identities: identities(from) });
+    assert.deepEqual(seen(name), [2, 1], "a name in the address book proves nothing");
+    hub.store.upsertContact({ displayName: name, identities: identities(from), ...change });
+    assert.deepEqual(seen(name), [0, undefined], name);
+  }
+
+  const marked = add({ id: "marked", from: "no-reply@marked.example" });
+  hub.submitDecisionFeedback(marked.id, { actualAction: "fyi_keep" });
+  hub.store.upsertContact({ displayName: "M", clientId: "acme", identities: identities("no-reply@marked.example") });
+  assert.equal(hub.store.getThreadDecision(marked.id)?.action, "fyi_keep");
+
+  // The Mac later finds a client's other address.
+  const sync = (emails: string[]) => hub.store.syncEdgeContacts({
+    edgeId: "mac", contacts: [{ externalId: "1", displayName: "Edge", phones: [], emails }],
+  });
+  add({ id: "edge", from: "no-reply@edge.example" });
+  sync(["jane@edge.example"]);
+  const edge = hub.store.listContacts().find((c) => c.displayName === "Edge")!;
+  hub.store.upsertContact({ ...edge, clientId: "acme" });
+  assert.deepEqual(seen("edge"), [2, 1]);
+  sync(["jane@edge.example", "no-reply@edge.example"]);
+  assert.deepEqual(seen("edge"), [0, undefined]);
 });
