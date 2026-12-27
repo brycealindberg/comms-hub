@@ -301,3 +301,20 @@ test("digest suppresses low-signal noise kinds and routine CI/TestFlight spam wh
   assert.ok(alertTitles.some(l => l.includes("Text Chest LLC")));
   assert.ok(alertTitles.some(l => l.includes("Security alert")));
 });
+
+test("an automated billing alert among the digest items sorts below people", t => {
+  const { hub } = fixture();
+  t.after(() => hub.stop());
+  const add = (id: string, sender: string, senderId: string, text: string, ts: number) => hub.ingestInboundEvent({
+    kind: "message.upserted", channel: "gmail", accountId: "account",
+    thread: { externalId: id, accountId: "account", title: id, isGroup: false, participantHandles: [senderId] },
+    message: {
+      channel: "gmail", externalId: id, sender, senderId, ts, text, isFromMe: false,
+      attachments: [], reactions: [], edits: [], deleted: false, truncated: false,
+    },
+  });
+  add("Question", "Jane", "jane@acme.example", "Which day suits you?", now - 2);
+  add("Low funds", "Host", "alerts@host.example", "Your account balance is getting low.", now - 1);
+  const { items } = hub.digest();
+  assert.deepEqual(items.map(i => [i.label, i.decision?.priority]), [["Question", 1], ["Low funds", 2]]);
+});

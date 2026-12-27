@@ -112,14 +112,19 @@ test("Tier 0 deterministic classifier covers noise, owner sent last, billing, ur
 
   const billing = evaluateDeterministicDecision({
     thread: makeThread({ title: "Cloud Billing", lastMessagePreview: "Your card declined for invoice #99" }),
-    latestMessage: makeMessage({ text: "Payment failed: card declined for monthly invoice." }),
+    latestMessage: makeMessage({
+      sender: "Cloud Billing",
+      senderId: "no-reply@cloud.example",
+      text: "Payment failed: card declined for monthly invoice.",
+    }),
     recentMessages: [],
     contacts: [],
     policyVersion: "v1",
     now,
   });
-  assert.equal(billing.decision.action, "needs_bryce_now");
-  assert.equal(billing.decision.priority, 0);
+  assert.equal(billing.decision.action, "needs_bryce_today");
+  assert.equal(billing.decision.priority, 2);
+  assert.ok(billing.decision.signals.includes("billing_alert"));
   assert.equal(billing.needsModel, false);
 
   const urgentAlert = evaluateDeterministicDecision({
@@ -266,6 +271,18 @@ test("Tier 1 HttpDecisionModelProvider sends OpenRouter and Anthropic payloads a
   assert.equal(requests[1]?.headers.get("x-api-key"), fakeKey);
   assert.equal(lowConfidence.action, "needs_bryce_today");
   assert.equal(lowConfidence.priority, 1);
+
+  const eagerProvider = new HttpDecisionModelProvider(
+    { enabled: true, provider: "anthropic", apiKeyEnv: "TEST_DECISION_KEY" },
+    { TEST_DECISION_KEY: fakeKey },
+    async () => new Response(JSON.stringify({
+      content: [{ text: '{"action":"needs_bryce_now","priority":0,"confidence":0.99,"owner":"bryce","reason":"Payment failed"}' }],
+    })),
+  );
+  const cappedBilling = await eagerProvider.classify({ ...protectedInput, automatedBilling: true });
+  assert.deepEqual([cappedBilling.action, cappedBilling.priority], ["needs_bryce_today", 2]);
+  const personBilling = await eagerProvider.classify(protectedInput);
+  assert.deepEqual([personBilling.action, personBilling.priority], ["needs_bryce_now", 0]);
 });
 
 test("DecisionEngine integrates with CommsHub, HTTP feedback/recompute/stats endpoints, implicit reply feedback, and Digest sorting", async () => {
