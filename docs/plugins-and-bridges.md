@@ -79,7 +79,7 @@ The bridge serves JSON on these routes:
 | `GET /health` | `{ "status"?: "connected" \| "degraded" \| ..., "lastError"?: string, "details"?: {} }` |
 | `GET /events?since=<cursor>` | `{ "events": InboundEvent[], "cursor"?: string }` or a bare `InboundEvent[]`. The cursor is left out on the first poll. |
 | `GET /threads/:id/messages?limit=&before=&accountId=` | A `msgschema/2` `FullReadEnvelope` |
-| `POST /send` | Body: the `AdapterSendRequest`, with `Idempotency-Key: <clientRequestId>`. Reply: `{ "outcome": "sent" \| "uncertain" \| "failed_before_send", "externalMessageId"?, "externalThreadId"?, "ts"?, "error"? }` |
+| `POST /send` | Body: the `AdapterSendRequest`, with `Idempotency-Key: <clientRequestId>`. Reply: `{ "outcome": "sent" \| "uncertain" \| "failed_before_send", "externalMessageId"?, "externalThreadId"?, "recipientIds"?, "ts"?, "error"? }` |
 | `POST /threads/:id/read` | Any 2xx. Called only when `capabilities.markRead` is true. |
 | `POST /threads/:id/actions` | `{ "ok": boolean, "externalDraftId"?, "applied"? }` |
 
@@ -93,7 +93,11 @@ Outcomes: a 4xx response becomes `failed_before_send`. A 5xx response, a timeout
 
 Set `capabilities.startChats` to `true` only if `POST /send` can open a chat. `externalThreadId` is then the address: `+` and digits, or an email. Name the sending account in the `GET /health` details, as `accountId` or as `accounts: [{ "accountId", "email"?, "status"? }]`. Without it the hub refuses new chats.
 
-Return the channel's own id for the new chat as `externalThreadId`. If the bridge cannot, the hub joins the two when an event reports a one-to-one chat with that address in `thread.participantHandles`, or with the `externalMessageId` that the send returned. It never joins a group, or a chat that holds a phone number or email of someone else. It then logs the mismatch and keeps the two chats apart.
+Return the channel's own id for the new chat as `externalThreadId`. If the bridge cannot, the hub joins the two when an event reports a one-to-one chat with that address in `thread.participantHandles`, or with the `externalMessageId` that the send returned.
+
+A new chat may join an existing one only if every phone number and email in it belongs to the person it was opened for or to your own accounts, and at least one is that person's. An unknown participant means no join: the hub logs it once and keeps the two chats apart. If your channel uses hidden ids, return the ones that belong to this person as `recipientIds`. Name an id there only if the channel confirmed it.
+
+The hub checks the same rule before every later send in that chat. If someone else has joined it since, the hub refuses to send and says why.
 
 ## Push webhooks
 

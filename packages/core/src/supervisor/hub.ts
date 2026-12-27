@@ -1678,7 +1678,7 @@ export class CommsHub {
     this.broker.publish({ kind: "outbox.updated", outbox: finalOutbox });
 
     if (result.outcome === "sent" && replyMode !== "forward_draft") {
-      if (result.externalThreadId) this.store.adoptNewChat(draft.threadId, result.externalThreadId);
+      if (result.externalThreadId || result.recipientIds) this.store.adoptNewChat(draft.threadId, result);
       // WARNING: A sync during the send may have joined this chat to the channel's own. Read it again.
       const current = this.store.getThread(draft.threadId) ?? thread;
       this.recordSentOutboundMessage(draft, current, result.externalMessageId ?? null, result.ts, preview?.attachment);

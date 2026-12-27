@@ -1630,7 +1630,9 @@ export class GmailAdapter implements ChannelAdapter {
         outcome: "sent",
         externalMessageId: sent.id ?? null,
         ts: this.now(),
-        ...(isNewConversation && sent.threadId && { externalThreadId: sent.threadId }),
+        ...(isNewConversation && sent.threadId && {
+          externalThreadId: sent.threadId, recipientIds: [...toRecipients, ...(ccRecipients ?? [])],
+        }),
       };
       this.sentReceipts.set(req.clientRequestId, result);
       return result;

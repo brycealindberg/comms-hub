@@ -16,7 +16,7 @@ import type {
   DeveloperEntryConfig,
   DncEntryConfig,
 } from "../config.ts";
-import { normalizeHandleForMatch, type SqliteStore } from "../store/sqliteStore.ts";
+import { normalizeHandleForMatch, outgrownMessage, type SqliteStore } from "../store/sqliteStore.ts";
 import { computeDupKey, normalizeForMatching } from "./dupKey.ts";
 
 export { computeDupKey, normalizeForMatching };
@@ -307,6 +307,17 @@ export class PolicyGate {
     nowMs: number,
   ): void {
     const { thread } = input;
+    const openedFor = this.store.outgrownFirstChat(thread.id);
+    if (openedFor) {
+      findings.push({
+        stage: "first_message",
+        severity: "hard_block",
+        code: "first_chat_outgrown",
+        message: outgrownMessage(openedFor),
+        details: { address: openedFor, channel: thread.channel, accountId: thread.accountId },
+      });
+      return;
+    }
     const opening = this.store.newChatAddress(thread.id);
     const address = input.newChatTo ?? opening;
     if (!address) return;

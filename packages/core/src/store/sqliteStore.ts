@@ -3,6 +3,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
+  AdapterSendResult,
   AdapterCapabilities,
   AdapterHealth,
   AdapterStatus,
@@ -613,6 +614,32 @@ function isConcreteAddress(handle: string): boolean {
   return isRawHandleTitle(raw) && !SLACK_ID.test(raw) && !/@lid$/i.test(raw);
 }
 
+/** Hidden ids must be equal. Only phone numbers and emails have more than one spelling. */
+function isSameId(a: string, b: string): boolean {
+  return a.trim().toLowerCase() === b.trim().toLowerCase() || (isConcreteAddress(a) && isSameAddress(a, b));
+}
+
+interface ChatPeople {
+  readonly isGroup: boolean;
+  readonly members: readonly string[];
+  /** Titles and sender names, which are sometimes an address. */
+  readonly names: readonly string[];
+}
+
+/** A chat id counts as a member only when it is an address. Gmail and iMessage chat ids can be plain digits. */
+function chatMembers(externalId: string, handles: readonly string[]): string[] {
+  return [...(/^\+|@/.test(externalId) ? [externalId] : []), ...handles.filter((handle) => handle !== externalId)];
+}
+
+export function outgrownMessage(address: string): string {
+  return `This chat was opened for ${address}. It now also holds someone else, or someone the hub cannot identify, so nothing was sent`;
+}
+
+/** Every id of the person a first chat was opened for. The first one is the address the user chose. */
+function firstChatIds(thread: SqlRow): readonly string[] {
+  return safeJsonParse<string[]>(thread.first_chat_ids_json, []);
+}
+
 interface ContactMatch {
   id: string;
   channel: string;
@@ -734,6 +761,7 @@ export class SqliteStore {
       ["alert_sender", "TEXT"],
       ["alert_checked_id", "TEXT"],
       ["new_chat_address", "TEXT"],
+      ["first_chat_ids_json", "TEXT"],
     ];
     for (const [column, ddl] of threadColumns) {
       if (!this.db.prepare("SELECT 1 FROM pragma_table_info('threads') WHERE name = ?").get(column)) {
@@ -1557,6 +1585,9 @@ export class SqliteStore {
       const peers = [String(row.external_id), ...safeJsonParse<string[]>(row.participant_handles_json, [])]
         .filter((handle) => addressKeys(handle).length > 0 && !this.isOwnAddress(handle, accountId));
       if (!peers.some((handle) => isSameAddress(handle, address))) continue;
+      // WARNING: A chat that also holds someone else is not a chat with this person, whatever the channel calls it.
+      if (!isSameAddress(String(row.external_id), address) && peers.some((handle) => isConcreteAddress(handle) &&
+          !isSameAddress(handle, address) && !this.isSameContact(channel, handle, address))) continue;
       // WARNING: An email thread can lose and gain people, and a reply would reach whoever wrote last.
       if (channel === "gmail" && peers.some((h) => h.includes("@") && !isSameAddress(h, address))) continue;
       byAccount.set(accountId, String(row.id));
@@ -1576,11 +1607,11 @@ export class SqliteStore {
       });
       this.db.prepare(`
         INSERT INTO threads (id, channel, account_id, external_id, client_id, title, participant_handles_json,
-                             last_message_from_me, new_chat_address, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                             last_message_from_me, new_chat_address, first_chat_ids_json, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
         ON CONFLICT(channel, account_id, external_id) DO NOTHING
       `).run(`th_${randomUUID()}`, channel, accountId, externalId, clientId, address, JSON.stringify([address]),
-        address, now, now);
+        address, JSON.stringify([address]), now, now);
       return this.getThreadByExternal(channel, accountId, externalId)!;
     });
   }
@@ -1621,12 +1652,22 @@ export class SqliteStore {
     return row ? { draftId: String(row.draft_id), state: String(row.state) } : null;
   }
 
-  /** Gives a new chat the id its channel uses for it, once a send reports that id. */
-  adoptNewChat(threadId: string, externalId: string): void {
+  /** Gives a new chat the id its channel uses for it, and keeps the hidden ids the channel confirmed for the person. */
+  adoptNewChat(threadId: string, result: Pick<AdapterSendResult, "externalThreadId" | "recipientIds">): void {
     this.withTransaction(() => {
-      const row = this.db.prepare("SELECT * FROM threads WHERE id = ? AND new_chat_address IS NOT NULL")
-        .get(threadId) as SqlRow | undefined;
-      if (row && row.external_id !== externalId && this.mayJoinNewChat(row, externalId)) this.joinNewChat(row, externalId);
+      const row = this.db.prepare("SELECT * FROM threads WHERE id = ? AND first_chat_ids_json IS NOT NULL")
+        .get(this.getThread(threadId)?.id ?? threadId) as SqlRow | undefined;
+      if (!row) return;
+      const recipients = result.recipientIds ?? [];
+      // A channel may vouch for its own hidden ids, never for another phone number or email.
+      const confirmed = recipients.filter((id) => id.trim() && !isConcreteAddress(id));
+      row.first_chat_ids_json = JSON.stringify([...new Set([...firstChatIds(row), ...confirmed])]);
+      this.db.prepare("UPDATE threads SET first_chat_ids_json = ? WHERE id = ?").run(row.first_chat_ids_json, String(row.id));
+      const externalId = result.externalThreadId;
+      if (externalId && row.new_chat_address && row.external_id !== externalId &&
+          this.mayJoinNewChat(row, externalId, { isGroup: false, members: recipients, names: [] })) {
+        this.joinNewChat(row, externalId);
+      }
     });
   }
 
@@ -1644,53 +1685,73 @@ export class SqliteStore {
     const message = this.db.prepare(
       "SELECT thread_id FROM messages WHERE channel = ? AND account_id = ? AND external_id IN (?, ?)",
     ).get(ev.channel, ev.accountId, ev.message.externalId, ev.sentExternalId ?? null) as SqlRow | undefined;
-    const handles = [externalId, ...(ev.thread.participantHandles ?? []),
-      ...(ev.message.isFromMe ? [] : [ev.message.senderId ?? "", ev.message.sender])];
+    const names = ev.message.isFromMe ? [] : [ev.message.sender];
+    const members = chatMembers(externalId, [
+      ...(ev.thread.participantHandles ?? []), ...(!ev.message.isFromMe && ev.message.senderId ? [ev.message.senderId] : []),
+    ]);
     const match = opened.find((row) => row.id === message?.thread_id) ?? opened.find((row) =>
-      !ev.thread.isGroup && handles.some((handle) => isSameAddress(handle, String(row.new_chat_address))) &&
+      !ev.thread.isGroup && [...members, ...names].some((handle) => firstChatIds(row).some((id) => isSameId(handle, id))) &&
       (ev.channel !== "gmail" || this.isFirstEmail(ev, String(row.id))));
     if (!match) return null;
-    if (!this.mayJoinNewChat(match, externalId, { isGroup: ev.thread.isGroup, handles })) return String(match.new_chat_address);
+    if (!this.mayJoinNewChat(match, externalId, { isGroup: ev.thread.isGroup, members, names })) {
+      return String(match.new_chat_address);
+    }
     this.joinNewChat(match, externalId);
     return null;
   }
 
   /**
-   * WARNING: A channel can report the wrong chat. Joining one that is a group or holds someone else's address
-   * would send every later message for the new person there.
+   * THE JOIN RULE: a new chat may join an existing one only if every concrete address in it belongs to the person it was
+   * opened for or to the user's own accounts, and at least one is that person's. An unknown or unreadable participant
+   * means no join.
+   *
+   * WARNING: Every way to tie a first chat to a channel's chat, and every later send in it, must ask this function.
+   * Otherwise a message for one person also reaches someone else.
    */
-  private mayJoinNewChat(
-    opened: SqlRow, externalId: string, reported?: { readonly isGroup: boolean; readonly handles: readonly string[] },
-  ): boolean {
+  private holdsOnlyPerson(opened: SqlRow, chats: readonly ChatPeople[]): boolean {
     const channel = String(opened.channel);
-    const accountId = String(opened.account_id);
-    const address = String(opened.new_chat_address);
-    const known = this.db.prepare(`
-      SELECT id, is_group, participant_handles_json, COALESCE(source_title, title) AS title FROM threads
-      WHERE channel = ? AND account_id = ? AND external_id = ?
-    `).get(channel, accountId, externalId) as SqlRow | undefined;
-    const senders = known ? this.db.prepare(
-      "SELECT DISTINCT sender, sender_id FROM messages WHERE thread_id = ? AND is_from_me = 0",
-    ).all(String(known.id)) as SqlRow[] : [];
+    const ids = firstChatIds(opened);
+    const isTheirs = (handle: string) =>
+      ids.some((id) => isSameId(handle, id)) || this.isSameContact(channel, handle, ids[0]!);
+    const isAllowed = (handle: string) => isTheirs(handle) || this.isOwnAddress(handle, String(opened.account_id));
+    const members = chats.flatMap((chat) => chat.members);
+    // A name can only speak against the join, because a hidden id or a real name in it proves nothing.
+    const named = chats.flatMap((chat) => chat.names).filter(isConcreteAddress);
+    return !chats.some((chat) => chat.isGroup) && members.some(isTheirs) && [...members, ...named].every(isAllowed);
+  }
 
-    const isOther = (handle: string) => isConcreteAddress(handle) && !isSameAddress(handle, address) &&
-      !this.isOwnAddress(handle, accountId) && !this.isSameContact(channel, handle, address);
-    // A sender or title can only speak against the join: a message filed in the wrong chat must not open it.
-    const fits = (members: readonly string[], seen: readonly string[] = []) =>
-      members.some((handle) => isSameAddress(handle, address)) || ![...members, ...seen].some(isOther);
-    // Gmail and iMessage chat ids can be plain digits, which are not a phone number.
-    const idAddress = /^\+|@/.test(externalId) ? [externalId] : [];
-    const joins = !known?.is_group && !reported?.isGroup &&
-      fits([...idAddress, ...safeJsonParse<string[]>(known?.participant_handles_json, [])],
-        [String(known?.title ?? ""), ...senders.flatMap((row) => [String(row.sender), String(row.sender_id ?? "")])]) &&
-      fits((reported?.handles ?? []).filter((handle) => handle !== externalId));
+  private savedPeople(thread: SqlRow): ChatPeople {
+    const senders = this.db.prepare("SELECT DISTINCT sender, sender_id FROM messages WHERE thread_id = ? AND is_from_me = 0")
+      .all(String(thread.id)) as SqlRow[];
+    return {
+      isGroup: Boolean(thread.is_group),
+      members: chatMembers(String(thread.external_id), [
+        ...safeJsonParse<string[]>(thread.participant_handles_json, []),
+        ...senders.flatMap((row) => row.sender_id ? [String(row.sender_id)] : []),
+      ]),
+      // An email's title is its subject, not a person.
+      names: [...(thread.channel === "gmail" ? [] : [String(thread.source_title ?? thread.title)]),
+        ...senders.map((row) => String(row.sender))],
+    };
+  }
 
+  private mayJoinNewChat(opened: SqlRow, externalId: string, reported: ChatPeople): boolean {
+    const known = this.db.prepare("SELECT * FROM threads WHERE channel = ? AND account_id = ? AND external_id = ?")
+      .get(String(opened.channel), String(opened.account_id), externalId) as SqlRow | undefined;
+    const joins = this.holdsOnlyPerson(opened, [...(known ? [this.savedPeople(known)] : []), reported]);
     const threadId = String(opened.id);
     if (!joins && !this.reportedMismatches.has(threadId)) {
       this.reportedMismatches.add(threadId);
-      console.error(`comms-hub: ${channel} reported a new chat as a group or as someone else's chat, so new chat ${threadId} stays separate`);
+      console.error(`comms-hub: ${String(opened.channel)} reported a new chat as a group, as someone else's chat or with someone the hub cannot identify, so new chat ${threadId} stays separate`);
     }
     return joins;
+  }
+
+  /** The address a chat was opened for, when that person is no longer the only one in it. Null for every other chat. */
+  outgrownFirstChat(threadId: string): string | null {
+    const row = this.db.prepare("SELECT * FROM threads WHERE id = ? AND first_chat_ids_json IS NOT NULL")
+      .get(threadId) as SqlRow | undefined;
+    return row && !this.holdsOnlyPerson(row, [this.savedPeople(row)]) ? firstChatIds(row)[0]! : null;
   }
 
   /** Both full addresses are saved on one contact. A match on a number's last digits is not enough here. */
@@ -1713,7 +1774,8 @@ export class SqliteStore {
     const channel = String(opened.channel);
     const accountId = String(opened.account_id);
     const reported = this.db.prepare(`
-      SELECT id, participant_handles_json FROM threads WHERE channel = ? AND account_id = ? AND external_id = ?
+      SELECT id, participant_handles_json, first_chat_ids_json FROM threads
+      WHERE channel = ? AND account_id = ? AND external_id = ?
     `)
       .get(channel, accountId, externalId) as SqlRow | undefined;
     const drafts = this.db.prepare("SELECT draft_id, text, attachment_ids_json FROM outbox WHERE thread_id = ?")
@@ -1738,7 +1800,9 @@ export class SqliteStore {
     const handles = new Set([
       ...safeJsonParse<string[]>(reported.participant_handles_json, []), String(opened.new_chat_address),
     ]);
-    this.db.prepare("UPDATE threads SET participant_handles_json = ? WHERE id = ?").run(JSON.stringify([...handles]), to);
+    const ids = new Set([...firstChatIds(opened), ...firstChatIds(reported)]);
+    this.db.prepare("UPDATE threads SET participant_handles_json = ?, first_chat_ids_json = ? WHERE id = ?")
+      .run(JSON.stringify([...handles]), JSON.stringify([...ids]), to);
     this.db.prepare(`
       UPDATE messages_fts SET thread_id = ? WHERE rowid IN (
         SELECT f.fts_rowid FROM messages_fts_map f JOIN messages m ON m.id = f.message_id WHERE m.thread_id = ?)
@@ -3558,6 +3622,12 @@ export class SqliteStore {
       const records: OutboxRecord[] = [];
       for (const row of rows) {
         const draftId = String(row.draft_id);
+        const openedFor = this.outgrownFirstChat(String(row.thread_id));
+        if (openedFor) {
+          const stopped = this.updateOutbox(draftId, { state: "failed_before_send", error: outgrownMessage(openedFor), now });
+          if (stopped) records.push(stopped);
+          continue;
+        }
         updateStmt.run(now, draftId);
         const mapped = this.mapInternalOutbox({ ...row, state: "dispatching", updated_at: now });
         items.push({

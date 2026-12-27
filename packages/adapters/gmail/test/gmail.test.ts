@@ -1393,6 +1393,7 @@ test("gmail opens a new conversation for an address and returns the id Gmail gav
     externalThreadId: "new@person.example", subject: "Hello", text: "First message", isGroup: false,
   });
   assert.deepEqual([sent.outcome, sent.externalThreadId], ["sent", "thr_new_1"]);
+  assert.deepEqual(sent.recipientIds, ["new@person.example"]);
   assert.equal(sentPayloads[0]?.threadId, undefined);
   assert.match(sentPayloads[0]?.decodedRfc2822 ?? "", /^To: new@person\.example\r?$/m);
   const reply = await adapter.send({

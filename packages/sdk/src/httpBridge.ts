@@ -334,6 +334,9 @@ export class HttpBridgeAdapter implements ChannelAdapter {
       outcome: body.outcome as AdapterSendResult["outcome"],
       externalMessageId: str(body.externalMessageId) ?? null,
       ...(str(body.externalThreadId) && { externalThreadId: str(body.externalThreadId) }),
+      ...(Array.isArray(body.recipientIds) && {
+        recipientIds: body.recipientIds.filter((id): id is string => typeof id === "string"),
+      }),
       ...(typeof body.ts === "number" && Number.isFinite(body.ts) && { ts: body.ts }),
       error: bridgeError,
     };

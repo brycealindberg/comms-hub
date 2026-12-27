@@ -202,7 +202,11 @@ function startChatFixture(opts: { lookup?: readonly Line[]; start?: readonly Lin
     }
     if (path === `/rooms/${managementRoom}/messages`) return Response.json({ chunk: [...timeline].reverse() });
     if (path === `/rooms/${room}/state`) {
-      return Response.json([{ type: "m.bridge", content: { protocol: { id: "whatsapp" }, channel: { id: opts.jid ?? "77@lid" } } }]);
+      const users = [me, bot, "@whatsapp_lid-77:example", "@whatsapp_lid-777:example", "@whatsapp_15550100001:example"];
+      return Response.json([
+        { type: "m.bridge", content: { protocol: { id: "whatsapp" }, channel: { id: opts.jid ?? "77@lid" } } },
+        ...users.map(user => ({ type: "m.room.member", state_key: user, content: { membership: "join" } })),
+      ]);
     }
     if (path === `/rooms/${room}/messages`) {
       return Response.json({ chunk: [{ type: "com.beeper.message_send_status", sender: bot, content: {
@@ -229,7 +233,8 @@ test("Matrix WhatsApp looks up the number, opens its chat and sends the first me
     const adapter = new WhatsAppMatrixAdapter(options);
     await collect(adapter.syncSince(null));
     assert.deepEqual(await adapter.send(firstMessage()),
-      { outcome: "sent", externalMessageId: "$sent", externalThreadId: room }, name);
+      { outcome: "sent", externalMessageId: "$sent", externalThreadId: room, recipientIds: opts.jid ?
+        [NUMBER_JID, "@whatsapp_15550100001:example"] : ["77@lid", "@whatsapp_lid-77:example"] }, name);
     assert.deepEqual(writes, [[managementRoom, LOOKUP], [managementRoom, START], [room, "Hi Ada"]], name);
     assert.ok(!paths.some(path => path.startsWith("/profile/")), name);
   }

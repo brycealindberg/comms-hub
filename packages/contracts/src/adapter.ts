@@ -214,6 +214,11 @@ export interface AdapterSendResult {
   readonly externalMessageId?: string | null;
   /** The provider's id for the chat, when a send to an address opened one. */
   readonly externalThreadId?: string | null;
+  /**
+   * Every id the channel uses for the person a first message went to, when the channel confirmed that they are theirs.
+   * The hub cannot tell whose a hidden id is without this.
+   */
+  readonly recipientIds?: readonly string[];
   readonly ts?: number;
   readonly error?: string | null;
 }

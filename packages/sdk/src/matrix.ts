@@ -96,6 +96,11 @@ interface SyncResponse {
   rooms?: { join?: Record<string, RoomDelta>; leave?: Record<string, unknown> };
 }
 
+interface StartedChat {
+  id: string;
+  recipientIds: string[];
+}
+
 interface Portal {
   protocol?: string;
   jid?: string;
@@ -772,7 +777,7 @@ export class MatrixAdapter implements ChannelAdapter {
    * Has the bridge look up a phone number and then open a chat with it. Nothing reaches the other person yet.
    * The room must belong to exactly the contact that the lookup names.
    */
-  private async startChat(number: string): Promise<{ id: string } | { error: string }> {
+  private async startChat(number: string): Promise<StartedChat | { error: string }> {
     const lookup = await this.runBridgeCommand("resolve-identifier +" + number);
     if ("error" in lookup) return lookup;
     const answer = lookup.reply.body ?? "";
@@ -793,7 +798,7 @@ export class MatrixAdapter implements ChannelAdapter {
     const [id] = rooms;
     // WARNING: A contact's name can hold a room link too, so more than one room is no answer.
     if (!id || rooms.size > 1) return { error: "The bridge could not start this chat" };
-    return this.checkStartedChat(id, lid ? contact.slice(4) + "@lid" : contact + "@s.whatsapp.net");
+    return this.checkStartedChat(id, contact, lid ? contact.slice(4) + "@lid" : contact + "@s.whatsapp.net");
   }
 
   /** Runs one command in the management room and returns its only answer. */
@@ -827,12 +832,15 @@ export class MatrixAdapter implements ChannelAdapter {
     return { error: "The bridge did not finish in time" };
   }
 
-  private async checkStartedChat(id: string, jid: string): Promise<{ id: string } | { error: string }> {
+  private async checkStartedChat(id: string, contact: string, jid: string): Promise<StartedChat | { error: string }> {
     const known = this.rooms.has(id);
     const room = this.updateRoom(id, { state: { events: await this.request<MatrixEvent[]>(roomPath(id) + "/state") } });
     // The next sync must still see a room it has not reported as new.
     if (!known) this.rooms.delete(id);
-    return room?.jid === jid ? { id } : { error: "The bridge opened a different chat" };
+    if (room?.jid !== jid) return { error: "The bridge opened a different chat" };
+    // The bridge's own user for this contact. Anyone else in the room stays unconfirmed.
+    const users = [...room.members.keys()].filter(user => user.startsWith(`@whatsapp_${contact}:`));
+    return { id, recipientIds: [jid, ...users] };
   }
 
   async send(req: AdapterSendRequest): Promise<AdapterSendResult> {
@@ -849,6 +857,7 @@ export class MatrixAdapter implements ChannelAdapter {
         /@(newsletter|broadcast)$/.test(room?.jid ?? "")) return blocked("Matrix send unavailable");
     this.sending = true;
     let attempted = false;
+    let recipientIds: string[] = [];
     let failure = "Attachment could not be read";
     try {
       const media = await loadMedia(req);
@@ -864,6 +873,7 @@ export class MatrixAdapter implements ChannelAdapter {
         const started = await this.startChat(newNumber);
         if ("error" in started) return blocked(started.error);
         id = started.id;
+        recipientIds = started.recipientIds;
       }
       failure = "Matrix media upload failed";
       for (const [i, item] of media.entries()) contents[i]!.url = await this.uploadMedia(item);
@@ -890,7 +900,7 @@ export class MatrixAdapter implements ChannelAdapter {
           break;
         }
         if (!pending.size) {
-          return { outcome: "sent", externalMessageId: eventId, ...(newNumber && { externalThreadId: id }) };
+          return { outcome: "sent", externalMessageId: eventId, ...(newNumber && { externalThreadId: id, recipientIds }) };
         }
       }
     } catch {
