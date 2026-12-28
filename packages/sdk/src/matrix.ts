@@ -45,6 +45,8 @@ const MXC = /^mxc:\/\/((?:[A-Za-z0-9][A-Za-z0-9.-]*|\[[0-9A-Fa-f:.]+\])(?::\d{1,
 
 const BUILT_IN_NAMES: Readonly<Record<string, string>> = { whatsapp: "WhatsApp", instagram: "Instagram" };
 const BUILT_IN_BOTS = /^@(whatsappbot|instagrambot|metabot):/;
+/** Numbers of WhatsApp's own AI bots. The bridge marks them as service members too. */
+const WHATSAPP_AI_NUMBER = /^(1313555\d{4}|131655500\d{2})$/;
 
 function toPattern(raw: RegExp | string | undefined): RegExp | null {
   if (raw === undefined || raw === "") return null;
@@ -63,6 +65,7 @@ interface Content {
   filename?: string;
   url?: string;
   info?: { mimetype?: string; size?: number; duration?: number };
+  service_members?: string[];
   "org.matrix.msc3245.voice"?: Record<string, never>;
   "org.matrix.msc1767.audio"?: { duration?: number };
   msgtype?: string;
@@ -107,6 +110,8 @@ interface Portal {
   name?: string;
   bridgeName?: string;
   members: Map<string, string>;
+  /** Users the bridge bot marks as not a real other person: itself, WhatsApp's AI bots and our own contact. */
+  serviceUsers?: readonly string[];
   unread: number;
 }
 
@@ -339,7 +344,11 @@ export class MatrixAdapter implements ChannelAdapter {
         if (c.membership === "join") room.members.set(e.state_key, c.displayname || e.state_key);
         else room.members.delete(e.state_key);
       }
+      if (e.type === "io.element.functional_members" && e.sender === this.options.bot) {
+        room.serviceUsers = Array.isArray(c.service_members) ? c.service_members : [];
+      }
     }
+    this.learnOwnContact(room);
     const match = room.protocol ? room.protocol === this.protocolId :
       this.manifest.id === "whatsapp" && (/@(g\.us|s\.whatsapp\.net|lid|newsletter|broadcast)$/.test(room.jid ?? "")
         || [...room.members.keys()].some(user => user.startsWith("@whatsapp_")));
@@ -350,6 +359,27 @@ export class MatrixAdapter implements ChannelAdapter {
     room.unread = delta.unread_notifications?.notification_count ?? room.unread;
     this.rooms.set(id, room);
     return room;
+  }
+
+  /** The bridge's user for a WhatsApp contact id: a phone number, or `lid-` and a hidden id. */
+  private contactUser(contact: string): string {
+    return `@whatsapp_${contact}:${this.options.bot?.replace(/^[^:]*:/, "")}`;
+  }
+
+  /**
+   * Without a double puppet, the bridge adds a user for our own contact to each direct chat, often under a hidden id
+   * that only the bridge knows. It marks that user as a service member, so the hub can tell it from another person.
+   */
+  private learnOwnContact(room: Portal): void {
+    const [, id, server] = /^(\d+)@(s\.whatsapp\.net|lid)$/.exec(room.jid ?? "") ?? [];
+    if (!id) return;
+    const peer = this.contactUser(server === "lid" ? "lid-" + id : id);
+    const contacts = (room.serviceUsers ?? []).filter(user => {
+      const contact = /^@whatsapp_((?:lid-)?\d+):/.exec(user)?.[1];
+      return contact && user === this.contactUser(contact) && user !== peer && !WHATSAPP_AI_NUMBER.test(contact);
+    });
+    // WARNING: Only one of them can be us. With more, nothing says which.
+    if (contacts.length === 1) this.self.add(contacts[0]!);
   }
 
   private describe(id: string, room: Portal): InboundThreadUpsert {
@@ -581,10 +611,10 @@ export class MatrixAdapter implements ChannelAdapter {
       }
     }
     const missing: { id: string; room: Portal; events: MatrixEvent[] }[] = [];
-    for (const [id, delta] of Object.entries(joined)) {
-      if (id === management) continue;
-      const fresh = !this.rooms.has(id);
-      const room = this.updateRoom(id, delta);
+    // Read every room before reporting one, because any of them can show which contact user is our own.
+    const updated = Object.entries(joined).filter(([id]) => id !== management)
+      .map(([id, delta]) => ({ id, delta, fresh: !this.rooms.has(id), room: this.updateRoom(id, delta) }));
+    for (const { id, delta, fresh, room } of updated) {
       if (!room) continue;
       const events = delta.timeline?.events ?? [];
       for (const event of events) {
@@ -798,7 +828,9 @@ export class MatrixAdapter implements ChannelAdapter {
     const [id] = rooms;
     // WARNING: A contact's name can hold a room link too, so more than one room is no answer.
     if (!id || rooms.size > 1) return { error: "The bridge could not start this chat" };
-    return this.checkStartedChat(id, contact, lid ? contact.slice(4) + "@lid" : contact + "@s.whatsapp.net");
+    // The bridge can have a user for this person under the hidden id and one under the number.
+    const theirs = new Set([this.contactUser(contact), this.contactUser(number)]);
+    return this.checkStartedChat(id, lid ? contact.slice(4) + "@lid" : contact + "@s.whatsapp.net", theirs);
   }
 
   /** Runs one command in the management room and returns its only answer. */
@@ -832,15 +864,22 @@ export class MatrixAdapter implements ChannelAdapter {
     return { error: "The bridge did not finish in time" };
   }
 
-  private async checkStartedChat(id: string, contact: string, jid: string): Promise<StartedChat | { error: string }> {
+  private async checkStartedChat(
+    id: string, jid: string, theirs: ReadonlySet<string>,
+  ): Promise<StartedChat | { error: string }> {
+    const events = await this.request<MatrixEvent[]>(roomPath(id) + "/state");
     const known = this.rooms.has(id);
-    const room = this.updateRoom(id, { state: { events: await this.request<MatrixEvent[]>(roomPath(id) + "/state") } });
+    const room = this.updateRoom(id, { state: { events } });
     // The next sync must still see a room it has not reported as new.
     if (!known) this.rooms.delete(id);
     if (room?.jid !== jid) return { error: "The bridge opened a different chat" };
-    // The bridge's own user for this contact. Anyone else in the room stays unconfirmed.
-    const users = [...room.members.keys()].filter(user => user.startsWith(`@whatsapp_${contact}:`));
-    return { id, recipientIds: [jid, ...users] };
+    // WARNING: Someone invited can read the message too once they join.
+    const members = events.filter(e => e.type === "m.room.member" && /^(join|invite)$/.test(e.content.membership ?? ""))
+      .map(e => e.state_key ?? "");
+    if (members.some(user => !theirs.has(user) && !this.self.has(user) && user !== this.options.bot)) {
+      return { error: "The WhatsApp room for this number also holds someone else, so nothing was sent" };
+    }
+    return { id, recipientIds: [jid, ...members.filter(user => theirs.has(user))] };
   }
 
   async send(req: AdapterSendRequest): Promise<AdapterSendResult> {

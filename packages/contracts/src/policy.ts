@@ -119,7 +119,7 @@ export interface NewChatOption {
   /** The account that would send. */
   readonly accountId: string | null;
   readonly accountLabel?: string;
-  /** The one-to-one chat that already exists. A draft goes there and is a normal reply. */
+  /** The chat that already exists. When this way is open, a draft goes there and is a normal reply. */
   readonly threadId?: string;
 }
 

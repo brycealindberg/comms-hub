@@ -460,6 +460,66 @@ test("a new chat does not reuse one the channel calls direct when it also holds 
   assert.notEqual(draft.threadId, both.id);
 });
 
+test("a chat under the person's own address that also holds someone else is never used for them", async (t) => {
+  const others: Record<string, (channel: string, room: string) => InboundEvent> = {
+    "lists someone else": (channel, room) => message(channel, ADA, { room, handles: [ADA, BEA] }),
+    "someone else wrote in it": (channel, room) => message(channel, BEA, { room, handles: [ADA] }),
+    "someone else joined later": (channel, room) => message(channel, ADA, { room, handles: [BEA] }),
+  };
+  for (const [channel, room] of [["whatsapp", jid(ADA)], ["imessage", ADA]] as const) {
+    for (const [name, event] of Object.entries(others)) {
+      await t.test(`${channel}, ${name}`, async (t) => {
+        const { hub, contact, sent } = await setup(t);
+        contact("c-ada", "Ada", { [channel]: ADA });
+        const both = hub.ingestInboundEvent(event(channel, room)).thread!;
+        const option = hub.newChatOptions({ address: ADA }).options.find((o) => o.channel === channel)!;
+        assert.deepEqual([option.available, option.threadId], [false, both.id]);
+        assert.match(option.reason ?? "", /also lists someone else/);
+        for (const target of [{ address: ADA }, { contactId: "c-ada" }]) {
+          await assert.rejects(hub.prepareNewChat({ channel, ...target, text: "Hi Ada" }), (err) =>
+            failsWith("new_chat_unavailable")(err) && /also lists someone else/.test((err as Error).message));
+        }
+        assert.equal(hub.store.openNewChat({
+          channel, accountId: both.accountId, externalId: room, address: ADA, now: NOW,
+        }), null);
+        assert.equal(hub.latestThreadForContact("c-ada").thread, null);
+        assert.equal(sent.length, 0);
+      });
+    }
+  }
+});
+
+test("a chat under the person's own address stays theirs when it lists only their other ids or the user's own", async (t) => {
+  const lists: Record<string, string[]> = {
+    "own hidden id": [ADA, "1@lid"],
+    "own hidden Matrix user": [ADA, "@whatsapp_lid-1:example"],
+    "other number of the same contact": [ADA, BEA],
+    "the user's own number": [ADA, "+15550100009"],
+  };
+  for (const [name, handles] of Object.entries(lists)) {
+    await t.test(name, async (t) => {
+      const { hub } = await setup(t);
+      hub.store.setSelfHandles(["+15550100009"]);
+      hub.upsertContact({
+        id: "c-ada", displayName: "Ada",
+        identities: [ADA, ...(name.startsWith("other") ? [BEA] : [])].map((handle) => ({ channel: "whatsapp", handle })),
+      });
+      const known = hub.ingestInboundEvent(message("whatsapp", ADA, { room: jid(ADA), handles })).thread!;
+      const draft = await hub.prepareNewChat({ channel: "whatsapp", address: ADA, text: "Hi Ada" });
+      assert.deepEqual([draft.newChat, draft.threadId], [false, known.id]);
+      assert.equal(hub.latestThreadForContact("c-ada").thread?.id, known.id);
+    });
+  }
+});
+
+test("the latest chat of a contact skips a newer one that also holds someone else", async (t) => {
+  const { hub, contact } = await setup(t);
+  contact("c-ada", "Ada", { whatsapp: ADA });
+  const own = hub.ingestInboundEvent(message("whatsapp", ADA, { room: "!own" })).thread!;
+  hub.ingestInboundEvent(message("whatsapp", ADA, { room: "!both", handles: [ADA, BEA], ts: NOW + 9_000 }));
+  assert.equal(hub.latestThreadForContact("c-ada").thread?.id, own.id);
+});
+
 test("a first message joins a chat with only a hidden id, or with another number of the same contact", async (t) => {
   for (const [name, handle] of [["hidden id", "1@lid"], ["same contact", BEA]] as const) {
     for (const way of ["send result", "same message"] as const) {
@@ -618,6 +678,6 @@ test("an older database gains new chats and keeps its threads", (t) => {
   t.after(() => after.close());
   assert.deepEqual(after.listThreads({}, NOW).threads.map((x) => x.id), [kept.id]);
   const opened = after.openNewChat({ channel: "whatsapp", accountId: "default", externalId: jid(ADA), address: ADA, now: NOW });
-  assert.equal(after.newChatAddress(opened.id), ADA);
+  assert.equal(after.newChatAddress(opened!.id), ADA);
   assert.equal(after.newChatAddress(kept.id), null);
 });

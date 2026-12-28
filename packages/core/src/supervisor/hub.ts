@@ -131,6 +131,8 @@ function validRecipients(list: unknown): list is string[] {
   return Array.isArray(list) && list.every(s => typeof s === "string" && s.trim() && !/[\r\n]/.test(s));
 }
 
+const ALSO_HOLDS_OTHERS = "This chat also lists someone else. Open it to check who is in it";
+
 function closedOption(channel: ChannelId, reason: string, address: string | null = null): NewChatOption {
   return { channel, available: false, reason, address, accountId: null };
 }
@@ -1244,6 +1246,13 @@ export class CommsHub {
         options[at] = { ...options[at]!, ...label };
         continue;
       }
+      const taken = this.store.chatInTheWay(channel, account.id, parsed.externalId);
+      if (taken) {
+        options.push({
+          channel, available: false, reason: ALSO_HOLDS_OTHERS, address, accountId: account.id, ...label, threadId: taken.id,
+        });
+        continue;
+      }
       const reason = !account.connected ? "This account is not connected" : this.gate.blockedReason({
         id: "", channel, accountId: account.id, externalId: parsed.externalId, clientId: "unsorted",
         title: contact?.displayName ?? this.store.contactName(channel, [address]) ?? address, isGroup: false,
@@ -1278,9 +1287,11 @@ export class CommsHub {
       const parsed = parseNewChatAddress(channel, address);
       if ("reason" in parsed) throw new HubError(409, "new_chat_unavailable", parsed.reason);
       this.assertFirstMessage(channel, req);
-      threadId = this.store.openNewChat({
+      const opened = this.store.openNewChat({
         channel, accountId, address, externalId: parsed.externalId, now: this.nowFn(),
-      }).id;
+      });
+      if (!opened) throw new HubError(409, "new_chat_unavailable", ALSO_HOLDS_OTHERS);
+      threadId = opened.id;
     }
     const prepared = await this.prepareMessage({
       threadId, text: req.text, attachmentIds: req.attachmentIds, profileId: req.profileId, source: req.source,

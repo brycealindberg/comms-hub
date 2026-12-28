@@ -53,6 +53,9 @@ The bridge's answers do not name their command. The hub accepts only a single an
 - there is no answer, or more than one
 - an earlier command in the room has not finished, or someone else uses the room at the same time
 - the id is missing, or the room belongs to another id
+- the room also holds, or has invited, anyone besides this person, your own identities and the bridge bot
+
+Without a double puppet, the bridge adds a user for your own WhatsApp contact to each direct chat. The hub recognises it by the bridge's own `io.element.functional_members` state. A room from before v26.08 can lack that mark. If the hub then calls your own user someone else, add it to `selfUsers`.
 
 No extra bridge setting is needed. The finished event is the same `com.beeper.message_send_status` event that every send over Matrix already waits for (`message_status_events` under `matrix` in the bridge config). Phone numbers do not have to be in Matrix profiles.
 

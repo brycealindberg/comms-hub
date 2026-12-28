@@ -1544,24 +1544,29 @@ export class SqliteStore {
     return null;
   }
 
-  /** The newest one-to-one chat the hub's contact naming rule gives to this contact. A person's name never counts. */
+  /**
+   * The newest one-to-one chat the hub's contact naming rule gives to this contact. A person's name never counts, and a
+   * chat that also holds someone else's address is not theirs.
+   */
   latestThreadForContact(contactId: string, channel?: ChannelId): CommsThread | null {
     const rows = this.db.prepare(`
-      SELECT t.id, t.channel, t.account_id, t.external_id, COALESCE(t.source_title, t.title) AS title,
-             t.participant_handles_json,
+      SELECT t.*, COALESCE(t.source_title, t.title) AS shown_title,
              (SELECT sender_id FROM messages WHERE thread_id = t.id AND is_from_me = 0
               ORDER BY ts DESC, id DESC LIMIT 1) AS sender_id
       FROM threads t WHERE t.is_group = 0 AND ${LISTED_SQL} AND t.channel = COALESCE(?, t.channel)
       ORDER BY t.last_message_at DESC, t.id DESC
     `).all(channel ?? null) as SqlRow[];
     for (const row of rows) {
-      const title = String(row.title);
+      const title = String(row.shown_title);
       const externalId = String(row.external_id);
+      const isTheirs = (handle: string) => this.contactMatch(String(row.channel), [handle])?.id === contactId;
       const handles = [
         ...(isRawHandleTitle(title, externalId) ? [title] : []), String(row.sender_id ?? ""), externalId,
         ...safeJsonParse<string[]>(row.participant_handles_json, []),
       ].filter((handle) => !this.isOwnAddress(handle, String(row.account_id)));
-      if (this.contactMatch(String(row.channel), handles)?.id === contactId) return this.getThread(String(row.id));
+      if (this.contactMatch(String(row.channel), handles)?.id === contactId && !this.alsoHolds(row, isTheirs)) {
+        return this.getThread(String(row.id));
+      }
     }
     return null;
   }
@@ -1570,10 +1575,19 @@ export class SqliteStore {
     return [...this.ownAddresses, accountId ?? ""].some((own) => isSameAddress(handle, own));
   }
 
+  /**
+   * True when a chat holds a phone number or email that is neither this person's nor the user's own. A hidden id does not
+   * count: a normal chat can list the person's own one.
+   */
+  private alsoHolds(thread: SqlRow, isTheirs: (handle: string) => boolean): boolean {
+    return this.savedPeople(thread).members.some((handle) => isConcreteAddress(handle) && !isTheirs(handle) &&
+      !this.isOwnAddress(handle, String(thread.account_id)));
+  }
+
   /** The newest one-to-one chat with an address, for each account that has one with messages in it. */
   findDirectThreads(channel: ChannelId, address: string): CommsThread[] {
     const rows = this.db.prepare(`
-      SELECT t.id, t.account_id, t.external_id, t.participant_handles_json FROM threads t
+      SELECT * FROM threads t
       WHERE t.channel = ? AND t.is_group = 0
         AND (t.new_chat_address IS NULL OR EXISTS (SELECT 1 FROM messages WHERE thread_id = t.id))
       ORDER BY t.last_message_at DESC, t.id DESC
@@ -1586,8 +1600,7 @@ export class SqliteStore {
         .filter((handle) => addressKeys(handle).length > 0 && !this.isOwnAddress(handle, accountId));
       if (!peers.some((handle) => isSameAddress(handle, address))) continue;
       // WARNING: A chat that also holds someone else is not a chat with this person, whatever the channel calls it.
-      if (!isSameAddress(String(row.external_id), address) && peers.some((handle) => isConcreteAddress(handle) &&
-          !isSameAddress(handle, address) && !this.isSameContact(channel, handle, address))) continue;
+      if (this.alsoHolds(row, (h) => isSameAddress(h, address) || this.isSameContact(channel, h, address))) continue;
       // WARNING: An email thread can lose and gain people, and a reply would reach whoever wrote last.
       if (channel === "gmail" && peers.some((h) => h.includes("@") && !isSameAddress(h, address))) continue;
       byAccount.set(accountId, String(row.id));
@@ -1595,13 +1608,23 @@ export class SqliteStore {
     return [...byAccount.values()].flatMap((id) => this.getThread(id) ?? []);
   }
 
-  /** The thread a first message is prepared in, before the channel knows the chat. */
+  /** The chat that already uses this id, unless it is a new chat in which nobody has written yet. */
+  chatInTheWay(channel: ChannelId, accountId: string, externalId: string): CommsThread | null {
+    const thread = this.getThreadByExternal(channel, accountId, externalId);
+    return thread && this.newChatAddress(thread.id) === null ? thread : null;
+  }
+
+  /**
+   * The thread a first message is prepared in, before the channel knows the chat.
+   * Null when another chat already uses the id, because a first message must never go into it.
+   */
   openNewChat(input: {
     readonly channel: ChannelId; readonly accountId: string; readonly externalId: string; readonly address: string;
     readonly now: number;
-  }): CommsThread {
+  }): CommsThread | null {
     return this.withTransaction(() => {
       const { channel, accountId, externalId, address, now } = input;
+      if (this.chatInTheWay(channel, accountId, externalId)) return null;
       const clientId = this.resolveClientId({
         channel, accountId, externalThreadId: externalId, title: address, participantHandles: [address],
       });
