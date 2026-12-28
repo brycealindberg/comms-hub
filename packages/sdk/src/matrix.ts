@@ -112,6 +112,8 @@ interface Portal {
   members: Map<string, string>;
   /** Users the bridge bot marks as not a real other person: itself, WhatsApp's AI bots and our own contact. */
   serviceUsers?: readonly string[];
+  /** The one of them that is our own contact, if the room shows which. */
+  ownContact?: string;
   unread: number;
 }
 
@@ -220,6 +222,7 @@ export class MatrixAdapter implements ChannelAdapter {
   protected readonly options: MatrixOptions;
   protected readonly now: () => number;
   protected readonly self = new Set<string>();
+  private ownContacts: ReadonlySet<string> = new Set();
   private readonly rooms = new Map<string, Portal>();
   private nextBatch?: string;
   private lastSyncAt: number | null = null;
@@ -348,7 +351,7 @@ export class MatrixAdapter implements ChannelAdapter {
         room.serviceUsers = Array.isArray(c.service_members) ? c.service_members : [];
       }
     }
-    this.learnOwnContact(room);
+    room.ownContact = this.findOwnContact(room);
     const match = room.protocol ? room.protocol === this.protocolId :
       this.manifest.id === "whatsapp" && (/@(g\.us|s\.whatsapp\.net|lid|newsletter|broadcast)$/.test(room.jid ?? "")
         || [...room.members.keys()].some(user => user.startsWith("@whatsapp_")));
@@ -370,20 +373,29 @@ export class MatrixAdapter implements ChannelAdapter {
    * Without a double puppet, the bridge adds a user for our own contact to each direct chat, often under a hidden id
    * that only the bridge knows. It marks that user as a service member, so the hub can tell it from another person.
    */
-  private learnOwnContact(room: Portal): void {
+  private findOwnContact(room: Portal): string | undefined {
     const [, id, server] = /^(\d+)@(s\.whatsapp\.net|lid)$/.exec(room.jid ?? "") ?? [];
-    if (!id) return;
+    if (!id) return undefined;
     const peer = this.contactUser(server === "lid" ? "lid-" + id : id);
     const contacts = (room.serviceUsers ?? []).filter(user => {
       const contact = /^@whatsapp_((?:lid-)?\d+):/.exec(user)?.[1];
       return contact && user === this.contactUser(contact) && user !== peer && !WHATSAPP_AI_NUMBER.test(contact);
     });
     // WARNING: Only one of them can be us. With more, nothing says which.
-    if (contacts.length === 1) this.self.add(contacts[0]!);
+    return contacts.length === 1 ? contacts[0] : undefined;
+  }
+
+  /** Only what the rooms say now counts, so a user that no room marks any more is another person again. */
+  private refreshOwnContacts(): void {
+    this.ownContacts = new Set([...this.rooms.values()].flatMap(room => room.ownContact ?? []));
+  }
+
+  private isSelf(user: string): boolean {
+    return this.self.has(user) || this.ownContacts.has(user);
   }
 
   private describe(id: string, room: Portal): InboundThreadUpsert {
-    const peers = [...room.members.keys()].filter(k => !this.self.has(k) && k !== this.options.bot
+    const peers = [...room.members.keys()].filter(k => !this.isSelf(k) && k !== this.options.bot
       && !BUILT_IN_BOTS.test(k) && !this.botPattern?.test(k));
     const direct = /@(s\.whatsapp\.net|lid)$/.test(room.jid ?? "");
     const group = /@(g\.us|newsletter|broadcast)$/.test(room.jid ?? "");
@@ -413,7 +425,7 @@ export class MatrixAdapter implements ChannelAdapter {
   }
 
   private mapMessage(e: MatrixEvent, room: Portal, thread: InboundThreadUpsert): CommsMessage {
-    const mine = this.self.has(e.sender);
+    const mine = this.isSelf(e.sender);
     const reply = e.content["m.relates_to"]?.["m.in_reply_to"]?.event_id;
     const body = e.content.body ?? "";
     return {
@@ -425,7 +437,7 @@ export class MatrixAdapter implements ChannelAdapter {
       replyTo: reply ? { id: reply } : null,
       edits: [], deleted: false, reactions: [], attachments: this.mapAttachments(e), truncated: false,
       extra: {
-        isMention: e.content["m.mentions"]?.user_ids?.some(k => this.self.has(k)) ?? false,
+        isMention: e.content["m.mentions"]?.user_ids?.some(k => this.isSelf(k)) ?? false,
         isAlert: /@(newsletter|broadcast)$/.test(room.jid ?? ""),
       },
     };
@@ -588,7 +600,7 @@ export class MatrixAdapter implements ChannelAdapter {
       timeout: String(wait), set_presence: "offline",
       filter: JSON.stringify({ presence: { not_types: ["*"] }, account_data: { not_types: ["*"] }, room: {
         account_data: { not_types: ["*"] },
-        state: { types: ["m.room.name", "m.room.member", "m.bridge", "uk.half-shot.bridge"] },
+        state: { types: ["m.room.name", "m.room.member", "m.bridge", "uk.half-shot.bridge", "io.element.functional_members"] },
         timeline: { limit: 20 }, ephemeral: { types: [] },
       } }),
     });
@@ -614,6 +626,7 @@ export class MatrixAdapter implements ChannelAdapter {
     // Read every room before reporting one, because any of them can show which contact user is our own.
     const updated = Object.entries(joined).filter(([id]) => id !== management)
       .map(([id, delta]) => ({ id, delta, fresh: !this.rooms.has(id), room: this.updateRoom(id, delta) }));
+    this.refreshOwnContacts();
     for (const { id, delta, fresh, room } of updated) {
       if (!room) continue;
       const events = delta.timeline?.events ?? [];
@@ -642,7 +655,7 @@ export class MatrixAdapter implements ChannelAdapter {
   private mapReaction(e: MatrixEvent, room: Portal): CommsReaction | null {
     const relation = e.content["m.relates_to"];
     if (e.type !== "m.reaction" || relation?.rel_type !== "m.annotation" || !relation.key) return null;
-    const mine = this.self.has(e.sender);
+    const mine = this.isSelf(e.sender);
     return {
       key: relation.key, emoji: relation.key, ts: e.origin_server_ts, externalId: e.event_id,
       senderId: mine ? "me" : e.sender, sender: mine ? "Me" : room.members.get(e.sender) ?? e.sender,
@@ -747,7 +760,7 @@ export class MatrixAdapter implements ChannelAdapter {
       { method: "GET" });
     if (!response.ok) throw new Error("Matrix reactions unavailable");
     const { chunk = [], next_batch } = await response.json() as { chunk?: MatrixEvent[]; next_batch?: string };
-    const mine = chunk.find(e => this.self.has(e.sender) && e.content["m.relates_to"]?.key === emoji)?.event_id;
+    const mine = chunk.find(e => this.isSelf(e.sender) && e.content["m.relates_to"]?.key === emoji)?.event_id;
     if (!mine && next_batch) throw new Error("Matrix reaction not found in the first page");
     return mine;
   }
@@ -870,13 +883,14 @@ export class MatrixAdapter implements ChannelAdapter {
     const events = await this.request<MatrixEvent[]>(roomPath(id) + "/state");
     const known = this.rooms.has(id);
     const room = this.updateRoom(id, { state: { events } });
+    this.refreshOwnContacts();
     // The next sync must still see a room it has not reported as new.
     if (!known) this.rooms.delete(id);
     if (room?.jid !== jid) return { error: "The bridge opened a different chat" };
     // WARNING: Someone invited can read the message too once they join.
     const members = events.filter(e => e.type === "m.room.member" && /^(join|invite)$/.test(e.content.membership ?? ""))
       .map(e => e.state_key ?? "");
-    if (members.some(user => !theirs.has(user) && !this.self.has(user) && user !== this.options.bot)) {
+    if (members.some(user => !theirs.has(user) && !this.isSelf(user) && user !== this.options.bot)) {
       return { error: "The WhatsApp room for this number also holds someone else, so nothing was sent" };
     }
     return { id, recipientIds: [jid, ...members.filter(user => theirs.has(user))] };

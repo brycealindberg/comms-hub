@@ -181,11 +181,11 @@ const service = (users: string[], sender = bot) =>
 
 /**
  * A management room where the bridge answers each command with the given lines. `$own` is the command itself.
- * `extra` is more state of the new room, `known` more state of a room the hub already has.
+ * `extra` is more state of the new room, `known` more state of a room the hub already has, `later` its next change.
  */
 function startChatFixture(opts: {
   lookup?: readonly Line[]; start?: readonly Line[]; before?: readonly Line[]; jid?: string;
-  extra?: readonly object[]; known?: readonly object[];
+  extra?: readonly object[]; known?: readonly { type: string }[]; later?: object;
 } = {}) {
   const { opts: base } = fixture("whatsapp");
   const room = "!new:example";
@@ -224,10 +224,14 @@ function startChatFixture(opts: {
       ]);
     }
     if (path === "/sync" && opts.known) {
+      const { searchParams } = new URL(String(input));
+      if (searchParams.has("since")) return Response.json({ next_batch: "first", rooms: opts.later });
       const data = await (await base.fetchImpl(input, init)).json() as {
         rooms: { join: Record<string, { state: { events: object[] } }> };
       };
-      data.rooms.join[portal]!.state.events.push(...opts.known);
+      // A server sends only the kinds of state the hub asks for.
+      const { room: { state: { types } } } = JSON.parse(searchParams.get("filter")!) as { room: { state: { types: string[] } } };
+      data.rooms.join[portal]!.state.events.push(...opts.known.filter(e => types.includes(e.type)));
       return Response.json(data);
     }
     if (path === `/rooms/${room}/messages`) {
@@ -291,7 +295,7 @@ test("Matrix WhatsApp sends a first message into a room with only this person an
 });
 
 test("Matrix WhatsApp counts our own bridge user as us, never as a participant", async () => {
-  const people = async (known: object[]) => {
+  const people = async (known: { type: string }[]) => {
     const { options } = startChatFixture({ known });
     const events = await collect(new WhatsAppMatrixAdapter(options).syncSince(null));
     const event = events.find(e => e.kind === "message.upserted" && e.thread.externalId === portal);
@@ -304,6 +308,31 @@ test("Matrix WhatsApp counts our own bridge user as us, never as a participant",
   assert.ok((await people(joined)).includes(OWN_HIDDEN));
   // The person the room belongs to is never us, whatever the list says.
   assert.ok((await people([...joined, service(["@whatsapp_lid-123:example", bot])])).includes("@whatsapp_lid-123:example"));
+});
+
+test("Matrix WhatsApp stops counting a bridge user as us once no room marks it", async () => {
+  const known = [member(OWN_HIDDEN), member("@whatsapp_lid-123:example"), service([OWN_HIDDEN, bot])];
+  const said = (sender: string) =>
+    ({ events: [{ type: "m.room.message", event_id: "$late", sender, origin_server_ts: initial, content: { body: "Hi" } }] });
+  const unmarked = { state: { events: [service([bot])] }, timeline: said(OWN_HIDDEN) };
+  const beas = { timeline: said(BEA_HIDDEN), state: { events: [
+    { type: "m.bridge", content: { protocol: { id: "whatsapp" }, channel: { id: "88@lid" } } }, member(BEA_HIDDEN),
+  ] } };
+  for (const [name, later, handles] of [
+    ["the mark is gone", { join: { [portal]: unmarked } }, ["@ada:example", OWN_HIDDEN, "@whatsapp_lid-123:example", "123@lid"]],
+    ["the room is gone", { leave: { [portal]: {} }, join: { "!bea:example": beas } }, [BEA_HIDDEN, "88@lid"]],
+  ] as const) {
+    const { writes, options } = startChatFixture({ known, later, extra: [member(OWN_HIDDEN)] });
+    const adapter = new WhatsAppMatrixAdapter(options);
+    await collect(adapter.syncSince(null));
+    const [event] = await collect(adapter.syncSince(null));
+    assert.ok(event?.kind === "message.upserted");
+    assert.equal(event.message.isFromMe, false, name);
+    assert.deepEqual(event.thread.participantHandles, handles, name);
+    const result = await adapter.send(firstMessage());
+    assert.ok(result.outcome === "failed_before_send" && /also holds someone else/.test(result.error ?? ""), name);
+    assert.ok(writes.every(([target]) => target === managementRoom), name);
+  }
 });
 
 test("Matrix WhatsApp sends nothing unless one finished answer names the contact of the room it opened", async t => {
