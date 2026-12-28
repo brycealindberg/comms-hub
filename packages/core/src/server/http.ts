@@ -25,6 +25,7 @@ import {
   type EdgeContactsSyncRequest,
   type EdgeInboundBatch,
   type PrepareMessageRequest,
+  type PrepareNewChatRequest,
   type RecomputeDecisionsRequest,
   type RewriteMessageRequest,
   type ThreadActionRequest,
@@ -698,6 +699,26 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
       const body = await readJsonBody<PrepareMessageRequest>(req, maxJsonBytes);
       const result = await hub.prepareMessage(body);
       sendJson(res, 200, result);
+      return;
+    }
+
+    if (method === "GET" && path === "/api/new-chat/options") {
+      sendJson(res, 200, hub.newChatOptions({
+        contactId: url.searchParams.get("contactId") ?? undefined,
+        address: url.searchParams.get("address") ?? undefined,
+      }));
+      return;
+    }
+
+    if (method === "POST" && path === "/api/new-chat/prepare") {
+      sendJson(res, 200, await hub.prepareNewChat(await readJsonBody<PrepareNewChatRequest>(req, maxJsonBytes)));
+      return;
+    }
+
+    const contactThread = path.match(/^\/api\/contacts\/([^/]+)\/latest-thread$/);
+    if (method === "GET" && contactThread) {
+      const channel = url.searchParams.get("channel") ?? undefined;
+      sendJson(res, 200, hub.latestThreadForContact(decodeSegment(contactThread[1]!), channel));
       return;
     }
 

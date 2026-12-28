@@ -1,7 +1,6 @@
 import { lintDraft, type VoiceProfile } from "@comms-hub/style";
 import { createHash, timingSafeEqual } from "node:crypto";
 import type {
-  ChannelId,
   CommsContact,
   CommsMessage,
   CommsThread,
@@ -17,7 +16,12 @@ import type {
   DeveloperEntryConfig,
   DncEntryConfig,
 } from "../config.ts";
-import { normalizeHandleForMatch, type SqliteStore } from "../store/sqliteStore.ts";
+import { normalizeHandleForMatch, outgrownMessage, type SqliteStore } from "../store/sqliteStore.ts";
+import { computeDupKey, normalizeForMatching } from "./dupKey.ts";
+
+export { computeDupKey, normalizeForMatching };
+
+const DAY_MS = 86_400_000;
 
 const LT = "<";
 const GT = ">";
@@ -36,7 +40,6 @@ const TOOL_MARKERS: readonly string[] = [
 ];
 
 export const INVISIBLE_UNICODE_RE = /[\u00ad\u200b-\u200f\u2028-\u202e\u2060-\u2064\ufeff]/;
-const INVISIBLE_UNICODE_GLOBAL_RE = /[\u00ad\u200b-\u200f\u2028-\u202e\u2060-\u2064\ufeff]/g;
 
 export const MONEY_RE =
   /(?:\$\s*[\d,]|\b\d+\s*(?:usd|dollars|bucks|grand|k)\b|\b(?:invoice|invoiced|retainer|charge|charged|quote|quoted|price|priced|pricing|refund|deposit|fee|discount|owe|owes|owed|free of charge|no charge|paid in full|per month|\/month|payment|payments|upfront|up front|wire|venmo|zelle|paypal|cashapp|subscription)\b)/gi;
@@ -62,29 +65,6 @@ export function safeEqualHex(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
   const bufB = Buffer.from(b, "utf8");
   return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
-}
-
-export function normalizeForMatching(text: string): string {
-  return text.replace(INVISIBLE_UNICODE_GLOBAL_RE, "").normalize("NFKC");
-}
-
-export function computeDupKey(input: {
-  readonly channel: ChannelId;
-  readonly accountId: string;
-  readonly externalThreadId: string;
-  readonly text: string;
-  readonly attachmentIds?: readonly string[];
-}): string {
-  const normText = normalizeForMatching(input.text).toLowerCase().replace(/\s+/g, " ").trim();
-  const attachments = [...(input.attachmentIds ?? [])].sort().join(",");
-  const raw = [
-    input.channel,
-    input.accountId,
-    input.externalThreadId,
-    normText,
-    attachments,
-  ].join("\x1f");
-  return createHash("sha256").update(raw, "utf8").digest("hex");
 }
 
 function unescapeHtmlEntities(input: string): string {
@@ -162,6 +142,8 @@ export interface PolicyEvaluationInput {
   readonly attachmentIds?: readonly string[];
   readonly attachmentTexts?: readonly string[];
   readonly sinceMessageId?: string | null;
+  /** Set when the draft was prepared as the first message to this address. */
+  readonly newChatTo?: string;
   readonly approvals?: GateApprovals;
   readonly profile?: VoiceProfile;
   readonly overrideStyleReason?: string;
@@ -209,6 +191,7 @@ export class PolicyGate {
       ["markup_and_secrets", () => this.checkMarkupAndSecrets(input, findings)],
       ["kill_switch", () => this.checkKillSwitch(input, findings)],
       ["dnc_and_holds", () => this.checkDncAndHolds(input, approvals, findings, nowMs)],
+      ["first_message", () => this.checkFirstMessage(input, approvals, findings, nowMs)],
       ["race_guard", () => this.checkRaceGuard(input, approvals, findings)],
       ["dev_guard", () => this.checkDevGuard(input, approvals, findings)],
       ["draft_style", () => this.checkDraftStyle(input, approvals, findings)],
@@ -247,7 +230,8 @@ export class PolicyGate {
         }
       }
       const wouldAllow = !hardBlocked && requiredConfirmations.length === 0;
-      const allow = hasError || hardBlocked ? false : mode === "report" ? true : wouldAllow;
+      const unapprovedFirst = findings.some((f) => f.stage === "first_message" && f.severity === "confirm_required");
+      const allow = hasError || hardBlocked || unapprovedFirst ? false : mode === "report" ? true : wouldAllow;
       return {
         mode,
         allow,
@@ -286,6 +270,111 @@ export class PolicyGate {
     }
 
     return verdict;
+  }
+
+  /** Why nothing may be sent to this chat at all, for telling people before they write a draft. */
+  blockedReason(thread: CommsThread, newChat: boolean): string | null {
+    const input: PolicyEvaluationInput = { thread, text: "", phase: "prepare" };
+    const findings: GateFinding[] = [];
+    const nowMs = this.nowFn();
+    try {
+      this.checkKillSwitch(input, findings);
+      this.checkDncAndHolds(input, {}, findings, nowMs);
+      if (newChat) this.checkFirstMessageLimit(thread, findings, nowMs);
+    } catch {
+      return "The policy check failed, so nothing can be sent here";
+    }
+    return findings.find((f) => f.severity === "hard_block")?.message ?? null;
+  }
+
+  private checkFirstMessageLimit(thread: CommsThread, findings: GateFinding[], nowMs: number): void {
+    const limit = this.config.policy.firstMessagesPerDay;
+    const sent = this.store.countFirstMessages(thread.channel, thread.accountId, nowMs - DAY_MS);
+    if (sent < limit) return;
+    findings.push({
+      stage: "first_message",
+      severity: "hard_block",
+      code: "first_message_limit",
+      message: `This account already started ${sent} new chats in 24 hours (limit ${limit})`,
+      details: { sent, limit },
+    });
+  }
+
+  private checkFirstMessage(
+    input: PolicyEvaluationInput,
+    approvals: GateApprovals,
+    findings: GateFinding[],
+    nowMs: number,
+  ): void {
+    const { thread } = input;
+    const openedFor = this.store.outgrownFirstChat(thread.id);
+    if (openedFor) {
+      findings.push({
+        stage: "first_message",
+        severity: "hard_block",
+        code: "first_chat_outgrown",
+        message: outgrownMessage(openedFor),
+        details: { address: openedFor, channel: thread.channel, accountId: thread.accountId },
+      });
+      return;
+    }
+    const opening = this.store.newChatAddress(thread.id);
+    const address = input.newChatTo ?? opening;
+    if (!address) return;
+
+    const details = { address, channel: thread.channel, accountId: thread.accountId };
+    findings.push(approvals.newChatTo?.trim() === address ? {
+      stage: "first_message",
+      severity: "advisory",
+      code: "first_message_confirmed",
+      message: `First message to ${address} confirmed`,
+      details,
+    } : {
+      stage: "first_message",
+      severity: "confirm_required",
+      code: "first_message",
+      confirmation: "newChatTo",
+      message: `This is the first message to ${address}; set confirmations.newChatTo to that exact address`,
+      details,
+    });
+
+    const prior = this.store.findStartedSend(thread.id, input.draftId ?? null);
+    if (prior) {
+      const priorDetails = { priorDraftId: prior.draftId, priorState: prior.state };
+      findings.push(approvals.resendOk ? {
+        stage: "first_message",
+        severity: "advisory",
+        code: "first_message_pending_waived",
+        message: `An earlier message to ${address} is ${prior.state} (waived via resendOk)`,
+        details: priorDetails,
+      } : {
+        stage: "first_message",
+        severity: "confirm_required",
+        code: "first_message_pending",
+        confirmation: "resendOk",
+        message: `An earlier message to ${address} may have gone out (${prior.state}); set resendOk to send another`,
+        details: priorDetails,
+      });
+    }
+
+    if (!opening) {
+      findings.push(approvals.raceOk ? {
+        stage: "first_message",
+        severity: "advisory",
+        code: "chat_started_waived",
+        message: "The chat has started since this first message was written (waived via raceOk)",
+      } : {
+        stage: "first_message",
+        severity: "confirm_required",
+        code: "chat_started",
+        confirmation: "raceOk",
+        message: "The chat has started since this first message was written; read it, then set raceOk",
+      });
+      // The daily limit is on chats this account opens. Here the other person wrote first, or the draft that opened it counted.
+      return;
+    }
+
+    this.checkFirstMessageLimit(thread, findings, nowMs);
   }
 
   private checkMarkupAndSecrets(input: PolicyEvaluationInput, findings: GateFinding[]): void {

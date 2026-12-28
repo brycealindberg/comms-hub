@@ -173,6 +173,7 @@ test("IMessageAdapter declares honest macOS SIP capability flags", () => {
     threads: true,
     realtime: false,
     groupSend: false,
+    startChats: true,
   });
   assert.deepEqual(adapter.manifest.capabilities, IMESSAGE_CAPABILITIES);
 });
@@ -550,4 +551,13 @@ test("IMessageAdapter.backfill skipThreads combines with maxThreads and tolerate
   assert.deepEqual(await collect({ skipThreads: -4 }), ["200", "201", "202", "203", "204", "205"]);
   assert.deepEqual(await collect({ skipThreads: 2.9 }), ["202", "203", "204", "205"]);
   assert.deepEqual(await collect({ skipThreads: 50 }), []);
+});
+
+test("only the Mac worker offers new chats, and it names the account that sends them", async () => {
+  const mac = new IMessageAdapter({ runner: createSampleRunner(), accountId: "mac-test" });
+  const health = await mac.health();
+  assert.equal(health.capabilities.startChats, true);
+  assert.equal(health.details?.accountId, "mac-test");
+  const daemon = new IMessageAdapter({ runner: createSampleRunner(), backend: "imessage-rs" });
+  assert.equal(daemon.manifest.capabilities.startChats, false);
 });

@@ -11,6 +11,7 @@ export type GateStage =
   | "money_lock"
   | "duplicate_send"
   | "kill_switch"
+  | "first_message"
   | "gate_error";
 
 export type GateSeverity = "hard_block" | "confirm_required" | "advisory" | "error";
@@ -21,7 +22,8 @@ export type RequiredConfirmation =
   | "resendOk"
   | "raceOk"
   | "overrideReason"
-  | "typedYes";
+  | "typedYes"
+  | "newChatTo";
 
 export interface GateFinding {
   readonly stage: GateStage;
@@ -39,6 +41,8 @@ export interface GateApprovals {
   readonly raceOk?: boolean;
   readonly overrideReason?: string;
   readonly typedYes?: string;
+  /** The exact address a first message goes to, as shown to the person who approves it. */
+  readonly newChatTo?: string;
 }
 
 export interface GateVerdict {
@@ -105,6 +109,51 @@ export interface PrepareMessageResponse {
   readonly previewAttachmentId?: string | null;
 }
 
+/** One way to write to a contact or address, or the reason there is none. */
+export interface NewChatOption {
+  readonly channel: ChannelId;
+  readonly available: boolean;
+  /** Why this way is closed, in plain words. Null when it is open. */
+  readonly reason: string | null;
+  readonly address: string | null;
+  /** The account that would send. */
+  readonly accountId: string | null;
+  readonly accountLabel?: string;
+  /** The chat that already exists. When this way is open, a draft goes there and is a normal reply. */
+  readonly threadId?: string;
+}
+
+/** Exactly one of `contactId` and `address`. */
+export type NewChatTarget =
+  | { readonly contactId: string; readonly address?: undefined }
+  | { readonly address: string; readonly contactId?: undefined };
+
+export interface NewChatOptionsResponse {
+  readonly options: readonly NewChatOption[];
+}
+
+export interface PrepareNewChatRequest {
+  readonly channel: ChannelId;
+  /** With `address`, the address must be one the contact has on this channel. */
+  readonly contactId?: string;
+  readonly address?: string;
+  /** Needed when more than one account could send. */
+  readonly accountId?: string;
+  readonly text: string;
+  /** Required for a new email. */
+  readonly subject?: string | null;
+  readonly attachmentIds?: readonly string[];
+  readonly profileId?: string;
+  readonly source?: string;
+}
+
+export interface PrepareNewChatResponse extends PrepareMessageResponse {
+  readonly address: string;
+  readonly accountId: string;
+  /** False when the draft was prepared in a chat that already has messages. */
+  readonly newChat: boolean;
+}
+
 export interface SendMessageRequest {
   readonly audioSha256?: string;
   readonly threadHeadSeq?: number;
@@ -139,6 +188,8 @@ export interface OutboxRecord {
   readonly source?: string | null;
   readonly verdict?: GateVerdict;
   readonly expiresAt?: number;
+  /** Set when the draft was prepared as the first message to this address. */
+  readonly newChatTo?: string;
 }
 
 export interface SendMessageResponse {
