@@ -131,6 +131,7 @@ const COMMAND_FLAGS: Readonly<Record<string, Readonly<Record<string, FlagSpec>>>
     "race-ok": { type: "boolean" },
     "override-reason": { type: "string" },
     "typed-yes": { type: "string" },
+    "new-chat-to": { type: "string" },
   },
   "mark-read": {},
   watch: {
@@ -160,6 +161,7 @@ const CONFIRMATION_FLAG_HINT: Readonly<Record<RequiredConfirmation, string>> = {
   raceOk: "--race-ok",
   overrideReason: '--override-reason "..."',
   typedYes: '--typed-yes "..."',
+  newChatTo: "--new-chat-to <address>",
 };
 
 function parseCommandArgs(
@@ -687,7 +689,7 @@ Commands:
   send <draftId> --hash <textHash>                Execute prepared draft via Hub policy gate
        [--request-id <uuid>] [--money-ok] [--dev-ok] [--resend-ok] [--race-ok]
        [--audio-sha256 <hash>] [--thread-head-seq <seq>] [--override-style-reason "..."]
-       [--override-reason "..."] [--typed-yes "..."]
+       [--override-reason "..."] [--typed-yes "..."] [--new-chat-to <address>]
   mark-read <threadId>                            Mark a thread as read
   watch [--since N]                               Stream live SSE events from the Hub
   mcp                                             Start stdio JSON-RPC 2.0 MCP server
@@ -1153,7 +1155,7 @@ export async function runCli(
         const draftId = parsed.positionals[0];
         if (!draftId) {
           throw new CliUsageError(
-            'Usage: comms-hub send <draftId> --hash <textHash> [--request-id <uuid>] [--money-ok] [--dev-ok] [--resend-ok] [--race-ok] [--override-reason "..."] [--typed-yes "..."]',
+            'Usage: comms-hub send <draftId> --hash <textHash> [--request-id <uuid>] [--money-ok] [--dev-ok] [--resend-ok] [--race-ok] [--override-reason "..."] [--typed-yes "..."] [--new-chat-to <address>]',
           );
         }
         const textHash = getStringFlag(parsed.flags, "hash");
@@ -1175,6 +1177,7 @@ export async function runCli(
           raceOk?: boolean;
           overrideReason?: string;
           typedYes?: string;
+          newChatTo?: string;
         } = {};
         if (getBoolFlag(parsed.flags, "money-ok")) confirmations.moneyOk = true;
         if (getBoolFlag(parsed.flags, "dev-ok")) confirmations.devOk = true;
@@ -1184,6 +1187,8 @@ export async function runCli(
         if (overrideReason !== undefined) confirmations.overrideReason = overrideReason;
         const typedYes = getStringFlag(parsed.flags, "typed-yes");
         if (typedYes !== undefined) confirmations.typedYes = typedYes;
+        const newChatTo = getStringFlag(parsed.flags, "new-chat-to");
+        if (newChatTo !== undefined) confirmations.newChatTo = newChatTo;
 
         const hasConfirmations = Object.keys(confirmations).length > 0;
         const approvals: GateApprovals | undefined = hasConfirmations ? confirmations : undefined;

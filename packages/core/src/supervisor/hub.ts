@@ -31,6 +31,7 @@ import type {
   CommsAttachment,
   CommsContact,
   CommsThread,
+  ContactLatestThreadResponse,
   ContactsResponse,
   EdgeAckRequest,
   EdgeContactsSyncRequest,
@@ -41,11 +42,15 @@ import type {
   InboundEvent,
   ListThreadsQuery,
   ListThreadsResponse,
+  NewChatOption,
+  NewChatOptionsResponse,
   OrganizeResponse,
   OutboxRecord,
   OutboxTargetHost,
   PrepareMessageRequest,
   PrepareMessageResponse,
+  PrepareNewChatRequest,
+  PrepareNewChatResponse,
   SearchQuery,
   SearchResponse,
   SendMessageRequest,
@@ -75,12 +80,14 @@ import {
   type InternalOutboxRecord,
   type StoredAttachmentRecord,
   type UpsertContactInput,
+  isSameAddress,
   isSameReaction,
 } from "../store/sqliteStore.ts";
 import { DecisionEngine } from "../decision/engine.ts";
 import type { DecisionModelProvider } from "../decision/classifierModel.ts";
 import { WebhookDispatcher, type WebhookDispatcherOptions } from "../webhooks/dispatcher.ts";
 import { buildDigest } from "./digest.ts";
+import { noFirstMessageReason, parseNewChatAddress, sendingAccounts } from "./newChat.ts";
 import type { DigestQuery } from "@comms-hub/contracts";
 
 /** Where a person's new reaction replaces the one they had on that message. */
@@ -124,6 +131,12 @@ function validRecipients(list: unknown): list is string[] {
   return Array.isArray(list) && list.every(s => typeof s === "string" && s.trim() && !/[\r\n]/.test(s));
 }
 
+const ALSO_HOLDS_OTHERS = "This chat also lists someone else. Open it to check who is in it";
+
+function closedOption(channel: ChannelId, reason: string, address: string | null = null): NewChatOption {
+  return { channel, available: false, reason, address, accountId: null };
+}
+
 function toPublicOutbox(rec: InternalOutboxRecord): OutboxRecord {
   return {
     draftId: rec.draftId,
@@ -146,6 +159,7 @@ function toPublicOutbox(rec: InternalOutboxRecord): OutboxRecord {
     source: rec.source,
     verdict: rec.verdict,
     expiresAt: rec.expiresAt,
+    ...(rec.newChatTo && { newChatTo: rec.newChatTo }),
   };
 }
 
@@ -1182,6 +1196,132 @@ export class CommsHub {
     };
   }
 
+  /** Every enabled channel, with the ways to write to a contact or address there, or why there is none. */
+  newChatOptions(target: { readonly contactId?: string; readonly address?: string }): NewChatOptionsResponse {
+    const { contactId, address } = target;
+    if ([contactId, address].some((v) => v !== undefined && (typeof v !== "string" || !v.trim())) ||
+        (contactId === undefined && address === undefined)) {
+      throw new HubError(400, "invalid_request", "contactId or address is required");
+    }
+    const contact = contactId === undefined ? null : this.requireContact(contactId);
+    const health = new Map(this.store.listChannelHealth().map((h) => [h.channel, h]));
+    const options = Object.keys(this.config.channels).filter((c) => this.config.channels[c]?.enabled)
+      .flatMap((channel) => {
+        const known = contact?.identities.filter((i) => i.channel === channel).map((i) => i.handle);
+        const addresses = known && address !== undefined
+          ? known.filter((h) => isSameAddress(h, address)) : known ?? [address!];
+        if (!addresses.length) return [closedOption(channel, "This contact has no such address on this channel")];
+        return addresses.flatMap((raw) => this.newChatOptionsAt(channel, raw, contact, health.get(channel)));
+      });
+    return { options };
+  }
+
+  private newChatOptionsAt(
+    channel: ChannelId, raw: string, contact: CommsContact | null, health: AdapterHealth | undefined,
+  ): NewChatOption[] {
+    const parsed = parseNewChatAddress(channel, raw);
+    const address = "address" in parsed ? parsed.address : raw.trim();
+    if (this.store.isOwnAddress(address)) return [closedOption(channel, "This is your own address", address)];
+    const connected = health && !["offline", "paused", "unconfigured"].includes(health.status) &&
+      (this.resolveTargetHost(channel) !== "cloud" || this.adapters.has(channel));
+    if (!connected) return [closedOption(channel, "This channel is not connected", address)];
+
+    const existing = this.store.findDirectThreads(channel, raw);
+    const options: NewChatOption[] = existing.map((thread) => {
+      const reason = this.gate.blockedReason(thread, false);
+      return { channel, available: !reason, reason, address, accountId: thread.accountId, threadId: thread.id };
+    });
+    const closed = !health.capabilities.startChats ? noFirstMessageReason(channel, health)
+      : "reason" in parsed ? parsed.reason : null;
+    if (closed || "reason" in parsed) return options.length ? options : [closedOption(channel, closed!, address)];
+
+    const accounts = sendingAccounts(health);
+    if (!accounts.length && !options.length) {
+      return [closedOption(channel, "This channel has not said yet which account would send", address)];
+    }
+    for (const account of accounts) {
+      const label = account.label && { accountLabel: account.label };
+      const at = options.findIndex((o) => o.accountId === account.id);
+      if (at >= 0) {
+        options[at] = { ...options[at]!, ...label };
+        continue;
+      }
+      const taken = this.store.chatInTheWay(channel, account.id, parsed.externalId);
+      if (taken) {
+        options.push({
+          channel, available: false, reason: ALSO_HOLDS_OTHERS, address, accountId: account.id, ...label, threadId: taken.id,
+        });
+        continue;
+      }
+      const reason = !account.connected ? "This account is not connected" : this.gate.blockedReason({
+        id: "", channel, accountId: account.id, externalId: parsed.externalId, clientId: "unsorted",
+        title: contact?.displayName ?? this.store.contactName(channel, [address]) ?? address, isGroup: false,
+        participantHandles: [address], lastMessageAt: 0, lastMessagePreview: "", lastMessageSender: "",
+        lastMessageFromMe: true, needsReply: false, unreadCount: 0, snoozedUntil: null, muted: false,
+        pendingOutboxCount: 0,
+      }, true);
+      options.push({ channel, available: !reason, reason, address, accountId: account.id, ...label });
+    }
+    return options;
+  }
+
+  async prepareNewChat(req: PrepareNewChatRequest): Promise<PrepareNewChatResponse> {
+    if (!req || typeof req.channel !== "string" || typeof req.text !== "string") {
+      throw new HubError(400, "invalid_request", "channel and text are required");
+    }
+    const options = this.newChatOptions(req).options.filter((o) => o.channel === req.channel &&
+      (req.accountId === undefined || o.accountId === null || o.accountId === req.accountId));
+    const open = options.filter((o) => o.available);
+    if (open.length > 1) {
+      throw new HubError(400, "new_chat_choice_required",
+        "More than one address or account fits. Pass the address and accountId to use", { options: open });
+    }
+    const [option] = open;
+    if (!option?.address || !option.accountId) {
+      throw new HubError(409, "new_chat_unavailable", options[0]?.reason ?? "This account or channel cannot send here",
+        { options });
+    }
+    const { channel, address, accountId } = option;
+    let threadId = option.threadId;
+    if (!threadId) {
+      const parsed = parseNewChatAddress(channel, address);
+      if ("reason" in parsed) throw new HubError(409, "new_chat_unavailable", parsed.reason);
+      this.assertFirstMessage(channel, req);
+      const opened = this.store.openNewChat({
+        channel, accountId, address, externalId: parsed.externalId, now: this.nowFn(),
+      });
+      if (!opened) throw new HubError(409, "new_chat_unavailable", ALSO_HOLDS_OTHERS);
+      threadId = opened.id;
+    }
+    const prepared = await this.prepareMessage({
+      threadId, text: req.text, attachmentIds: req.attachmentIds, profileId: req.profileId, source: req.source,
+      ...(!option.threadId && { subject: req.subject }),
+    });
+    return { ...prepared, address, accountId, newChat: !option.threadId };
+  }
+
+  /** A first message reaches only the one address a person confirms, as plain content they can check. */
+  private assertFirstMessage(channel: ChannelId, req: Partial<PrepareMessageRequest>): void {
+    if (req.kind === "voice" || req.voiceClone || req.cc?.length || req.replyToId ||
+        (req.replyMode && req.replyMode !== "reply")) {
+      throw new HubError(400, "invalid_first_message", "A first message cannot be a voice note or reply, or have a cc");
+    }
+    if (this.adapters.get(channel)?.manifest.capabilities.subject && !req.subject?.trim()) {
+      throw new HubError(400, "subject_required", "A new email needs a subject");
+    }
+  }
+
+  private requireContact(contactId: string): CommsContact {
+    const contact = this.store.getContactById(contactId);
+    if (!contact) throw new HubError(404, "contact_not_found", `Contact "${contactId}" not found`);
+    return contact;
+  }
+
+  latestThreadForContact(contactId: string, channel?: ChannelId): ContactLatestThreadResponse {
+    this.requireContact(contactId);
+    return { thread: this.store.latestThreadForContact(contactId, channel) };
+  }
+
   async prepareMessage(req: PrepareMessageRequest): Promise<PrepareMessageResponse> {
     if (!req || typeof req.threadId !== "string" || !req.threadId) {
       throw new HubError(400, "invalid_request", "threadId is required");
@@ -1206,6 +1346,8 @@ export class CommsHub {
     if (!thread) {
       throw new HubError(404, "thread_not_found", `Thread "${req.threadId}" not found`);
     }
+    const newChatTo = this.store.newChatAddress(thread.id) ?? undefined;
+    if (newChatTo) this.assertFirstMessage(thread.channel, req);
 
     const now = this.nowFn();
     const draftId = `dr_${randomUUID()}`;
@@ -1236,6 +1378,7 @@ export class CommsHub {
       attachmentIds: req.attachmentIds,
       attachmentTexts,
       sinceMessageId: req.sinceMessageId,
+      newChatTo,
       profile,
       phase: "prepare",
       source: req.source ?? "api",
@@ -1268,7 +1411,7 @@ export class CommsHub {
       attachmentIds: req.attachmentIds ?? [],
       sinceMessageId: req.sinceMessageId ?? null,
       voiceNote: voice,
-      options: { audio, profileId: profile.id, replyMode: req.replyMode, excludeRecipients: req.excludeRecipients },
+      options: { audio, profileId: profile.id, replyMode: req.replyMode, excludeRecipients: req.excludeRecipients, newChatTo },
       source: req.source ?? "api",
       verdict,
       expiresAt,
@@ -1395,6 +1538,7 @@ export class CommsHub {
       attachmentIds: draft.attachmentIds,
       attachmentTexts,
       sinceMessageId: draft.sinceMessageId,
+      newChatTo: draft.newChatTo,
       profile: this.resolveProfile(profileId),
       overrideStyleReason: req.overrideStyleReason ?? req.confirmations?.overrideReason,
       approvals: req.confirmations,
@@ -1423,6 +1567,7 @@ export class CommsHub {
 
     const targetHost = this.resolveTargetHost(draft.channel);
     this.assertReplyMode(thread.channel, replyMode, excludeRecipients);
+    this.store.listNewChat(thread.id, now);
     const customEdge = targetHost.startsWith(CUSTOM_EDGE_PREFIX);
     if (targetHost === "mac-edge" || targetHost === "upwork-edge" || customEdge) {
       if (
@@ -1544,7 +1689,10 @@ export class CommsHub {
     this.broker.publish({ kind: "outbox.updated", outbox: finalOutbox });
 
     if (result.outcome === "sent" && replyMode !== "forward_draft") {
-      this.recordSentOutboundMessage(draft, thread, result.externalMessageId ?? null, result.ts, preview?.attachment);
+      if (result.externalThreadId || result.recipientIds) this.store.adoptNewChat(draft.threadId, result);
+      // WARNING: A sync during the send may have joined this chat to the channel's own. Read it again.
+      const current = this.store.getThread(draft.threadId) ?? thread;
+      this.recordSentOutboundMessage(draft, current, result.externalMessageId ?? null, result.ts, preview?.attachment);
     }
 
     return { outbox: finalOutbox, deduplicated: false };

@@ -49,6 +49,11 @@ export interface AdapterCapabilities {
   readonly pushWatch?: boolean;
   /** The channel can tell the other side that a message was seen, such as WhatsApp's blue ticks. */
   readonly readReceipts?: boolean;
+  /**
+   * `send` accepts an address (`+` and digits, or an email) as `externalThreadId` and opens the chat.
+   * Health `details` must then name the sending account: `accountId`, or `accounts: [{ accountId, email? }]`.
+   */
+  readonly startChats?: boolean;
 }
 
 export interface AdapterManifest {
@@ -207,6 +212,13 @@ export interface AdapterSendRequest {
 export interface AdapterSendResult {
   readonly outcome: "sent" | "uncertain" | "failed_before_send";
   readonly externalMessageId?: string | null;
+  /** The provider's id for the chat, when a send to an address opened one. */
+  readonly externalThreadId?: string | null;
+  /**
+   * Every id the channel uses for the person a first message went to, when the channel confirmed that they are theirs.
+   * The hub cannot tell whose a hidden id is without this.
+   */
+  readonly recipientIds?: readonly string[];
   readonly ts?: number;
   readonly error?: string | null;
 }

@@ -909,6 +909,6 @@ export class WhatsAppAdapter implements ChannelAdapter {
 
 export class WhatsAppMatrixAdapter extends MatrixAdapter {
   constructor(opts: MatrixOptions) {
-    super("whatsapp", { ...opts, readReceipts: true });
+    super("whatsapp", { ...opts, readReceipts: true, startChats: true });
   }
 }

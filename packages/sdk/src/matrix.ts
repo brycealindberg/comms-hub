@@ -33,6 +33,8 @@ export interface MatrixOptions {
   realtime?: boolean;
   /** Lets `sendReadReceipt` tell the other side what was seen. It still needs `allowSends`. */
   readReceipts?: boolean;
+  /** Lets `send` open a WhatsApp chat for a phone number JID, with the bridge's own commands. */
+  startChats?: boolean;
 }
 
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -43,6 +45,8 @@ const MXC = /^mxc:\/\/((?:[A-Za-z0-9][A-Za-z0-9.-]*|\[[0-9A-Fa-f:.]+\])(?::\d{1,
 
 const BUILT_IN_NAMES: Readonly<Record<string, string>> = { whatsapp: "WhatsApp", instagram: "Instagram" };
 const BUILT_IN_BOTS = /^@(whatsappbot|instagrambot|metabot):/;
+/** Numbers of WhatsApp's own AI bots. The bridge marks them as service members too. */
+const WHATSAPP_AI_NUMBER = /^(1313555\d{4}|131655500\d{2})$/;
 
 function toPattern(raw: RegExp | string | undefined): RegExp | null {
   if (raw === undefined || raw === "") return null;
@@ -57,9 +61,11 @@ interface Content {
   protocol?: { id?: string };
   channel?: { id?: string; displayname?: string };
   body?: string;
+  formatted_body?: string;
   filename?: string;
   url?: string;
   info?: { mimetype?: string; size?: number; duration?: number };
+  service_members?: string[];
   "org.matrix.msc3245.voice"?: Record<string, never>;
   "org.matrix.msc1767.audio"?: { duration?: number };
   msgtype?: string;
@@ -93,12 +99,21 @@ interface SyncResponse {
   rooms?: { join?: Record<string, RoomDelta>; leave?: Record<string, unknown> };
 }
 
+interface StartedChat {
+  id: string;
+  recipientIds: string[];
+}
+
 interface Portal {
   protocol?: string;
   jid?: string;
   name?: string;
   bridgeName?: string;
   members: Map<string, string>;
+  /** Users the bridge bot marks as not a real other person: itself, WhatsApp's AI bots and our own contact. */
+  serviceUsers?: readonly string[];
+  /** The one of them that is our own contact, if the room shows which. */
+  ownContact?: string;
   unread: number;
 }
 
@@ -207,6 +222,7 @@ export class MatrixAdapter implements ChannelAdapter {
   protected readonly options: MatrixOptions;
   protected readonly now: () => number;
   protected readonly self = new Set<string>();
+  private ownContacts: ReadonlySet<string> = new Set();
   private readonly rooms = new Map<string, Portal>();
   private nextBatch?: string;
   private lastSyncAt: number | null = null;
@@ -232,6 +248,7 @@ export class MatrixAdapter implements ChannelAdapter {
         attachments: true, voiceNotes: true, subject: false, threads: true,
         realtime: !!opts.realtime, groupSend: !!opts.allowGroupSends,
         ...(opts.readReceipts && { readReceipts: true }),
+        ...(opts.startChats && { startChats: true }),
       },
     };
   }
@@ -330,7 +347,11 @@ export class MatrixAdapter implements ChannelAdapter {
         if (c.membership === "join") room.members.set(e.state_key, c.displayname || e.state_key);
         else room.members.delete(e.state_key);
       }
+      if (e.type === "io.element.functional_members" && e.sender === this.options.bot) {
+        room.serviceUsers = Array.isArray(c.service_members) ? c.service_members : [];
+      }
     }
+    room.ownContact = this.findOwnContact(room);
     const match = room.protocol ? room.protocol === this.protocolId :
       this.manifest.id === "whatsapp" && (/@(g\.us|s\.whatsapp\.net|lid|newsletter|broadcast)$/.test(room.jid ?? "")
         || [...room.members.keys()].some(user => user.startsWith("@whatsapp_")));
@@ -343,8 +364,38 @@ export class MatrixAdapter implements ChannelAdapter {
     return room;
   }
 
+  /** The bridge's user for a WhatsApp contact id: a phone number, or `lid-` and a hidden id. */
+  private contactUser(contact: string): string {
+    return `@whatsapp_${contact}:${this.options.bot?.replace(/^[^:]*:/, "")}`;
+  }
+
+  /**
+   * Without a double puppet, the bridge adds a user for our own contact to each direct chat, often under a hidden id
+   * that only the bridge knows. It marks that user as a service member, so the hub can tell it from another person.
+   */
+  private findOwnContact(room: Portal): string | undefined {
+    const [, id, server] = /^(\d+)@(s\.whatsapp\.net|lid)$/.exec(room.jid ?? "") ?? [];
+    if (!id) return undefined;
+    const peer = this.contactUser(server === "lid" ? "lid-" + id : id);
+    const contacts = (room.serviceUsers ?? []).filter(user => {
+      const contact = /^@whatsapp_((?:lid-)?\d+):/.exec(user)?.[1];
+      return contact && user === this.contactUser(contact) && user !== peer && !WHATSAPP_AI_NUMBER.test(contact);
+    });
+    // WARNING: Only one of them can be us. With more, nothing says which.
+    return contacts.length === 1 ? contacts[0] : undefined;
+  }
+
+  /** Only what the rooms say now counts, so a user that no room marks any more is another person again. */
+  private refreshOwnContacts(): void {
+    this.ownContacts = new Set([...this.rooms.values()].flatMap(room => room.ownContact ?? []));
+  }
+
+  private isSelf(user: string): boolean {
+    return this.self.has(user) || this.ownContacts.has(user);
+  }
+
   private describe(id: string, room: Portal): InboundThreadUpsert {
-    const peers = [...room.members.keys()].filter(k => !this.self.has(k) && k !== this.options.bot
+    const peers = [...room.members.keys()].filter(k => !this.isSelf(k) && k !== this.options.bot
       && !BUILT_IN_BOTS.test(k) && !this.botPattern?.test(k));
     const direct = /@(s\.whatsapp\.net|lid)$/.test(room.jid ?? "");
     const group = /@(g\.us|newsletter|broadcast)$/.test(room.jid ?? "");
@@ -374,7 +425,7 @@ export class MatrixAdapter implements ChannelAdapter {
   }
 
   private mapMessage(e: MatrixEvent, room: Portal, thread: InboundThreadUpsert): CommsMessage {
-    const mine = this.self.has(e.sender);
+    const mine = this.isSelf(e.sender);
     const reply = e.content["m.relates_to"]?.["m.in_reply_to"]?.event_id;
     const body = e.content.body ?? "";
     return {
@@ -386,7 +437,7 @@ export class MatrixAdapter implements ChannelAdapter {
       replyTo: reply ? { id: reply } : null,
       edits: [], deleted: false, reactions: [], attachments: this.mapAttachments(e), truncated: false,
       extra: {
-        isMention: e.content["m.mentions"]?.user_ids?.some(k => this.self.has(k)) ?? false,
+        isMention: e.content["m.mentions"]?.user_ids?.some(k => this.isSelf(k)) ?? false,
         isAlert: /@(newsletter|broadcast)$/.test(room.jid ?? ""),
       },
     };
@@ -549,7 +600,7 @@ export class MatrixAdapter implements ChannelAdapter {
       timeout: String(wait), set_presence: "offline",
       filter: JSON.stringify({ presence: { not_types: ["*"] }, account_data: { not_types: ["*"] }, room: {
         account_data: { not_types: ["*"] },
-        state: { types: ["m.room.name", "m.room.member", "m.bridge", "uk.half-shot.bridge"] },
+        state: { types: ["m.room.name", "m.room.member", "m.bridge", "uk.half-shot.bridge", "io.element.functional_members"] },
         timeline: { limit: 20 }, ephemeral: { types: [] },
       } }),
     });
@@ -572,10 +623,11 @@ export class MatrixAdapter implements ChannelAdapter {
       }
     }
     const missing: { id: string; room: Portal; events: MatrixEvent[] }[] = [];
-    for (const [id, delta] of Object.entries(joined)) {
-      if (id === management) continue;
-      const fresh = !this.rooms.has(id);
-      const room = this.updateRoom(id, delta);
+    // Read every room before reporting one, because any of them can show which contact user is our own.
+    const updated = Object.entries(joined).filter(([id]) => id !== management)
+      .map(([id, delta]) => ({ id, delta, fresh: !this.rooms.has(id), room: this.updateRoom(id, delta) }));
+    this.refreshOwnContacts();
+    for (const { id, delta, fresh, room } of updated) {
       if (!room) continue;
       const events = delta.timeline?.events ?? [];
       for (const event of events) {
@@ -603,7 +655,7 @@ export class MatrixAdapter implements ChannelAdapter {
   private mapReaction(e: MatrixEvent, room: Portal): CommsReaction | null {
     const relation = e.content["m.relates_to"];
     if (e.type !== "m.reaction" || relation?.rel_type !== "m.annotation" || !relation.key) return null;
-    const mine = this.self.has(e.sender);
+    const mine = this.isSelf(e.sender);
     return {
       key: relation.key, emoji: relation.key, ts: e.origin_server_ts, externalId: e.event_id,
       senderId: mine ? "me" : e.sender, sender: mine ? "Me" : room.members.get(e.sender) ?? e.sender,
@@ -638,7 +690,8 @@ export class MatrixAdapter implements ChannelAdapter {
     return createHealthSnapshot(this.manifest, {
       allowSends: !!this.options.allowSends, allowGroupSends: !!this.options.allowGroupSends,
       status: this.error || !this.lastSyncAt ? "degraded" : "connected",
-      lastSyncAt: this.lastSyncAt, lastError: this.error, details: { portals: this.rooms.size },
+      lastSyncAt: this.lastSyncAt, lastError: this.error,
+      details: { accountId: "default", portals: this.rooms.size },
     });
   }
 
@@ -707,7 +760,7 @@ export class MatrixAdapter implements ChannelAdapter {
       { method: "GET" });
     if (!response.ok) throw new Error("Matrix reactions unavailable");
     const { chunk = [], next_batch } = await response.json() as { chunk?: MatrixEvent[]; next_batch?: string };
-    const mine = chunk.find(e => this.self.has(e.sender) && e.content["m.relates_to"]?.key === emoji)?.event_id;
+    const mine = chunk.find(e => this.isSelf(e.sender) && e.content["m.relates_to"]?.key === emoji)?.event_id;
     if (!mine && next_batch) throw new Error("Matrix reaction not found in the first page");
     return mine;
   }
@@ -763,19 +816,101 @@ export class MatrixAdapter implements ChannelAdapter {
     return contents;
   }
 
+  /**
+   * Has the bridge look up a phone number and then open a chat with it. Nothing reaches the other person yet.
+   * The room must belong to exactly the contact that the lookup names.
+   */
+  private async startChat(number: string): Promise<StartedChat | { error: string }> {
+    const lookup = await this.runBridgeCommand("resolve-identifier +" + number);
+    if ("error" in lookup) return lookup;
+    const answer = lookup.reply.body ?? "";
+    // WARNING: The contact chooses the name after the id. Only the fixed start of the answer may decide.
+    const contact = /^Found `(lid-\d+|\d+)`(?= \/|$)/.exec(answer)?.[1];
+    if (!contact) {
+      return { error: /^(Failed to resolve identifier: .* not on WhatsApp|Identifier .* not found)/i.test(answer) ?
+        "This number is not on WhatsApp" : "The bridge could not look up this number" };
+    }
+    const lid = contact.startsWith("lid-");
+    if (!lid && contact !== number) return { error: "WhatsApp did not confirm this number" };
+
+    const started = await this.runBridgeCommand("start-chat +" + number);
+    if ("error" in started) return started;
+    const text = started.reply.formatted_body ?? started.reply.body ?? "";
+    const links = text.replaceAll("\\", "").matchAll(/matrix\.to\/#\/([^\s"'<>()?]+)/g);
+    const rooms = new Set([...links].map(link => decodeURIComponent(link[1]!)).filter(target => target.startsWith("!")));
+    const [id] = rooms;
+    // WARNING: A contact's name can hold a room link too, so more than one room is no answer.
+    if (!id || rooms.size > 1) return { error: "The bridge could not start this chat" };
+    // The bridge can have a user for this person under the hidden id and one under the number.
+    const theirs = new Set([this.contactUser(contact), this.contactUser(number)]);
+    return this.checkStartedChat(id, lid ? contact.slice(4) + "@lid" : contact + "@s.whatsapp.net", theirs);
+  }
+
+  /** Runs one command in the management room and returns its only answer. */
+  private async runBridgeCommand(body: string): Promise<{ reply: Content } | { error: string }> {
+    const { managementRoom, bot } = this.options;
+    const command = await this.putMessage(managementRoom, crypto.randomUUID(), { msgtype: "m.text", body });
+    const isEndOf = (e: MatrixEvent, id: string) => e.type === "com.beeper.message_send_status" && e.sender === bot &&
+      e.content["m.relates_to"]?.event_id === id && /^(SUCCESS|FAIL)/.test(e.content.status ?? "");
+    for (const delay of [0, 250, 500, ...Array<number>(15).fill(1000)]) {
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+      const { chunk } = await this.messages(managementRoom, 50);
+      const events = chunk.reverse();
+      const at = events.findIndex(e => e.event_id === command);
+      if (at < 0) continue;
+      // WARNING: The bridge runs commands side by side and its answers name none, so a late one can look like ours.
+      const before = events.slice(0, at);
+      if (before.some((e, i) => e.type === "m.room.message" && e.sender !== bot &&
+          !before.slice(i).some(end => isEndOf(end, e.event_id)))) {
+        return { error: "An earlier bridge command has not finished. Try again later" };
+      }
+      const after = events.slice(at + 1);
+      const end = after.findIndex(e => isEndOf(e, command));
+      if (end < 0) continue;
+      const replies = after.slice(0, end).filter(e => e.type === "m.room.message");
+      if (replies.some(e => e.sender !== bot)) return { error: "The bridge was busy with another command. Try again" };
+      if (replies.length !== 1 || after[end]!.content.status !== "SUCCESS") {
+        return { error: "The bridge did not give one clear answer. Try again" };
+      }
+      return { reply: replies[0]!.content };
+    }
+    return { error: "The bridge did not finish in time" };
+  }
+
+  private async checkStartedChat(
+    id: string, jid: string, theirs: ReadonlySet<string>,
+  ): Promise<StartedChat | { error: string }> {
+    const events = await this.request<MatrixEvent[]>(roomPath(id) + "/state");
+    const known = this.rooms.has(id);
+    const room = this.updateRoom(id, { state: { events } });
+    this.refreshOwnContacts();
+    // The next sync must still see a room it has not reported as new.
+    if (!known) this.rooms.delete(id);
+    if (room?.jid !== jid) return { error: "The bridge opened a different chat" };
+    // WARNING: Someone invited can read the message too once they join.
+    const members = events.filter(e => e.type === "m.room.member" && /^(join|invite)$/.test(e.content.membership ?? ""))
+      .map(e => e.state_key ?? "");
+    if (members.some(user => !theirs.has(user) && !this.isSelf(user) && user !== this.options.bot)) {
+      return { error: "The WhatsApp room for this number also holds someone else, so nothing was sent" };
+    }
+    return { id, recipientIds: [jid, ...members.filter(user => theirs.has(user))] };
+  }
+
   async send(req: AdapterSendRequest): Promise<AdapterSendResult> {
-    const id = req.externalThreadId;
+    let id = req.externalThreadId;
     const room = this.rooms.get(id);
+    const newNumber = this.options.startChats && !room ? /^(\d+)@s\.whatsapp\.net$/.exec(id)?.[1] : undefined;
     const blocked = (error: string): AdapterSendResult => ({ outcome: "failed_before_send", error });
     const voice = !!req.voiceNote || req.kind === "voice";
     const hasMedia = !!req.attachments?.length || (voice && !!req.audioBytes?.byteLength);
-    if (!this.options.allowSends || !room || !this.managementJoined || !this.botPresent || !this.options.bot ||
-        this.error || this.sending || !this.lastSyncAt || this.now() - this.lastSyncAt > 600_000 ||
-        req.isGroup !== this.describe(id, room).isGroup || (req.isGroup && !this.options.allowGroupSends) ||
+    if (!this.options.allowSends || (!room && !newNumber) || !this.managementJoined || !this.botPresent ||
+        !this.options.bot || this.error || this.sending || !this.lastSyncAt || this.now() - this.lastSyncAt > 600_000 ||
+        req.isGroup !== (!!room && this.describe(id, room).isGroup) || (req.isGroup && !this.options.allowGroupSends) ||
         (voice ? !hasMedia : !hasMedia && !req.text.trim()) || !req.clientRequestId ||
-        /@(newsletter|broadcast)$/.test(room.jid ?? "")) return blocked("Matrix send unavailable");
+        /@(newsletter|broadcast)$/.test(room?.jid ?? "")) return blocked("Matrix send unavailable");
     this.sending = true;
     let attempted = false;
+    let recipientIds: string[] = [];
     let failure = "Attachment could not be read";
     try {
       const media = await loadMedia(req);
@@ -786,6 +921,13 @@ export class MatrixAdapter implements ChannelAdapter {
       }
       failure = "Bridge safety check failed";
       await this.beforeSend();
+      if (newNumber) {
+        failure = "The bridge opened no chat this account can write in";
+        const started = await this.startChat(newNumber);
+        if ("error" in started) return blocked(started.error);
+        id = started.id;
+        recipientIds = started.recipientIds;
+      }
       failure = "Matrix media upload failed";
       for (const [i, item] of media.entries()) contents[i]!.url = await this.uploadMedia(item);
       attempted = true;
@@ -810,7 +952,9 @@ export class MatrixAdapter implements ChannelAdapter {
           this.checkRestriction(JSON.stringify(failed.content));
           break;
         }
-        if (!pending.size) return { outcome: "sent", externalMessageId: eventId };
+        if (!pending.size) {
+          return { outcome: "sent", externalMessageId: eventId, ...(newNumber && { externalThreadId: id, recipientIds }) };
+        }
       }
     } catch {
       if (!attempted) return blocked(failure);

@@ -92,6 +92,7 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     createdAt: epochMs, updatedAt: epochMs, "kind?": oneOf(["text", "voice"]), "subject?": nullable("string"),
     "cc?": list(str), "attachmentIds?": list(str), "replyMode?": oneOf(["reply", "reply_all", "forward_draft"]),
     "source?": nullable("string"), "verdict?": ref("GateVerdict"), "expiresAt?": epochMs,
+    "newChatTo?": str,
   }),
   ThreadMessages: obj({
     thread: ref("Thread"), messages: list(ref("Message")), pendingOutbox: list(ref("OutboxRecord")),
@@ -124,6 +125,17 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     "voicePreset?": str, "expressive?": bool, "profileId?": str,
     "replyMode?": oneOf(["reply", "reply_all", "forward_draft"]), "excludeRecipients?": list(str), "source?": str,
   }),
+  NewChatOption: obj({
+    channel: str, available: bool, reason: nullable("string"), address: nullable("string"),
+    accountId: nullable("string"), "accountLabel?": str, "threadId?": str,
+  }),
+  PrepareNewChatRequest: obj({
+    channel: str, "contactId?": str, "address?": str, "accountId?": str, text: str, "subject?": nullable("string"),
+    "attachmentIds?": list(str), "profileId?": str, "source?": str,
+  }),
+  PrepareNewChatResponse: {
+    allOf: [ref("PrepareMessageResponse"), obj({ address: str, accountId: str, newChat: bool })],
+  },
   PrepareMessageResponse: obj({
     draftId: str, threadId: str, channel: str, textHash: str, expiresAt: epochMs, verdict: ref("GateVerdict"),
     "kind?": oneOf(["text", "voice"]), "profileId?": str, "styleFindings?": list(anyObject),
@@ -136,6 +148,7 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     "audioSha256?": str, "threadHeadSeq?": int, "overrideStyleReason?": str,
     "confirmations?": obj({
       "moneyOk?": bool, "devOk?": bool, "resendOk?": bool, "raceOk?": bool, "overrideReason?": str, "typedYes?": str,
+      "newChatTo?": str,
     }),
   }),
   SendMessageResponse: obj({ outbox: ref("OutboxRecord"), deduplicated: bool }),
@@ -371,6 +384,23 @@ const OPERATIONS: readonly Operation[] = [
       description: "Never sends. Returns the draftId and textHash that send requires.",
       body: body(ref("PrepareMessageRequest")),
     }],
+  ["get", "/api/new-chat/options", "listNewChatOptions", "Messages", "Ways to write to a contact or address",
+    obj({ options: list(ref("NewChatOption")) }), {
+      description: "Pass contactId or address. Lists every enabled channel, with a reason where writing is not possible.",
+      params: [query("contactId", str), query("address", str)],
+      responses: { 400: failure("Neither contactId nor address."), 404: failure("Unknown contact.") },
+    }],
+  ["post", "/api/new-chat/prepare", "prepareNewChat", "Messages", "Prepare a message to a contact or address",
+    ref("PrepareNewChatResponse"), {
+      description:
+        "Never sends. Uses the one-to-one chat with that address if there is one. Otherwise the draft is a first " +
+        "message, and send needs confirmations.newChatTo set to the exact address.",
+      body: body(ref("PrepareNewChatRequest")),
+      responses: {
+        400: failure("Missing subject, or more than one address or account fits."), 404: failure("Unknown contact."),
+        409: failure("The channel, account or address cannot be written to."),
+      },
+    }],
   ["post", "/api/messages/send", "sendMessage", "Messages", "Send a prepared draft", ref("SendMessageResponse"), {
     description: "Fails closed: the policy runs again, and the textHash must match the prepared draft.",
     body: body(ref("SendMessageRequest")),
@@ -411,6 +441,12 @@ const OPERATIONS: readonly Operation[] = [
     body: body(ref("BackfillRequest"), false),
   }],
   ["get", "/api/contacts", "listContacts", "Contacts", "List contacts", obj({ contacts: list(ref("Contact")) })],
+  ["get", "/api/contacts/{contactId}/latest-thread", "getContactLatestThread", "Contacts",
+    "The newest one-to-one chat with a contact", obj({ thread: orNull(ref("Thread")) }), {
+      description: "Matched by address or number, never by name.",
+      params: [query("channel", str)],
+      responses: { 404: failure("Unknown contact.") },
+    }],
   ["post", "/api/contacts", "upsertContacts", "Contacts", "Create or update one or many contacts", ok, {
     body: body({ oneOf: [ref("UpsertContactRequest"), obj({ contacts: list(ref("UpsertContactRequest")) })] }),
   }],

@@ -68,6 +68,8 @@ export interface PolicyConfig {
   readonly maxWords: number;
   readonly maxChars?: number;
   readonly draftTtlMs: number;
+  /** First messages to new people that one account may send in 24 hours. */
+  readonly firstMessagesPerDay: number;
   readonly doNotContact: readonly (string | DncEntryConfig)[];
   readonly neverTellTerms: readonly string[];
   readonly developers: readonly (string | DeveloperEntryConfig)[];
@@ -421,6 +423,7 @@ export function validateConfig(
         ? asPositiveInt(input.policy.maxChars, 4000, "policy.maxChars")
         : undefined,
     draftTtlMs: asPositiveInt(input.policy?.draftTtlMs, 15 * 60 * 1000, "policy.draftTtlMs"),
+    firstMessagesPerDay: asPositiveInt(input.policy?.firstMessagesPerDay, 10, "policy.firstMessagesPerDay"),
     doNotContact: Array.isArray(input.policy?.doNotContact) ? [...input.policy.doNotContact] : [],
     neverTellTerms: Array.isArray(input.policy?.neverTellTerms)
       ? input.policy.neverTellTerms.map((t) => String(t)).filter(Boolean)

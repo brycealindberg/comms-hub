@@ -74,6 +74,7 @@ export const IMESSAGE_CAPABILITIES: AdapterCapabilities = {
   threads: true,
   realtime: false,
   groupSend: false,
+  startChats: true,
 };
 
 export const IMESSAGE_MANIFEST: AdapterManifest = {
@@ -285,7 +286,7 @@ export class IMessageAdapter implements ChannelAdapter {
     const rust = opts.backend === "imessage-rs";
     if (rust) this.manifest = {
       ...IMESSAGE_MANIFEST, hostAffinity: "cloud",
-      capabilities: { ...IMESSAGE_CAPABILITIES, groupSend: !!opts.allowGroupSends, attachments: false },
+      capabilities: { ...IMESSAGE_CAPABILITIES, groupSend: !!opts.allowGroupSends, attachments: false, startChats: false },
     };
     this.runner = opts.runner ?? (rust ? new HttpImsgRunner(opts)
       : new CliImsgRunner({ binaryPath: opts.imsgBinary ?? DEFAULT_IMSG_BINARY }));
@@ -499,6 +500,7 @@ export class IMessageAdapter implements ChannelAdapter {
         lastSyncAt: this.lastSyncAt,
         lastError: this.lastError,
         details: {
+          accountId: this.accountId,
           fullDiskAccess: true,
           version: status.version ?? null,
           sip: status.sip ?? null,

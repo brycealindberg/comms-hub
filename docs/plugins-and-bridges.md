@@ -43,6 +43,22 @@ Sends stay off until `allowSends` is `true`, and group sends need `allowGroupSen
 
 The hub keeps rooms whose `m.bridge` state names `protocolId`, which defaults to the channel id. User ids that match `botPattern` are left out of the participant list. Sends need the bridge bot in the management room and a bridge delivery receipt, the same as WhatsApp over Matrix.
 
+### New WhatsApp chats over Matrix
+
+Since v26.08 the bridge names direct chats by a hidden id (`@lid`), not by the phone number. So the hub first asks the bridge, in the management room, which id the number has (`resolve-identifier`). It then opens the chat (`start-chat`), and sends only if the new room belongs to exactly that id.
+
+The bridge's answers do not name their command. The hub accepts only a single answer between its command and the bridge's own finished event for that command. It sends nothing, and says why, when:
+
+- the finished event does not come in time
+- there is no answer, or more than one
+- an earlier command in the room has not finished, or someone else uses the room at the same time
+- the id is missing, or the room belongs to another id
+- the room also holds, or has invited, anyone besides this person, your own identities and the bridge bot
+
+Without a double puppet, the bridge adds a user for your own WhatsApp contact to each direct chat. The hub recognises it by the bridge's own `io.element.functional_members` state. A room from before v26.08 can lack that mark. If the hub then calls your own user someone else, add it to `selfUsers`.
+
+No extra bridge setting is needed. The finished event is the same `com.beeper.message_send_status` event that every send over Matrix already waits for (`message_status_events` under `matrix` in the bridge config). Phone numbers do not have to be in Matrix profiles.
+
 ## HTTP bridge contract
 
 ```json
@@ -66,7 +82,7 @@ The bridge serves JSON on these routes:
 | `GET /health` | `{ "status"?: "connected" \| "degraded" \| ..., "lastError"?: string, "details"?: {} }` |
 | `GET /events?since=<cursor>` | `{ "events": InboundEvent[], "cursor"?: string }` or a bare `InboundEvent[]`. The cursor is left out on the first poll. |
 | `GET /threads/:id/messages?limit=&before=&accountId=` | A `msgschema/2` `FullReadEnvelope` |
-| `POST /send` | Body: the `AdapterSendRequest`, with `Idempotency-Key: <clientRequestId>`. Reply: `{ "outcome": "sent" \| "uncertain" \| "failed_before_send", "externalMessageId"?, "ts"?, "error"? }` |
+| `POST /send` | Body: the `AdapterSendRequest`, with `Idempotency-Key: <clientRequestId>`. Reply: `{ "outcome": "sent" \| "uncertain" \| "failed_before_send", "externalMessageId"?, "externalThreadId"?, "recipientIds"?, "ts"?, "error"? }` |
 | `POST /threads/:id/read` | Any 2xx. Called only when `capabilities.markRead` is true. |
 | `POST /threads/:id/actions` | `{ "ok": boolean, "externalDraftId"?, "applied"? }` |
 
@@ -75,6 +91,16 @@ Events can leave out `channel`, because the hub fills it in. Events for another 
 A later edit or reaction can be sent as its own `message.edited` event (`externalThreadId`, `externalMessageId`, `text`, `ts`) or `message.reaction` event (`externalThreadId`, `externalMessageId`, `reaction` with `key` and `sender`, and `removed` to take it back). If a channel does this, set `partial: true` on `message.upserted`, so a repeated message keeps the edits and reactions already stored.
 
 Outcomes: a 4xx response becomes `failed_before_send`. A 5xx response, a timeout or an invalid reply becomes `uncertain`, so the hub never retries a send that may have been delivered. The bridge must treat a repeated `clientRequestId` as the same send.
+
+### Starting new chats
+
+Set `capabilities.startChats` to `true` only if `POST /send` can open a chat. `externalThreadId` is then the address: `+` and digits, or an email. Name the sending account in the `GET /health` details, as `accountId` or as `accounts: [{ "accountId", "email"?, "status"? }]`. Without it the hub refuses new chats.
+
+Return the channel's own id for the new chat as `externalThreadId`. If the bridge cannot, the hub joins the two when an event reports a one-to-one chat with that address in `thread.participantHandles`, or with the `externalMessageId` that the send returned.
+
+A new chat may join an existing one only if every phone number and email in it belongs to the person it was opened for or to your own accounts, and at least one is that person's. An unknown participant means no join: the hub logs it once and keeps the two chats apart. If your channel uses hidden ids, return the ones that belong to this person as `recipientIds`. Name an id there only if the channel confirmed it.
+
+The hub checks the same rule before every later send in that chat. If someone else has joined it since, the hub refuses to send and says why.
 
 ## Push webhooks
 

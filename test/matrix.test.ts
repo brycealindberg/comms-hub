@@ -158,3 +158,256 @@ test("bootstrap config keeps shim and default Mac edge separate from Matrix and 
   assert.ok(build({ whatsapp: { enabled: true, mode: "matrix" } })[0] instanceof WhatsAppMatrixAdapter);
   assert.equal(build({ imessage: { enabled: true, backend: "imessage-rs" } })[0]?.manifest.hostAffinity, "cloud");
 });
+
+const LOOKUP = "resolve-identifier +15550100001";
+const START = "start-chat +15550100001";
+const NUMBER_JID = "15550100001@s.whatsapp.net";
+const found = "Found `lid-77` / Ada";
+const created = "Created chat with `lid-77` / [Ada](https://matrix.to/#/@whatsapp\\_lid-77:example): " +
+  "[Ada](https://matrix.to/#/%21new%3Aexample?via=example)";
+
+type Line = readonly [sender: string, body: string, id?: string] | { readonly ends: string; readonly by?: string; readonly status?: string };
+const DONE: Line = { ends: "$own" };
+
+const ADA_HIDDEN = "@whatsapp_lid-77:example";
+const ADA_NUMBER = "@whatsapp_15550100001:example";
+const OWN_HIDDEN = "@whatsapp_lid-43:example";
+const BEA_HIDDEN = "@whatsapp_lid-88:example";
+const member = (user: string, membership = "join") =>
+  ({ type: "m.room.member", sender: bot, state_key: user, content: { membership } });
+/** How the bridge names the users in a room that are no real other person. */
+const service = (users: string[], sender = bot) =>
+  ({ type: "io.element.functional_members", sender, state_key: "", content: { service_members: users } });
+
+/**
+ * A management room where the bridge answers each command with the given lines. `$own` is the command itself.
+ * `extra` is more state of the new room, `known` more state of a room the hub already has, `later` its next change.
+ */
+function startChatFixture(opts: {
+  lookup?: readonly Line[]; start?: readonly Line[]; before?: readonly Line[]; jid?: string;
+  extra?: readonly object[]; known?: readonly { type: string }[]; later?: object;
+} = {}) {
+  const { opts: base } = fixture("whatsapp");
+  const room = "!new:example";
+  const writes: [string, string][] = [];
+  const paths: string[] = [];
+  const timeline: object[] = [];
+  const add = (lines: readonly Line[], own = "") => {
+    for (const line of lines) {
+      timeline.push("ends" in line ? {
+        type: "com.beeper.message_send_status", event_id: "$" + timeline.length, sender: line.by ?? bot,
+        content: { status: line.status ?? "SUCCESS", "m.relates_to": { event_id: line.ends === "$own" ? own : line.ends } },
+      } : {
+        type: "m.room.message", event_id: line[2] ?? "$" + timeline.length, sender: line[0], origin_server_ts: initial,
+        content: { msgtype: "m.notice", body: line[1] },
+      });
+    }
+  };
+  add(opts.before ?? [[me, "start-chat +15550100009", "$old"], [bot, created.replace("new", "older")], { ends: "$old" }]);
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const path = decodeURIComponent(new URL(String(input)).pathname.replace("/_matrix/client/v3", ""));
+    paths.push(path);
+    if (path.includes("/send/m.room.message/")) {
+      const target = path.split("/")[2]!;
+      const { body } = JSON.parse(String(init?.body)) as { body: string };
+      writes.push([target, body]);
+      if (target !== managementRoom) return Response.json({ event_id: "$sent" });
+      const own = "$command" + writes.length;
+      add([[me, body, own], ...(body === LOOKUP ? opts.lookup ?? [[bot, found], DONE] : opts.start ?? [[bot, created], DONE])], own);
+      return Response.json({ event_id: own });
+    }
+    if (path === `/rooms/${managementRoom}/messages`) return Response.json({ chunk: [...timeline].reverse() });
+    if (path === `/rooms/${room}/state`) {
+      return Response.json([
+        { type: "m.bridge", content: { protocol: { id: "whatsapp" }, channel: { id: opts.jid ?? "77@lid" } } },
+        ...[me, bot, opts.jid === NUMBER_JID ? ADA_NUMBER : ADA_HIDDEN].map(user => member(user)), ...opts.extra ?? [],
+      ]);
+    }
+    if (path === "/sync" && opts.known) {
+      const { searchParams } = new URL(String(input));
+      if (searchParams.has("since")) return Response.json({ next_batch: "first", rooms: opts.later });
+      const data = await (await base.fetchImpl(input, init)).json() as {
+        rooms: { join: Record<string, { state: { events: object[] } }> };
+      };
+      // A server sends only the kinds of state the hub asks for.
+      const { room: { state: { types } } } = JSON.parse(searchParams.get("filter")!) as { room: { state: { types: string[] } } };
+      data.rooms.join[portal]!.state.events.push(...opts.known.filter(e => types.includes(e.type)));
+      return Response.json(data);
+    }
+    if (path === `/rooms/${room}/messages`) {
+      return Response.json({ chunk: [{ type: "com.beeper.message_send_status", sender: bot, content: {
+        status: "SUCCESS", "m.relates_to": { event_id: "$sent" },
+      } }] });
+    }
+    return base.fetchImpl(input, init);
+  };
+  return { room, writes, paths, options: { ...base, fetchImpl } };
+}
+
+const firstMessage = () => ({
+  accountId: "default", externalThreadId: NUMBER_JID, clientRequestId: randomUUID(), text: "Hi Ada", isGroup: false,
+});
+
+test("Matrix WhatsApp looks up the number, opens its chat and sends the first message into that room", async () => {
+  for (const [name, opts] of Object.entries({
+    "hidden id": {},
+    "phone number id": { lookup: [[bot, "Found `15550100001` / Ada"], DONE], jid: NUMBER_JID },
+    "no name": { lookup: [[bot, "Found `lid-77`"], DONE] },
+    "a name that looks like an answer": { lookup: [[bot, "Found `lid-77` / Found `lid-88` / Bea"], DONE] },
+  } satisfies Record<string, Parameters<typeof startChatFixture>[0]>)) {
+    const { room, writes, paths, options } = startChatFixture(opts);
+    const adapter = new WhatsAppMatrixAdapter(options);
+    await collect(adapter.syncSince(null));
+    assert.deepEqual(await adapter.send(firstMessage()),
+      { outcome: "sent", externalMessageId: "$sent", externalThreadId: room, recipientIds: opts.jid ?
+        [NUMBER_JID, "@whatsapp_15550100001:example"] : ["77@lid", "@whatsapp_lid-77:example"] }, name);
+    assert.deepEqual(writes, [[managementRoom, LOOKUP], [managementRoom, START], [room, "Hi Ada"]], name);
+    assert.ok(!paths.some(path => path.startsWith("/profile/")), name);
+  }
+});
+
+test("Matrix WhatsApp sends a first message into a room with only this person and the user's own identities", async () => {
+  const rooms: Record<string, [Parameters<typeof startChatFixture>[0], recipients?: string[]]> = {
+    "our own bridge user, as the bridge marks it": [{ extra: [member(OWN_HIDDEN), service([OWN_HIDDEN, bot])] }],
+    "our own bridge user, marked before it is invited": [{ extra: [service([bot, OWN_HIDDEN]), member(OWN_HIDDEN, "invite")] }],
+    "our own bridge user under our number": [
+      { lookup: [[bot, "Found `15550100001` / Ada"], DONE], jid: NUMBER_JID,
+        extra: [member("@whatsapp_15550100009:example"), service(["@whatsapp_15550100009:example", bot])] },
+      [NUMBER_JID, ADA_NUMBER]],
+    "our own bridge user next to a WhatsApp AI bot that has left": [
+      { extra: [member(OWN_HIDDEN), member("@whatsapp_13135550100:example", "leave"),
+        service([OWN_HIDDEN, bot, "@whatsapp_13135550100:example"])] }],
+    "our own bridge user from selfUsers, unmarked": [{ extra: [member("@whatsapp_lid-42:example")] }],
+    "our own bridge user, marked only in another room": [
+      { extra: [member(OWN_HIDDEN)], known: [service([OWN_HIDDEN, bot])] }],
+    "our own account, still invited": [{ extra: [member(me, "invite")] }],
+    "the person under both forms": [{ extra: [member(ADA_NUMBER)] }, ["77@lid", ADA_HIDDEN, ADA_NUMBER]],
+    "someone who left or was removed": [{ extra: [member(BEA_HIDDEN, "leave"), member("@guest:example", "ban")] }],
+  };
+  for (const [name, [opts, recipientIds = ["77@lid", ADA_HIDDEN]]] of Object.entries(rooms)) {
+    const { room, writes, options } = startChatFixture(opts);
+    const adapter = new WhatsAppMatrixAdapter(options);
+    await collect(adapter.syncSince(null));
+    assert.deepEqual(await adapter.send(firstMessage()),
+      { outcome: "sent", externalMessageId: "$sent", externalThreadId: room, recipientIds }, name);
+    assert.deepEqual(writes.at(-1), [room, "Hi Ada"], name);
+  }
+});
+
+test("Matrix WhatsApp counts our own bridge user as us, never as a participant", async () => {
+  const people = async (known: { type: string }[]) => {
+    const { options } = startChatFixture({ known });
+    const events = await collect(new WhatsAppMatrixAdapter(options).syncSince(null));
+    const event = events.find(e => e.kind === "message.upserted" && e.thread.externalId === portal);
+    assert.ok(event?.kind === "message.upserted");
+    return event.thread.participantHandles;
+  };
+  const joined = [member(OWN_HIDDEN), member("@whatsapp_lid-123:example")];
+  assert.deepEqual(await people([...joined, service([OWN_HIDDEN, bot])]),
+    ["@ada:example", "@whatsapp_lid-123:example", "123@lid"]);
+  assert.ok((await people(joined)).includes(OWN_HIDDEN));
+  // The person the room belongs to is never us, whatever the list says.
+  assert.ok((await people([...joined, service(["@whatsapp_lid-123:example", bot])])).includes("@whatsapp_lid-123:example"));
+});
+
+test("Matrix WhatsApp stops counting a bridge user as us once no room marks it", async () => {
+  const known = [member(OWN_HIDDEN), member("@whatsapp_lid-123:example"), service([OWN_HIDDEN, bot])];
+  const said = (sender: string) =>
+    ({ events: [{ type: "m.room.message", event_id: "$late", sender, origin_server_ts: initial, content: { body: "Hi" } }] });
+  const unmarked = { state: { events: [service([bot])] }, timeline: said(OWN_HIDDEN) };
+  const beas = { timeline: said(BEA_HIDDEN), state: { events: [
+    { type: "m.bridge", content: { protocol: { id: "whatsapp" }, channel: { id: "88@lid" } } }, member(BEA_HIDDEN),
+  ] } };
+  for (const [name, later, handles] of [
+    ["the mark is gone", { join: { [portal]: unmarked } }, ["@ada:example", OWN_HIDDEN, "@whatsapp_lid-123:example", "123@lid"]],
+    ["the room is gone", { leave: { [portal]: {} }, join: { "!bea:example": beas } }, [BEA_HIDDEN, "88@lid"]],
+  ] as const) {
+    const { writes, options } = startChatFixture({ known, later, extra: [member(OWN_HIDDEN)] });
+    const adapter = new WhatsAppMatrixAdapter(options);
+    await collect(adapter.syncSince(null));
+    const [event] = await collect(adapter.syncSince(null));
+    assert.ok(event?.kind === "message.upserted");
+    assert.equal(event.message.isFromMe, false, name);
+    assert.deepEqual(event.thread.participantHandles, handles, name);
+    const result = await adapter.send(firstMessage());
+    assert.ok(result.outcome === "failed_before_send" && /also holds someone else/.test(result.error ?? ""), name);
+    assert.ok(writes.every(([target]) => target === managementRoom), name);
+  }
+});
+
+test("Matrix WhatsApp sends nothing unless one finished answer names the contact of the room it opened", async t => {
+  // The adapter polls for up to 16 s. Run its waits at once.
+  t.mock.method(globalThis, "setTimeout", (done: () => void) => setImmediate(done));
+  const older = [me, "resolve-identifier +15550100009", "$old"] as const;
+  const late = [bot, "Found `lid-88` / Bea"] as const;
+  const lookupFails: Record<string, [Parameters<typeof startChatFixture>[0], RegExp]> = {
+    "not on WhatsApp": [
+      { lookup: [[bot, "Failed to resolve identifier: the server said +15550100001 is not on WhatsApp"], DONE] }, /not on WhatsApp/],
+    "not logged in": [{ lookup: [[bot, "That command requires you to be logged in."], DONE] }, /could not look up/],
+    "another phone number": [{ lookup: [[bot, "Found `15550100009` / Ada"], DONE] }, /did not confirm this number/],
+    "a name with a fake answer and no id": [{ lookup: [[bot, "Found Ada Found `lid-77` / Ada"], DONE] }, /could not look up/],
+    "a fake answer on the second line": [{ lookup: [[bot, "Found\nFound `lid-77` / Ada"], DONE] }, /could not look up/],
+    "late answer to an earlier command, instead of ours": [{ before: [older], lookup: [late, DONE] }, /earlier bridge command/],
+    "late answer to an earlier command that then finishes": [
+      { before: [older], lookup: [late, { ends: "$old" }, DONE] }, /earlier bridge command/],
+    "late answer to an earlier command, and ours": [{ before: [older], lookup: [late, [bot, found], DONE] }, /earlier bridge command/],
+    "earlier command, finished only according to someone else": [
+      { before: [older, { ends: "$old", by: me }] }, /earlier bridge command/],
+    "two answers": [{ lookup: [[bot, found], [bot, found], DONE] }, /one clear answer/],
+    "no answer": [{ lookup: [DONE] }, /one clear answer/],
+    "answer after the end": [{ lookup: [DONE, [bot, found]] }, /one clear answer/],
+    "failed command": [{ lookup: [[bot, found], { ends: "$own", status: "FAIL_PERMANENT" }] }, /one clear answer/],
+    "another command in between": [{ lookup: [[me, "start-chat +15550100009"], [bot, found], DONE] }, /another command/],
+    "no end": [{ lookup: [[bot, found]] }, /did not finish in time/],
+    "end still pending": [{ lookup: [[bot, found], { ends: "$own", status: "PENDING" }] }, /did not finish in time/],
+    "end of another command": [{ lookup: [[bot, found], { ends: "$old" }] }, /did not finish in time/],
+    "end from someone else": [{ lookup: [[bot, found], { ends: "$own", by: me }] }, /did not finish in time/],
+  };
+  const startFails: typeof lookupFails = {
+    "room of another hidden id": [{ jid: "78@lid" }, /different chat/],
+    "room of another number": [{ jid: "15550100002@s.whatsapp.net" }, /different chat/],
+    "room of the number, but the lookup named a hidden id": [{ jid: NUMBER_JID }, /different chat/],
+    "group": [{ jid: "123@g.us" }, /different chat/],
+    "room of the id in a fake answer": [{ lookup: [[bot, "Found `lid-88` / Found `lid-77` / Ada"], DONE] }, /different chat/],
+    "refused": [{ start: [[bot, "Failed to resolve identifier: Failed to create portal room"], DONE] }, /could not start/],
+    "a name with a link to another room": [
+      { start: [[bot, created.replace("[Ada]", "[Ada](https://matrix.to/#/!evil:example) [x]")], DONE] }, /could not start/],
+    "two answers to start-chat": [{ start: [[bot, created], [bot, created], DONE] }, /one clear answer/],
+    "another command during start-chat": [{ start: [[me, "start-chat +15550100009"], [bot, created], DONE] }, /another command/],
+    "no end of start-chat": [{ start: [[bot, created]] }, /did not finish in time/],
+    "another contact in the room": [{ extra: [member(BEA_HIDDEN)] }, /also holds someone else/],
+    "another contact, still invited": [{ extra: [member(BEA_HIDDEN, "invite")] }, /also holds someone else/],
+    "another contact by number": [{ extra: [member("@whatsapp_15550100002:example")] }, /also holds someone else/],
+    "a contact whose id only starts the same": [{ extra: [member("@whatsapp_lid-777:example")] }, /also holds someone else/],
+    "the same id on another server": [{ extra: [member("@whatsapp_lid-77:other.example")] }, /also holds someone else/],
+    "another Matrix user": [{ extra: [member("@guest:example")] }, /also holds someone else/],
+    "another contact next to our own": [
+      { extra: [member(OWN_HIDDEN), member(BEA_HIDDEN), service([OWN_HIDDEN, bot])] }, /also holds someone else/],
+    "a contact marked by someone else": [
+      { extra: [member(BEA_HIDDEN), service([BEA_HIDDEN, bot], me)] }, /also holds someone else/],
+    "two marked contacts": [
+      { extra: [member(OWN_HIDDEN), member(BEA_HIDDEN), service([OWN_HIDDEN, BEA_HIDDEN, bot])] }, /also holds someone else/],
+    "a WhatsApp AI bot": [
+      { extra: [member("@whatsapp_13135550100:example"), service([bot, "@whatsapp_13135550100:example"])] },
+      /also holds someone else/],
+    "a marked user of another server": [
+      { extra: [member("@whatsapp_lid-43:other.example"), service([bot, "@whatsapp_lid-43:other.example"])] },
+      /also holds someone else/],
+  };
+  for (const [cases, commands] of [[lookupFails, [LOOKUP]], [startFails, [LOOKUP, START]]] as const) {
+    for (const [name, [opts, error]] of Object.entries(cases)) {
+      const { writes, options } = startChatFixture(opts);
+      const adapter = new WhatsAppMatrixAdapter(options);
+      await collect(adapter.syncSince(null));
+      const result = await adapter.send(firstMessage());
+      assert.equal(result.outcome, "failed_before_send", name);
+      assert.match(result.error ?? "", error, name);
+      assert.deepEqual(writes, commands.map(body => [managementRoom, body]), name);
+    }
+  }
+  const { writes, options } = startChatFixture();
+  const locked = new WhatsAppMatrixAdapter({ ...options, allowSends: false });
+  await collect(locked.syncSince(null));
+  assert.equal((await locked.send(firstMessage())).outcome, "failed_before_send");
+  assert.equal(writes.length, 0);
+});
