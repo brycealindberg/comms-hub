@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { CommsHubApiError, type AdapterSendResult } from "@comms-hub/contracts";
+import { approveContractorDraft } from "../src/contractor/approvals.ts";
 import { computeTextHash, SqliteStore } from "../src/index.ts";
 import { MAX_CONTRACTOR_BODY_BYTES, MAX_CONTRACTOR_DRAFT_CHARS } from "../src/server/contractorHttp.ts";
 import { KIM, NOW, SAM, database, person, receive, setup, snapshot } from "./contractorHelpers.ts";
@@ -177,13 +178,14 @@ test("a draft from someone who could see no message always asks about the ones t
 test("two approvals at the same moment send once", async (t) => {
   let release = () => {};
   const held = new Promise<void>((resolve) => { release = resolve; });
-  const { hub, client, sent, draftId, text } = await withDraft(t, {
+  const { hub, sent, draftId, text } = await withDraft(t, {
     onSend: async (): Promise<AdapterSendResult> => {
       await held;
       return { outcome: "sent", externalMessageId: "one", ts: NOW };
     },
   });
-  const approve = (clientRequestId: string) => client.approveContractorDraft(draftId, { text, clientRequestId });
+  // Called directly, so that all of them find the draft pending. Requests over HTTP arrive one after another.
+  const approve = (clientRequestId: string) => approveContractorDraft(hub, draftId, { text, clientRequestId });
   const same = randomUUID();
   const attempts = [approve(same), approve(same), approve(randomUUID()), approve(randomUUID())];
   let unsettled = attempts.length;
@@ -196,7 +198,7 @@ test("two approvals at the same moment send once", async (t) => {
   assert.equal(sent.length, 1);
   const refused = results.filter((result) => result.status === "rejected");
   assert.ok(refused.length >= 2, "an approval with another request id must be refused");
-  for (const result of refused) refusedWith(409, "draft_already_decided")(result.reason);
+  for (const { reason } of refused) assert.deepEqual([reason.status, reason.code], [409, "draft_already_decided"]);
   assert.equal(outboxRows(hub).filter((state) => state === "sent").length, 1);
   assert.ok(!outboxRows(hub).includes("prepared"));
 });
