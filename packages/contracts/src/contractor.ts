@@ -13,7 +13,7 @@ export interface ContractorPerson {
   readonly name: string;
   /** The email they sign in with. */
   readonly email: string;
-  /** While this is false the person can sign in but sees nothing. */
+  /** While this is false the hub refuses every request from this person. */
   readonly enabled: boolean;
   /** Lets the person connect their own AI tools over MCP. It has the same limits as the page. */
   readonly mcpEnabled: boolean;
