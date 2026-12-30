@@ -39,7 +39,7 @@ import { formatSseFrame } from "../events/broker.ts";
 import type { CommsHub } from "../supervisor/hub.ts";
 import { createAuthRoutes, handleAuthAndCatalogRoutes, type AuthRoutesOptions } from "./authRoutes.ts";
 import { loginEmail, verifyCloudflareJwtClaims } from "./cloudflareJwt.ts";
-import { answerMcpRequest, createHubMcpServer, type McpHttpReply } from "./mcpHttp.ts";
+import { answerMcpRequest, createHubMcpServer, isFromAnotherSite, type McpHttpReply } from "./mcpHttp.ts";
 import { buildOpenApiDocument } from "./openapi.ts";
 
 export type CloudflareJwtVerifier = (
@@ -438,6 +438,11 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
       return;
     }
 
+    // A Cloudflare Access login travels in a cookie, so another site must not be able to change anything with it.
+    if (method !== "GET" && method !== "HEAD" && isFromAnotherSite(req.headers)) {
+      throw new HubError(403, "cross_origin", "Another site cannot change anything in the hub");
+    }
+
     if (await handleAuthAndCatalogRoutes({
       routes: authRoutes, hub, req, res, method, url,
       authorize: () => authorizeStandard(req),
@@ -450,11 +455,6 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
     if (!(await authorizeStandard(req))) {
       sendJson(res, 401, { code: "unauthorized", message: "Authentication required" });
       return;
-    }
-
-    // A Cloudflare Access login travels in a cookie, so another site must not be able to change anything with it.
-    if (method !== "GET" && method !== "HEAD" && getHeader(req, "sec-fetch-site") === "cross-site") {
-      throw new HubError(403, "cross_origin", "Another site cannot change anything in the hub");
     }
 
     if (path === "/api/mcp" || path === "/mcp") {

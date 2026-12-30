@@ -53,9 +53,13 @@ function createHubBackend(hub: CommsHub): McpHubBackend {
   };
 }
 
+/** Only a browser sends `Sec-Fetch-Site`, so a script or an AI tool is never refused by it. */
+export function isFromAnotherSite(headers: IncomingHttpHeaders): boolean {
+  return ["cross-site", "same-site"].includes(String(headers["sec-fetch-site"]));
+}
+
 function isSameOrigin(headers: IncomingHttpHeaders): boolean {
-  // Only a browser sends `Sec-Fetch-Site`. An AI tool sends neither header.
-  if (["cross-site", "same-site"].includes(String(headers["sec-fetch-site"]))) return false;
+  if (isFromAnotherSite(headers)) return false;
   if (headers.origin === undefined) return true;
   const origin = URL.parse(headers.origin);
   return origin !== null && origin.host === headers.host?.toLowerCase();

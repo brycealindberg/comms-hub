@@ -423,7 +423,7 @@ test("a WhatsApp reply does not show the hidden message it answers, and other qu
     receive(hub, "ana", { text, replyTo: { id: "old" }, attachments: [file(crypto.randomUUID(), { name })] }).threadId;
   const threadId = reply(`${quote}\r\n> more\r\n\r\nYes`);
   reply(`${quote}\nYes`);
-  reply(`\u200e${quote}\n\nYes`);
+  for (const mark of ["\u200e", "\u200f"]) reply(`${mark}${quote}\n\nYes`);
   reply(quote, quote);
   reply("", `${quote}\r\n\r\nplan.pdf`);
   reply("> typed by Ana\n\nYes");
@@ -434,7 +434,7 @@ test("a WhatsApp reply does not show the hidden message it answers, and other qu
   const shown = page.body.messages.map((message: Json) => [message.text, (message.attachments as Json[]).map((a) => a.name)].flat());
   assert.deepEqual(shown.sort(), [
     ["", null], ["", null], ["> typed by Ana\n\nYes", "plan.pdf"], ["Ana wrote:\nhello"],
-    ["Yes", "plan.pdf"], ["Yes", "plan.pdf"], ["Yes", "plan.pdf"],
+    ["Yes", "plan.pdf"], ["Yes", "plan.pdf"], ["Yes", "plan.pdf"], ["Yes", "plan.pdf"],
   ]);
 });
 
@@ -502,6 +502,7 @@ test("Slack messages never show an account, channel or file id", async (t) => {
   assert.equal(await read(`Typed: ${ids}. Next line`), "Typed: acme.slack.com. Next line");
   for (const host of ["acme.slack.com:443", "acme.slack.com."]) {
     assert.doesNotMatch(await read(`Typed: https://${ids.replace("acme.slack.com", host)} here`), /C0123ABCD|p17/, host);
+    assert.doesNotMatch(await read(`Typed: https://${host}%2Farchives%2FC0123ABCD here`), /C0123ABCD/, host);
   }
   assert.equal(await read("<@UABCDEFGH> in <#CABCDEFGH|CABCDEFGH>, <https://example.test/a|CABCDEFGH>, `<@UABCDEFGH|UABCDEFGH>`"),
     "@someone in #channel, https://example.test/a, @someone");
@@ -540,6 +541,7 @@ test("a file named after a chat address or an id shows and downloads under a gen
     file("two", { name: "15550100077@lid:3EB0" }), file("three", { name: "remote-three" }),
     file("four", { name: "+15550100077" }), file("five", { name: "Plan 2026.pdf" }),
     file("six", { name: "/Users/olive/Library/Messages/Plan.pdf" }), file("seven", { name: "F0123ABCDE" }),
+    file("eight", { name: "CHANGELOG" }),
   ] });
   share(person("sam", [threadId]));
   // The channel names a file without a name after the chat, as the WhatsApp adapter does.
@@ -549,14 +551,14 @@ test("a file named after a chat address or an id shows and downloads under a gen
     return loaded && { ...loaded, name: loaded.name === "file" ? "15550100077@s.whatsapp.net:3EB0" : loaded.name };
   });
   const { attachments } = (await get(`/api/threads/${threadId}/messages`)).body.messages[0];
-  assert.deepEqual(attachments.map((a: Json) => a.name), [null, null, null, null, "Plan 2026.pdf", "Plan.pdf", null]);
+  assert.deepEqual(attachments.map((a: Json) => a.name), [null, null, null, null, "Plan 2026.pdf", "Plan.pdf", null, "CHANGELOG"]);
   const names = [];
   for (const { id } of attachments) {
     const header = String((await raw("GET", `/api/attachments/${id}`, SAM)).headers["content-disposition"]);
     names.push(/filename="([^"]*)"/.exec(header)?.[1]);
     assert.doesNotMatch(header, /5550100077|remote-|olive|F0123/);
   }
-  assert.deepEqual(names, ["image.jpeg", "file", "file", "file", "Plan 2026.pdf", "Plan.pdf", "file"]);
+  assert.deepEqual(names, ["image.jpeg", "file", "file", "file", "Plan 2026.pdf", "Plan.pdf", "file", "CHANGELOG"]);
 });
 
 test("paging walks back through the visible messages and never returns more than 100", async (t) => {
