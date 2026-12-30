@@ -10,6 +10,7 @@ import {
   RefreshCwIcon,
   SearchIcon,
   SunIcon,
+  UsersIcon,
   ZapIcon,
 } from "lucide-react";
 import type { ReactNode } from "react";
@@ -23,7 +24,7 @@ import { cn } from "@/lib/utils";
 
 import { formatChannelLabel, formatChannelShort, getStatusTone, toneDotClass } from "./channelMeta";
 
-export type NavView = "needs-you" | "drafts" | "all" | "clients" | "noise" | "digest" | "channels";
+export type NavView = "needs-you" | "drafts" | "people" | "all" | "clients" | "noise" | "digest" | "channels";
 
 export type SidebarConnectionState =
   | "connecting"
@@ -40,6 +41,8 @@ export interface CommsSidebarProps {
   needsYouCount: number;
   /** Contractor drafts waiting for approval, or null to leave the view out. */
   draftCount?: number | null;
+  /** Leaves "People & access" out unless the hub has contractor access. */
+  showPeople?: boolean;
   totalUnread: number;
   noiseCount: number;
   channels: readonly AdapterHealth[];
@@ -137,6 +140,7 @@ export function CommsSidebar({
   clientCount,
   needsYouCount,
   draftCount = null,
+  showPeople = false,
   totalUnread,
   noiseCount,
   channels,
@@ -241,6 +245,14 @@ export function CommsSidebar({
               emphasis
               active={isView("drafts")}
               onClick={() => onSelectView("drafts")}
+            />
+          )}
+          {showPeople && (
+            <NavItem
+              icon={<UsersIcon />}
+              label="People & access"
+              active={isView("people")}
+              onClick={() => onSelectView("people")}
             />
           )}
           <NavItem

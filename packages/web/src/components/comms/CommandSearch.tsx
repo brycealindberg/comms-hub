@@ -9,6 +9,7 @@ import {
   RadioTowerIcon,
   SearchIcon,
   SearchXIcon,
+  UsersIcon,
   ZapIcon,
 } from "lucide-react";
 import { useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
@@ -29,11 +30,13 @@ export interface CommandSearchProps {
   channels: readonly AdapterHealth[];
   onSelectThread: (threadId: string, messageId?: string) => void;
   onSelectView?: (view: NavView) => void;
+  showPeople?: boolean;
 }
 
 const QUICK_ACTIONS: ReadonlyArray<{ view: NavView; label: string; icon: ReactNode }> = [
   { view: "needs-you", label: "Go to Needs You", icon: <ZapIcon /> },
   { view: "clients", label: "Go to Clients", icon: <BriefcaseIcon /> },
+  { view: "people", label: "Go to People & access", icon: <UsersIcon /> },
   { view: "digest", label: "Go to Digest", icon: <NewspaperIcon /> },
   { view: "channels", label: "Go to Channels & Bridges", icon: <RadioTowerIcon /> },
 ];
@@ -98,6 +101,7 @@ function SearchBody({
   onClose,
   onSelectThread,
   onSelectView,
+  showPeople = false,
 }: Omit<CommandSearchProps, "open" | "onOpenChange"> & { onClose: () => void }) {
   const [query, setQuery] = useState("");
   const [channel, setChannel] = useState<string | null>(null);
@@ -112,8 +116,8 @@ function SearchBody({
   const now = Date.now();
 
   const actions = useMemo(
-    () => (onSelectView ? QUICK_ACTIONS : []),
-    [onSelectView],
+    () => (onSelectView ? QUICK_ACTIONS.filter(({ view }) => view !== "people" || showPeople) : []),
+    [onSelectView, showPeople],
   );
   const itemCount = hasQuery ? hits.length : actions.length;
   const active = Math.min(cursor, Math.max(0, itemCount - 1));
@@ -293,6 +297,7 @@ export function CommandSearch({
   channels,
   onSelectThread,
   onSelectView,
+  showPeople,
 }: CommandSearchProps) {
   return (
     <Dialog open={open} onOpenChange={(next) => onOpenChange(next)}>
@@ -310,6 +315,7 @@ export function CommandSearch({
             onClose={() => onOpenChange(false)}
             onSelectThread={onSelectThread}
             onSelectView={onSelectView}
+            showPeople={showPeople}
           />
         )}
       </DialogContent>
