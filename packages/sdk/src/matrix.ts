@@ -43,6 +43,17 @@ const MAX_MEDIA_BYTES = 100 * 1024 * 1024;
 const MEDIA_TYPES = new Set(["m.image", "m.audio", "m.video", "m.file"]);
 const MXC = /^mxc:\/\/((?:[A-Za-z0-9][A-Za-z0-9.-]*|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?)\/([A-Za-z0-9_-]+)$/;
 
+/** Bridge login states in which no messages arrive, with what to do about each. */
+const LOGIN_PROBLEMS: Readonly<Record<string, string>> = {
+  BAD_CREDENTIALS: "is logged out of its bridge. Link the device again",
+  LOGGED_OUT: "is logged out of its bridge. Link the device again",
+  UNKNOWN_ERROR: "has a bridge login error. Check the bridge",
+  TRANSIENT_DISCONNECT: "is disconnected from its bridge. Check the bridge and the phone",
+};
+/** Only messages this much newer than a login problem prove it is over, because the two servers' clocks can differ. */
+const LOGIN_CLOCK_SKEW_MS = 60_000;
+const LOGIN_LOOKBACK = 500;
+
 const BUILT_IN_NAMES: Readonly<Record<string, string>> = { whatsapp: "WhatsApp", instagram: "Instagram" };
 const BUILT_IN_BOTS = /^@(whatsappbot|instagrambot|metabot):/;
 /** Numbers of WhatsApp's own AI bots. The bridge marks them as service members too. */
@@ -74,6 +85,7 @@ interface Content {
   message?: string;
   reason?: string;
   "m.mentions"?: { user_ids?: string[] };
+  "fi.mau.bridge_state"?: { state_event?: string; error?: string };
   "m.new_content"?: { msgtype: string; body: string };
   "m.relates_to"?: { key?: string; rel_type?: string; event_id?: string; "m.in_reply_to"?: { event_id?: string } };
 }
@@ -229,6 +241,9 @@ export class MatrixAdapter implements ChannelAdapter {
   private error: string | null = null;
   private managementJoined = false;
   private botPresent = false;
+  private bridgeState?: { event: string; error?: string; at: number };
+  private bridgeStateRead = false;
+  private lastInboundAt = 0;
   private sending = false;
   private readonly protocolId: string;
   private readonly botPattern: RegExp | null;
@@ -319,6 +334,41 @@ export class MatrixAdapter implements ChannelAdapter {
   protected checkRestriction(_reason: string, _status?: number): void {}
   protected async beforeSend(): Promise<void> {}
   protected observe(_event: MatrixEvent): void {}
+
+  /** Keeps the newest login state that the bridge bot posted in the management room. Takes events oldest first. */
+  private readBridgeState(events: readonly MatrixEvent[]): boolean {
+    let found = false;
+    for (const e of events) {
+      if (!this.options.bot || e.sender !== this.options.bot) continue;
+      const state = e.content["fi.mau.bridge_state"];
+      if (!state?.state_event || e.origin_server_ts < (this.bridgeState?.at ?? 0)) continue;
+      this.bridgeState = { event: state.state_event, error: state.error, at: e.origin_server_ts };
+      found = true;
+    }
+    return found;
+  }
+
+  /** A sync shows only the last few management events, so a logout from before a hub restart needs a look back. */
+  private async recoverBridgeState(): Promise<void> {
+    try {
+      const { chunk } = await this.messages(this.options.managementRoom, LOGIN_LOOKBACK);
+      this.readBridgeState([...chunk].reverse());
+      this.bridgeStateRead = true;
+    } catch {
+      // Messages still sync without it. The next sync tries again.
+    }
+  }
+
+  /**
+   * The bridge can keep answering while its login is out, so a working sync alone proves nothing. A bridge that
+   * restarted does not always report the recovery, so a newer message from someone else also ends the problem.
+   */
+  private loginProblem(): string | null {
+    const state = this.bridgeState;
+    const problem = state && LOGIN_PROBLEMS[state.event];
+    if (!problem || this.lastInboundAt > state.at + LOGIN_CLOCK_SKEW_MS) return null;
+    return `${this.manifest.displayName} ${problem} (${state.error || state.event})`;
+  }
 
   protected messages(id: string, limit: number, before?: string | null) {
     const params = new URLSearchParams({ dir: "b", limit: String(limit) });
@@ -626,7 +676,11 @@ export class MatrixAdapter implements ChannelAdapter {
         if (e.type === "m.room.member" && e.state_key === this.options.bot) this.botPresent = e.content.membership === "join";
         if (e.sender === this.options.bot) this.observe(e);
       }
+      const { events = [], limited } = joined[management].timeline ?? {};
+      if (this.readBridgeState(events)) this.bridgeStateRead = true;
+      else if (limited) this.bridgeStateRead = false;
     }
+    if (this.managementJoined && !this.bridgeStateRead) await this.recoverBridgeState();
     const missing: { id: string; room: Portal; events: MatrixEvent[] }[] = [];
     // Read every room before reporting one, because any of them can show which contact user is our own.
     const updated = Object.entries(joined).filter(([id]) => id !== management)
@@ -684,6 +738,7 @@ export class MatrixAdapter implements ChannelAdapter {
         if (reaction) yield { kind: "message.reaction", ...target, reaction };
       }
       if (!isMessage(e) || e.sender === this.options.bot) continue;
+      if (!this.isSelf(e.sender)) this.lastInboundAt = Math.max(this.lastInboundAt, e.origin_server_ts);
       const { id: _id, threadId: _thread, ...message } = this.mapMessage(e, room, thread);
       yield { kind: "message.upserted", ...common, thread, message, partial: true };
       emitted = true;
@@ -692,11 +747,15 @@ export class MatrixAdapter implements ChannelAdapter {
   }
 
   async health(): Promise<AdapterHealth> {
+    const error = this.loginProblem() ?? this.error;
     return createHealthSnapshot(this.manifest, {
       allowSends: !!this.options.allowSends, allowGroupSends: !!this.options.allowGroupSends,
-      status: this.error || !this.lastSyncAt ? "degraded" : "connected",
-      lastSyncAt: this.lastSyncAt, lastError: this.error,
-      details: { accountId: "default", portals: this.rooms.size },
+      status: error || !this.lastSyncAt ? "degraded" : "connected",
+      lastSyncAt: this.lastSyncAt, lastError: error,
+      details: {
+        accountId: "default", portals: this.rooms.size,
+        ...(this.bridgeState && { bridgeState: this.bridgeState.event, bridgeStateAt: this.bridgeState.at }),
+      },
     });
   }
 
