@@ -278,7 +278,8 @@ export class UpworkEdgeWorker {
 
   async drainOutboxOnce(limit = 10): Promise<{ readonly processed: number; readonly acked: number }> {
     let acked = await this.flushPendingAcks();
-    if (!this.allowSends) {
+    // WARNING: An unsaved report can be the one that stops a waiting message, so nothing new is sent before it is saved.
+    if (!this.allowSends || this.ledger.listPendingAcks().length > 0) {
       return { processed: 0, acked };
     }
 

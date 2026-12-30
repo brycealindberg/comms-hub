@@ -78,8 +78,8 @@ export interface ContractorDraftRecord {
   readonly state: ContractorDraftState;
   readonly sentText: string | null;
   readonly outboxDraftId: string | null;
-  /** A send of this draft was reported as sent or uncertain at least once. */
-  readonly mayHaveSent: boolean;
+  /** The strongest result any send of this draft ever had. A later report of a failure does not take it back. */
+  readonly reported: "sent" | "uncertain" | null;
   readonly reason: string | null;
   readonly createdAt: number;
   readonly decidedAt: number | null;
@@ -155,6 +155,8 @@ export interface InsertOutboxInput {
   readonly sinceMessageId?: string | null;
   readonly voiceNote?: boolean;
   readonly source?: string | null;
+  /** The contractor's draft that this message sends. */
+  readonly contractorDraftId?: string;
   readonly verdict: GateVerdict;
   readonly expiresAt: number;
   readonly now?: number;
@@ -537,7 +539,7 @@ CREATE TABLE IF NOT EXISTS contractor_drafts (
   state TEXT NOT NULL DEFAULT 'pending',
   sent_text TEXT,
   outbox_draft_id TEXT,
-  may_have_sent INTEGER NOT NULL DEFAULT 0,
+  reported TEXT,
   reason TEXT,
   created_at INTEGER NOT NULL,
   decided_at INTEGER,
@@ -555,7 +557,8 @@ CREATE INDEX IF NOT EXISTS idx_contractor_sends_draft ON contractor_sends(contra
 
 export const CONTRACTOR_DRAFT_NOT_SENT = "Not sent. The contractor's draft is still waiting for approval";
 
-const VISIBLE_MESSAGE_SQL = "thread_id = ? AND ts >= ?";
+/** WARNING: A message that came without a date has a guessed one, which proves nothing about `visibleFrom`. */
+const VISIBLE_MESSAGE_SQL = "thread_id = ? AND ts >= ? AND COALESCE(json_extract(extra_json, '$.undated'), 0) = 0";
 
 /** A prepared first message has a thread before the chat exists. It stays out of lists until the message is sent. */
 const LISTED_SQL = "(t.new_chat_address IS NULL OR t.last_message_at > 0)";
@@ -769,7 +772,7 @@ export class SqliteStore {
   private readonly db: DatabaseSync;
   private readonly isMemory: boolean;
   private closed = false;
-  private txDepth = 0;
+  private txOpen = false;
   private contactIndex: Map<string, ContactMatch[]> | null = null;
   private explicitSelfHandles = new Set<string>();
   private ownAddresses: readonly string[] = [];
@@ -1120,25 +1123,20 @@ export class SqliteStore {
   }
 
   private withTransaction<T>(fn: () => T): T {
-    const outer = this.txDepth === 0;
-    if (outer) {
-      this.db.exec("BEGIN IMMEDIATE");
-    }
-    this.txDepth += 1;
+    if (this.txOpen) return fn();
+    this.db.exec("BEGIN IMMEDIATE");
+    this.txOpen = true;
     try {
       const result = fn();
-      this.txDepth -= 1;
-      if (outer) {
-        this.db.exec("COMMIT");
-      }
+      this.db.exec("COMMIT");
       return result;
     } catch (err) {
-      this.txDepth -= 1;
-      if (outer) {
-        this.contactIndex = null;
-        this.db.exec("ROLLBACK");
-      }
+      this.contactIndex = null;
+      // SQLite ends the transaction itself after some errors, such as a full disk. A ROLLBACK would then hide that error.
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
       throw err;
+    } finally {
+      this.txOpen = false;
     }
   }
 
@@ -2140,6 +2138,8 @@ export class SqliteStore {
               reactions: safeJsonParse<CommsMessage["reactions"]>(existingMsg.reactions_json, []),
             } };
           }
+          // A channel that gives no date guesses a new one on every import. The first guess stays.
+          const ts = ev.message.extra?.undated ? Number(existingMsg.ts) : ev.message.ts;
           this.db
             .prepare(
               `UPDATE messages SET
@@ -2163,7 +2163,7 @@ export class SqliteStore {
               ev.message.sender,
               ev.message.senderId ?? null,
               ev.message.isFromMe ? 1 : 0,
-              ev.message.ts,
+              ts,
               ev.message.text,
               ev.message.subject ?? null,
               ev.message.replyTo ? JSON.stringify(ev.message.replyTo) : null,
@@ -3159,11 +3159,7 @@ export class SqliteStore {
       ORDER BY ts DESC, id DESC LIMIT ?
     `).all(thread.id, visibleFrom, ...(before ? [Number(before.ts), String(before.id)] : []), opts.limit + 1) as SqlRow[];
     const page = rows.slice(0, opts.limit).reverse();
-    const names: Record<string, string> = {};
-    for (const { senderId, sender } of page.map((row) => this.mapMessageRow(row, thread))) {
-      if (senderId && sender !== senderId) names[senderId] = sender;
-    }
-    return { messages: page.map((row) => this.mapMessageRow(row, thread, names)), more: rows.length > opts.limit };
+    return { messages: page.map((row) => this.mapMessageRow(row, thread)), more: rows.length > opts.limit };
   }
 
   getVisibleMessage(thread: CommsThread, visibleFrom: number, idOrExternalId: string): CommsMessage | null {
@@ -3186,7 +3182,7 @@ export class SqliteStore {
       state: String(row.state) as ContractorDraftState,
       sentText: text(row.sent_text),
       outboxDraftId: text(row.outbox_draft_id),
-      mayHaveSent: Boolean(row.may_have_sent),
+      reported: text(row.reported) as ContractorDraftRecord["reported"],
       reason: text(row.reason),
       createdAt: Number(row.created_at),
       decidedAt: row.decided_at === null ? null : Number(row.decided_at),
@@ -3226,16 +3222,10 @@ export class SqliteStore {
    * The thread is part of it, so a draft whose conversation was merged meanwhile is not sent either.
    */
   claimContractorDraft(id: string, threadId: string, sentText: string, outboxDraftId: string, now: number): boolean {
-    return this.withTransaction(() => {
-      const claimed = Number(this.db.prepare(`
-        UPDATE contractor_drafts SET state = 'approved', sent_text = ?, outbox_draft_id = ?, decided_at = ?
-        WHERE id = ? AND thread_id = ? AND state = 'pending'
-      `).run(sentText, outboxDraftId, now, id, threadId).changes) > 0;
-      if (claimed) {
-        this.db.prepare("INSERT INTO contractor_sends (outbox_draft_id, contractor_draft_id) VALUES (?, ?)").run(outboxDraftId, id);
-      }
-      return claimed;
-    });
+    return Number(this.db.prepare(`
+      UPDATE contractor_drafts SET state = 'approved', sent_text = ?, outbox_draft_id = ?, decided_at = ?
+      WHERE id = ? AND thread_id = ? AND state = 'pending'
+    `).run(sentText, outboxDraftId, now, id, threadId).changes) > 0;
   }
 
   /**
@@ -3251,12 +3241,11 @@ export class SqliteStore {
       UPDATE outbox SET state = 'denied', error = ?, updated_at = ? WHERE state IN ('prepared', 'queued')
         AND draft_id IN (SELECT outbox_draft_id FROM contractor_sends WHERE contractor_draft_id = ?)
     `).run("Not sent. An earlier attempt may already have gone out", now, draft.id);
-    const newest = draft.outboxDraftId ? this.getOutboxByDraftId(draft.outboxDraftId) : null;
-    const shown = newest?.state === "sent" || (newest?.state === "uncertain" && reported !== "sent") ? newest : attempt;
+    if (draft.reported === "sent" || draft.reported === reported) return;
     this.db.prepare(`
-      UPDATE contractor_drafts SET may_have_sent = 1, state = 'approved', reason = NULL, outbox_draft_id = ?, sent_text = ?,
+      UPDATE contractor_drafts SET reported = ?, state = 'approved', reason = NULL, outbox_draft_id = ?, sent_text = ?,
         decided_at = COALESCE(decided_at, ?) WHERE id = ?
-    `).run(shown.draftId, shown.text, now, draft.id);
+    `).run(reported, attempt.draftId, attempt.text, now, draft.id);
   }
 
   /**
@@ -3266,7 +3255,7 @@ export class SqliteStore {
   releaseFailedContractorDrafts(): void {
     this.db.prepare(`
       UPDATE contractor_drafts SET state = 'pending', sent_text = NULL, decided_at = NULL
-      WHERE state = 'approved' AND may_have_sent = 0
+      WHERE state = 'approved' AND reported IS NULL
         AND outbox_draft_id IN (SELECT draft_id FROM outbox WHERE state = 'failed_before_send')
     `).run();
   }
@@ -3283,7 +3272,7 @@ export class SqliteStore {
       `).run(CONTRACTOR_DRAFT_NOT_SENT, now);
       this.db.prepare(`
         UPDATE contractor_drafts SET state = 'pending', sent_text = NULL, decided_at = NULL
-        WHERE state = 'approved' AND may_have_sent = 0
+        WHERE state = 'approved' AND reported IS NULL
           AND outbox_draft_id IN (SELECT draft_id FROM outbox WHERE state = 'denied')
       `).run();
     });
@@ -3293,7 +3282,7 @@ export class SqliteStore {
   releaseContractorDraft(id: string, outboxDraftId: string): void {
     this.db.prepare(`
       UPDATE contractor_drafts SET state = 'pending', sent_text = NULL, decided_at = NULL
-      WHERE id = ? AND state = 'approved' AND outbox_draft_id = ? AND may_have_sent = 0
+      WHERE id = ? AND state = 'approved' AND outbox_draft_id = ? AND reported IS NULL
     `).run(id, outboxDraftId);
   }
 
@@ -3683,6 +3672,18 @@ export class SqliteStore {
   }
 
   insertOutbox(input: InsertOutboxInput): InternalOutboxRecord {
+    return this.withTransaction(() => {
+      const stored = this.insertOutboxRow(input);
+      // WARNING: Stored together. A message without its draft could be sent on its own, and the draft again after it.
+      if (input.contractorDraftId) {
+        this.db.prepare("INSERT INTO contractor_sends (outbox_draft_id, contractor_draft_id) VALUES (?, ?)")
+          .run(input.draftId, input.contractorDraftId);
+      }
+      return stored;
+    });
+  }
+
+  private insertOutboxRow(input: InsertOutboxInput): InternalOutboxRecord {
     const now = input.now ?? Date.now();
     this.db
       .prepare(

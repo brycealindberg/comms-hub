@@ -521,6 +521,17 @@ test("Slack reactions, edits and deletes use the selected workspace and respect 
   ]);
 });
 
+test("slack: a message is never dated after it was sent", async () => {
+  const { fetchImpl } = createFakeSlackBridge({
+    channels: [{ workspace: "acme", id: "C01ENG", name: "engineering", type: "public_channel", last_activity: 1734567890.9999 }],
+    messagesByKey: { "acme:C01ENG": ["1734567890.123000", "1734567890.999900"].map((ts) => ({ ts, user: "U02BOB", text: "Hi" })) },
+  });
+  const adapter = new SlackAdapter({ bridgeBaseUrl: "http://slack-bridge.local:3200", apiKey: "test-slack-key", fetchImpl });
+  const dates: number[] = [];
+  for await (const ev of adapter.syncSince(null)) if (ev.kind === "message.upserted") dates.push(ev.message.ts);
+  assert.deepEqual(dates, [1734567890123, 1734567890999]);
+});
+
 test("slack: resolves bare <@U...> mentions from cached senders and DM metadata with no extra HTTP", async () => {
   const { fetchImpl, state } = createFakeSlackBridge({
     channels: [

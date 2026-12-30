@@ -366,7 +366,7 @@ export function ContractorDraftsView({
           ) : (
             drafts.map((draft) => (
               <DraftCard
-                key={draft.id}
+                key={`${draft.id}:${draft.threadId}`}
                 draft={draft}
                 canOpen={threads.some((thread) => thread.id === draft.threadId)}
                 onOpen={() => onSelectThread(draft.threadId)}

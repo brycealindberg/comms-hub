@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import {
   blocksToPlainText,
+  formatMessage,
+  stripReplyFallback,
   truncatePreview,
   type BlockNode,
   type CommsAttachment,
@@ -67,16 +69,34 @@ interface AllowedThread {
   readonly visibleFrom: number;
 }
 
-const SLACK_CONVERSATION_ID_RE = /^#?[CDGUW][A-Z0-9]{8,}$/;
+const SLACK_ID_ONLY_RE = /^[#@]?[CDFGSTUW][A-Z0-9]{8,}$/;
 
 /** Titles and sender names are sometimes a phone number, an email or a channel id. Those stay with the owner. */
-function safeName(name: string, fallback: string, ids: readonly (string | null | undefined)[], isList = false): string {
+function safeName(
+  name: string, fallback: string, channel: string, ids: readonly (string | null | undefined)[], isList = false,
+): string {
   const parts = (isList ? name.split(",") : [name]).map((part) => part.trim().replace(/^Chat (?=\S+$)| \(thread\)$/g, ""));
   return !name.trim() || parts.some((part) =>
-    ids.includes(part) || isRawHandleTitle(part) || SLACK_CONVERSATION_ID_RE.test(part)) ? fallback : name;
+    ids.includes(part) || isRawHandleTitle(part) || (channel === "slack" && SLACK_ID_ONLY_RE.test(part))) ? fallback : name;
 }
 
 const plainMention = (mention: string) => (mention.startsWith("#") ? "#channel" : "@someone");
+type Names = Readonly<Record<string, string>>;
+
+/**
+ * Slack writes mentions and links as `<target|label>`. Names are filled in here, before the text is formatted, because
+ * inside code the formatter turns a mention into text that no longer shows it was one.
+ */
+function plainSlackTokens(text: string, names: Names): string {
+  return text.replace(/<([^<>|]+)(?:\|([^<>]*))?>/g, (token: string, target: string, label: string = "") => {
+    const mention = /^(?:([#@])|!subteam\^)/.exec(target);
+    if (!mention) return SLACK_ID_ONLY_RE.test(label.trim()) ? `<${target}>` : token;
+    const sign = mention[1] ?? "@";
+    const name = (label || names[target.slice(mention[0].length)] || "").trim().replace(/^[#@]/, "");
+    return !name || isRawHandleTitle(name) || SLACK_ID_ONLY_RE.test(name) ? plainMention(sign) : sign + name;
+  });
+}
+
 /** A Slack mention with no known name, also where it is not parsed as one, such as inside code. */
 const SLACK_ID_RE = /<?(#|@|!subteam\^)[CDGSUW](?=[A-Z]*\d)[A-Z0-9]{7,}(?:\|[^<>\n]*)?>?/g;
 /** Links into the owner's Slack hold channel, account and file ids. A contractor cannot open them, so only the site stays. */
@@ -89,8 +109,7 @@ function plainInline(nodes: readonly InlineNode[]): InlineNode[] {
       const isTarget = node.truncatedUrl || target.endsWith(node.label.replace(/\/$/, ""));
       return { kind: "text", text: isTarget ? target : `${node.label} (${target})` };
     }
-    if (node.kind === "mention" && (node.label === node.raw || /^[@#][A-Z0-9]{7,}$/.test(node.label) ||
-        isRawHandleTitle(node.label.replace(/^[@#]/, "")))) {
+    if (node.kind === "mention" && (node.label === node.raw || isRawHandleTitle(node.label.replace(/^[@#]/, "")))) {
       return { kind: "text", text: plainMention(node.label) };
     }
     return "children" in node ? { ...node, children: plainInline(node.children) } : node;
@@ -111,20 +130,31 @@ function plainBlock(block: BlockNode): BlockNode {
   }
 }
 
-function messageText(message: CommsMessage): string {
-  if (message.deleted || !message.formatted) return "";
-  const text = blocksToPlainText(message.formatted.blocks.map(plainBlock));
-  return message.channel === "slack"
-    ? text.replace(SLACK_LINK_PATH_RE, "$1").replace(SLACK_ID_RE, (_, sign: string) => plainMention(sign)) : text;
+/** `names` holds the names of people in the visible messages, by their id in the channel. */
+function messageText({ channel, deleted, extra, replyTo, text }: CommsMessage, names: Names = {}): string {
+  if (deleted) return "";
+  const mentionNames = { ...names, ...extra?.mentionNames as Names | undefined };
+  const isSlack = channel === "slack";
+  // A stored WhatsApp reply can still start with the message it answers, which may be from before `visibleFrom`.
+  const own = isSlack ? plainSlackTokens(text, mentionNames)
+    : replyTo && /^> (?:\* )?<@/.test(text) ? stripReplyFallback(text) : text;
+  const plain = blocksToPlainText(formatMessage({ text: own, channel, mentionNames }).blocks.map(plainBlock));
+  return isSlack
+    ? plain.replace(SLACK_LINK_PATH_RE, "$1").replace(SLACK_ID_RE, (_, sign: string) => plainMention(sign))
+    : channel === "whatsapp" ? plain.replace(/(?<!\w)@\+?\d{7,}/g, "@someone") : plain;
 }
 
 const CHAT_ADDRESS_RE = /@(?:s\.whatsapp\.net|c\.us|g\.us|lid)\b/i;
 
-/** WhatsApp names a file without a name after its chat, which holds the phone number. */
+/**
+ * WhatsApp names a file without a name after its chat, which holds the phone number, or after the message it answers.
+ * iMessage can give the full path on the owner's Mac.
+ */
 function fileName(file: CommsAttachment): string | null {
   const name = file.name?.trim();
-  return !name || name === file.id || name === file.externalId || CHAT_ADDRESS_RE.test(name) || isRawHandleTitle(name)
-    ? null : name;
+  if (!name || name === file.id || name === file.externalId || /^>|[\r\n]/.test(name)) return null;
+  const base = name.split(/[\\/]/).pop()!;
+  return !base || CHAT_ADDRESS_RE.test(base) || isRawHandleTitle(base) ? null : base;
 }
 
 const oneLine = (text: string) => truncatePreview(text.replace(/\s+/g, " ").trim());
@@ -200,18 +230,19 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
     return grant ? { thread, visibleFrom: Date.parse(grant.visibleFrom) } : null;
   };
 
-  const senderName = (thread: CommsThread, message: CommsMessage) => message.isFromMe
-    ? ownerName : safeName(message.sender, "Contact", [message.senderId, thread.externalId]);
+  // Upwork repeats the name as the id when it gives none.
+  const senderName = (thread: CommsThread, message: CommsMessage) => message.isFromMe ? ownerName
+    : safeName(message.sender, "Contact", thread.channel, [thread.channel === "upwork" ? null : message.senderId, thread.externalId]);
 
-  const quoteView = ({ thread, visibleFrom }: AllowedThread, message: CommsMessage) => {
+  const quoteView = ({ thread, visibleFrom }: AllowedThread, message: CommsMessage, names: Names) => {
     if (message.deleted || !message.replyTo) return null;
     const quoted = message.replyTo.id ? store.getVisibleMessage(thread, visibleFrom, message.replyTo.id) : null;
     return quoted && !quoted.deleted
-      ? { sender: senderName(thread, quoted), text: oneLine(messageText(quoted)) }
+      ? { sender: senderName(thread, quoted), text: oneLine(messageText(quoted, names)) }
       : { sender: null, text: null };
   };
 
-  const messageView = (allowed: AllowedThread, message: CommsMessage) => {
+  const messageView = (allowed: AllowedThread, message: CommsMessage, names: Names) => {
     const reactions = new Map<string, number>();
     for (const reaction of message.deleted ? [] : message.reactions) {
       const emoji = reaction.emoji ?? reaction.key;
@@ -222,9 +253,9 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
       sender: senderName(allowed.thread, message),
       fromOwner: message.isFromMe,
       sentAt: message.ts,
-      text: messageText(message),
+      text: messageText(message, names),
       deleted: message.deleted,
-      quote: quoteView(allowed, message),
+      quote: quoteView(allowed, message, names),
       attachments: (message.deleted ? [] : message.attachments).map((file, index) => ({
         // The hub's own file ids contain the channel's message ids.
         id: `${message.id}.${index}`,
@@ -243,7 +274,7 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
       : latest.deleted ? "Deleted message" : oneLine(messageText(latest)) || (latest.attachments.length ? "File" : "");
     return {
       id: thread.id,
-      title: safeName(thread.title, "Unnamed conversation", [thread.externalId], true),
+      title: safeName(thread.title, "Unnamed conversation", thread.channel, [thread.externalId], true),
       channel: thread.channel,
       lastMessageAt: latest?.ts ?? null,
       preview,
@@ -251,14 +282,17 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
   };
 
   const draftView = (draft: ContractorDraftRecord) => {
-    const delivery = draft.outboxDraftId ? store.getOutboxByDraftId(draft.outboxDraftId)?.state : undefined;
+    const failed = !draft.reported && draft.outboxDraftId !== null &&
+      store.getOutboxByDraftId(draft.outboxDraftId)?.state === "failed_before_send";
     return {
       id: draft.id,
       threadId: draft.threadId,
       text: draft.text,
       state: draft.state === "rejected" ? "not_approved"
-        : draft.state === "pending" || (delivery === "failed_before_send" && !draft.mayHaveSent) ? "waiting"
-        : delivery === "sent" ? "sent" : "approved",
+        : draft.state === "pending" || failed ? "waiting"
+        : draft.reported === "sent" ? "sent" : "approved",
+      // `text` stays the contractor's own words. The chat shows what was sent.
+      changed: draft.sentText !== null && draft.sentText !== draft.text,
       reason: draft.state === "rejected" ? draft.reason : null,
       createdAt: draft.createdAt,
     };
@@ -342,8 +376,10 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
       const result = store.listVisibleMessages(allowed.thread, allowed.visibleFrom, {
         limit, before: query.get("before") ?? undefined,
       });
+      const names = Object.fromEntries(result.messages.flatMap(({ isFromMe, sender, senderId }) =>
+        senderId ? [[senderId, isFromMe ? ownerName : sender]] : []));
       return sendJson(res, 200, {
-        messages: result.messages.map((message) => messageView(allowed, message)), more: result.more,
+        messages: result.messages.map((message) => messageView(allowed, message, names)), more: result.more,
       });
     }
 

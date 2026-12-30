@@ -254,7 +254,7 @@ test("responses hold exactly the allowed fields and none of the owner's private 
       "attachments[].id", "attachments[].name", "attachments[].isImage", "attachments[].size", "attachments[].transcript",
       "reactions[].emoji", "reactions[].count"].map((name) => `messages[].${name}`), "more",
   ]));
-  const draftKeys = ["id", "threadId", "text", "state", "reason", "createdAt"];
+  const draftKeys = ["id", "threadId", "text", "state", "changed", "reason", "createdAt"];
   assert.deepEqual(keyPaths(drafts.body), draftKeys.map((name) => `drafts[].${name}`));
   assert.deepEqual(keyPaths(saved.body), draftKeys.map((name) => `draft.${name}`));
 
@@ -276,6 +276,58 @@ test("a chat that only has a number or an id for a title shows none", async (t) 
   people.push(person("sam", [direct, group, ...slack, imessage, named].map(({ threadId }) => threadId)));
   const { threads } = (await get("/api/threads")).body;
   assert.deepEqual(threads.map((thread: Json) => thread.title), [...Array(6).fill("Unnamed conversation"), "general (thread)"]);
+});
+
+test("a name in capitals, or one that a channel repeats as its id, is still shown", async (t) => {
+  const { hub, people, get } = await setup(t);
+  const group = receive(hub, "one", { text: "Hi @GROUPNAME" }, { title: "COMMUNITY", isGroup: true });
+  const upwork = receive(hub, "two", { text: "Hi", sender: "Ana Lopez", senderId: "Ana Lopez", ts: NOW - 1 }, { channel: "upwork" });
+  people.push(person("sam", [group.threadId, upwork.threadId]));
+  assert.equal((await get("/api/threads")).body.threads[0].title, "COMMUNITY");
+  const shown = async (threadId: string) => (await get(`/api/threads/${threadId}/messages`)).body.messages[0];
+  assert.equal((await shown(group.threadId)).text, "Hi @GROUPNAME");
+  assert.equal((await shown(upwork.threadId)).sender, "Ana Lopez");
+});
+
+test("a message without a date stays hidden, and importing it again does not move it", async (t) => {
+  const { hub, people, raw, get } = await setup(t);
+  const undated = (ts: number, extra?: Json) =>
+    receive(hub, "ana", { text: MARKER, externalId: "old", ts, extra, attachments: [file("old-file")] }, { channel: "imessage" });
+  const { threadId, messageId } = undated(FLOOR - 9, { undated: true });
+  undated(NOW, { undated: true });
+  const storedAt = () => hub.store.getMessageById(messageId)!.ts;
+  assert.equal(storedAt(), FLOOR - 9);
+
+  database(hub).prepare("UPDATE messages SET ts = ? WHERE id = ?").run(NOW, messageId);
+  receive(hub, "ana", { text: "Answer", replyTo: { id: "old", text: MARKER } }, { channel: "imessage" });
+  people.push(person("sam", [threadId]));
+  const page = await get(`/api/threads/${threadId}/messages`);
+  assert.deepEqual(page.body.messages.map((message: Json) => [message.text, message.quote]), [["Answer", { sender: null, text: null }]]);
+  assert.equal((await raw("GET", `/api/attachments/${messageId}.0`, SAM)).text, NOT_FOUND);
+
+  undated(FLOOR + 1);
+  assert.equal(storedAt(), FLOOR + 1, "a real date replaces the guess");
+  assert.equal((await get(`/api/threads/${threadId}/messages`)).body.messages.length, 2);
+});
+
+test("a WhatsApp reply does not show the hidden message it answers, and other quoted text stays", async (t) => {
+  const { hub, people, get } = await setup(t);
+  const quote = `> <@ana:example.test> ${MARKER}`;
+  const reply = (text: string, name = "plan.pdf") =>
+    receive(hub, "ana", { text, replyTo: { id: "old" }, attachments: [file(crypto.randomUUID(), { name })] }).threadId;
+  const threadId = reply(`${quote}\r\n> more\r\n\r\nYes`);
+  reply(`${quote}\nYes`);
+  reply(quote, quote);
+  reply("", `${quote}\r\n\r\nplan.pdf`);
+  reply("> typed by Ana\n\nYes");
+  receive(hub, "ana", { text: "Ana wrote:\nhello" });
+  people.push(person("sam", [threadId]));
+  const page = await get(`/api/threads/${threadId}/messages`);
+  assert.ok(!page.text.includes(MARKER), page.text);
+  const shown = page.body.messages.map((message: Json) => [message.text, (message.attachments as Json[]).map((a) => a.name)].flat());
+  assert.deepEqual(shown.sort(), [
+    ["", null], ["", null], ["> typed by Ana\n\nYes", "plan.pdf"], ["Ana wrote:\nhello"], ["Yes", "plan.pdf"], ["Yes", "plan.pdf"],
+  ]);
 });
 
 test("email and other channels stay hidden even when their threads are listed, and the hub says so at the start", async (t) => {
@@ -340,6 +392,8 @@ test("Slack messages never show an account, channel or file id", async (t) => {
   assert.equal(await read(`<${file}|the plan> and https://example.test/archives/plan`),
     "the plan (https://files.slack.com) and https://example.test/archives/plan");
   assert.equal(await read(`Typed: ${ids}. Next line`), "Typed: acme.slack.com. Next line");
+  assert.equal(await read("<@UABCDEFGH> in <#CABCDEFGH|CABCDEFGH>, <https://example.test/a|CABCDEFGH>, `<@UABCDEFGH|UABCDEFGH>`"),
+    "@someone in #channel, https://example.test/a, @someone");
 });
 
 test("a mention of someone known only by an email or a number shows neither", async (t) => {
@@ -349,11 +403,20 @@ test("a mention of someone known only by an email or a number shows neither", as
   for (const [index, sender] of [email, phone, name].entries()) {
     ({ threadId } = receive(hub, "room", { text: "Hi", sender, senderId: `U012ABCD${index}`, ts: NOW - 9 + index }, { channel: "slack" }));
   }
-  receive(hub, "room", { text: "Ask <@U012ABCD0>, <@U012ABCD1> or <@U012ABCD2>", sender: name }, { channel: "slack" });
+  const all = "<@U012ABCD0>, <@U012ABCD1>, <@UABCDEFGH>, <@UABCDEFGH|ana@example.test> or <@U012ABCD2>";
+  const extra = { mentionNames: { UABCDEFGH: email } };
+  receive(hub, "room", { text: `Ask ${all}`, sender: name, extra, ts: NOW - 2 }, { channel: "slack" });
+  receive(hub, "room", { text: `\`\`\`\n${all}\n\`\`\``, sender: name, extra, ts: NOW - 1 }, { channel: "slack" });
   people.push(person("sam", [threadId]));
   const { messages } = (await get(`/api/threads/${threadId}/messages`)).body;
-  assert.deepEqual(messages.map((message: Json) => message.sender), ["Contact", "Contact", name, name]);
-  assert.equal(messages.at(-1).text, "Ask @someone, @someone or @Ben Ortiz");
+  assert.deepEqual(messages.map((message: Json) => message.sender), ["Contact", "Contact", name, name, name]);
+  const plain = "@someone, @someone, @someone, @someone or @Ben Ortiz";
+  assert.deepEqual(messages.slice(-2).map((message: Json) => message.text), [`Ask ${plain}`, plain]);
+
+  const chat = receive(hub, "ana", { text: "`@15550100077` and @15550100078, not ana@15550100.test" });
+  people.push(person("kim", [chat.threadId]));
+  assert.equal((await get(`/api/threads/${chat.threadId}/messages`, KIM)).body.messages[0].text,
+    "@someone and @someone, not ana@15550100.test");
 });
 
 test("a file named after a chat address or an id shows and downloads under a general name", async (t) => {
@@ -362,6 +425,7 @@ test("a file named after a chat address or an id shows and downloads under a gen
     file("one", { name: null, externalId: "15550100077@s.whatsapp.net:3EB0", mime: "image/jpeg" }),
     file("two", { name: "15550100077@lid:3EB0" }), file("three", { name: "remote-three" }),
     file("four", { name: "+15550100077" }), file("five", { name: "Plan 2026.pdf" }),
+    file("six", { name: "/Users/olive/Library/Messages/Plan.pdf" }),
   ] });
   people.push(person("sam", [threadId]));
   // The channel names a file without a name after the chat, as the WhatsApp adapter does.
@@ -371,14 +435,14 @@ test("a file named after a chat address or an id shows and downloads under a gen
     return loaded && { ...loaded, name: loaded.name === "file" ? "15550100077@s.whatsapp.net:3EB0" : loaded.name };
   });
   const { attachments } = (await get(`/api/threads/${threadId}/messages`)).body.messages[0];
-  assert.deepEqual(attachments.map((a: Json) => a.name), [null, null, null, null, "Plan 2026.pdf"]);
+  assert.deepEqual(attachments.map((a: Json) => a.name), [null, null, null, null, "Plan 2026.pdf", "Plan.pdf"]);
   const names = [];
   for (const { id } of attachments) {
     const header = String((await raw("GET", `/api/attachments/${id}`, SAM)).headers["content-disposition"]);
     names.push(/filename="([^"]*)"/.exec(header)?.[1]);
-    assert.doesNotMatch(header, /5550100077|remote-/);
+    assert.doesNotMatch(header, /5550100077|remote-|olive/);
   }
-  assert.deepEqual(names, ["image.jpeg", "file", "file", "file", "Plan 2026.pdf"]);
+  assert.deepEqual(names, ["image.jpeg", "file", "file", "file", "Plan 2026.pdf", "Plan.pdf"]);
 });
 
 test("paging walks back through the visible messages and never returns more than 100", async (t) => {

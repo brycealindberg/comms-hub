@@ -107,6 +107,8 @@ It works for WhatsApp, Slack, Upwork and iMessage. Email is left out: an email r
 
 It runs on its own port with its own short list of routes, so nothing else in the hub can be reached there. A contractor sees only the threads you list, only from the date you set, and can only save drafts. Your bearer token, Tailscale login and own Cloudflare login do not work on that port, and a contractor's login does not work on yours. Do not list your own email as a contractor, because that blocks your Cloudflare login too.
 
+Update the Mac and Upwork workers together with the hub before you turn this on.
+
 1. In Cloudflare Access, create a **separate** application for the contractor page and allow only the contractors' emails. It must not share an audience tag with your own application, and the hub refuses to start if it does.
 2. Fill in `contractorAccess` in your config. `GET /api/threads` lists the thread ids:
 
@@ -132,7 +134,7 @@ It runs on its own port with its own short list of routes, so nothing else in th
 
 With Docker, set `host` to `0.0.0.0` and also publish the port: `"127.0.0.1:4742:4742"`. The compose file publishes only 4740.
 
-`visibleFrom` is required for every thread. Older messages, their files and quotes of them stay hidden, so pick a date after any password or private detail in the chat. Names and titles that are only a phone number, an email address or an internal id are hidden, but anything a person typed in a visible message is shown. A Slack reply thread is a thread of its own, so list it too if the contractor needs it.
+`visibleFrom` is required for every thread. Older messages, their files and quotes of them stay hidden, and so does a message that came without a date. Pick a date after any password or private detail in the chat. Names and titles that are only a phone number, an email address or an internal id are hidden, but anything a person typed in a visible message is shown. A Slack reply thread is a thread of its own, so list it too if the contractor needs it.
 
 Drafts wait under **Drafts to approve** in the web app. You can edit the text, then approve or reject it. Approving runs every normal send check, and a message that arrived after the draft was written needs your confirmation. Over REST, use `GET /api/contractor-drafts?state=pending` and `POST /api/contractor-drafts/{id}/approve` or `/reject`. An approval must name the `threadId` you saw, and it is refused if the draft has moved to another conversation. Anyone who holds your hub login, your agents included, can approve a draft.
 

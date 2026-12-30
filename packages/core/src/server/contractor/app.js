@@ -105,6 +105,7 @@ function draftRow(draft) {
       el("span", { class: `badge ${draft.state}` }, DRAFT_STATES[draft.state]),
       el("span", { class: "muted" }, "Written ", when(draft.createdAt))),
     el("p", { class: "text", dir: "auto" }, draft.text),
+    draft.changed ? el("p", { class: "muted" }, "This is your draft. The approved reply has other wording.") : null,
     draft.reason ? el("p", {}, `Reason: ${draft.reason}`) : null);
 }
 

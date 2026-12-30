@@ -1175,6 +1175,42 @@ test("a sent message is one message whichever of its two ids the hub saves first
   }
 });
 
+test("a second report of the same send without a date does not move the message", async t => {
+  let now = 1_760_000_000_000;
+  const hub = createMemoryHub({ nowFn: () => now, config: { channels: { imessage: { enabled: true, allowSends: true } } } });
+  t.after(() => hub.stop());
+  const { thread } = hub.ingestInboundEvent(makeInboundMsg({ channel: "imessage" }));
+  const { draftId, textHash } = await hub.prepareMessage({ threadId: thread!.id, text: "On my way" });
+  await hub.sendMessage({ draftId, textHash, clientRequestId: randomUUID() });
+  hub.pullEdgeOutbox({ edgeId: "mac-edge" });
+  const report = () => hub.ackEdgeOutbox({ edgeId: "mac-edge", draftId, outcome: "sent", externalMessageId: "sent-1" });
+  const sentAt = () => hub.getThreadMessages(thread!.id).messages.filter(m => m.isFromMe).map(m => m.ts);
+  report();
+  now += 86_400_000;
+  report();
+  assert.deepEqual(sentAt(), [now - 86_400_000]);
+});
+
+test("after a transaction that could not be committed, the next one still works as one", t => {
+  const store = new SqliteStore(":memory:");
+  t.after(() => store.close());
+  const db = (store as unknown as { db: import("node:sqlite").DatabaseSync }).db;
+  db.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES notes(id) DEFERRABLE INITIALLY DEFERRED)");
+  const add = (id: number, parent: number | null) => db.prepare("INSERT INTO notes VALUES (?, ?)").run(id, parent);
+  assert.throws(() => store.inTransaction(() => add(1, 99)), /FOREIGN KEY/);
+  assert.throws(() => store.inTransaction(() => {
+    add(2, null);
+    throw new Error("stop");
+  }), /stop/);
+  // SQLite can end a transaction itself, for example on a full disk. The first error must still be the one reported.
+  assert.throws(() => store.inTransaction(() => {
+    db.exec("ROLLBACK");
+    throw new Error("disk full");
+  }), /disk full/);
+  store.inTransaction(() => store.inTransaction(() => add(3, null)));
+  assert.deepEqual(db.prepare("SELECT id FROM notes").all().map(row => row.id), [3]);
+});
+
 test("message endpoints reject disabled sends, groups, non-authors and unsupported operations", async t => {
   for (const mode of ["disabled", "group", "other", "unsupported", "failure"]) {
     const hub = createMemoryHub({ config: {

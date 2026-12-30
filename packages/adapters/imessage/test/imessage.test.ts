@@ -516,6 +516,23 @@ test("my own messages carry the id their send returned, in live sync and in hist
   }
 });
 
+test("a message without a date says so, and a file is never named by its path on the Mac", async () => {
+  const runner = createSampleRunner();
+  const [first, second] = runner.historyByChat.get("104")!;
+  runner.historyByChat.set("104", [
+    { ...first!, service: "iMessage" },
+    { ...second!, created_at: undefined, attachments: [{ filename: "/Users/olive/Library/Messages/Plan.pdf" }] } as ImsgMessage,
+  ]);
+  const adapter = new IMessageAdapter({ runner });
+  for (const source of [adapter.syncSince(null), adapter.backfill()]) {
+    const seen: unknown[] = [];
+    for await (const ev of source) {
+      if (ev.kind === "message.upserted") seen.push([ev.message.externalId, ev.message.extra, ev.message.attachments.map((a) => a.name)]);
+    }
+    assert.deepEqual(seen, [["5001", { service: "iMessage" }, []], ["5002", { undated: true }, ["Plan.pdf"]]]);
+  }
+});
+
 test("IMessageAdapter.backfill skipThreads resumes after the first N chats with absolute progress", async () => {
   const runner = createMultiChatRunner(6);
   const adapter = new IMessageAdapter({ runner });

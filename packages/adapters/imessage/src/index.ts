@@ -199,7 +199,8 @@ const TAPBACKS: Readonly<Record<string, string>> = {
 function mapAttachment(att: ImsgAttachment, messageId: string, index: number): CommsAttachment {
   const externalId =
     att.guid ?? (att.id !== undefined && att.id !== null ? String(att.id) : `${messageId}:att:${index}`);
-  const name = att.transfer_name ?? att.original_name ?? att.filename ?? null;
+  // `filename` can be the full path on the Mac.
+  const name = (att.transfer_name ?? att.original_name ?? att.filename)?.split("/").pop() || null;
   return {
     id: `imessage:att:${externalId}`,
     externalId,
@@ -398,7 +399,8 @@ export class IMessageAdapter implements ChannelAdapter {
     page: readonly ImsgMessage[],
   ): Promise<Omit<CommsMessage, "id" | "threadId">> {
     const externalId = String(row.id ?? row.guid ?? "");
-    const ts = parseTimestampMs(row.created_at, this.now());
+    const sentAt = parseTimestampMs(row.created_at, 0);
+    const ts = sentAt || this.now();
     const isFromMe = row.is_from_me === true;
     const rawSender = row.sender ? normalizeIMessageHandle(row.sender) : "";
 
@@ -434,7 +436,8 @@ export class IMessageAdapter implements ChannelAdapter {
       attachments,
       truncated: false,
       more: null,
-      extra: row.service ? { service: row.service } : undefined,
+      extra: row.service || !sentAt
+        ? { ...(row.service && { service: row.service }), ...(!sentAt && { undated: true }) } : undefined,
     };
   }
 

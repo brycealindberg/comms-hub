@@ -56,7 +56,7 @@ function toPublic(hub: CommsHub, draft: ContractorDraftRecord): ContractorDraft 
     state: draft.state,
     sentText: draft.sentText,
     delivery: attempt && (draft.state === "approved" || attempt.state === "failed_before_send")
-      ? { state: attempt.state, error: attempt.error } : null,
+      ? { state: draft.reported ?? attempt.state, error: attempt.error } : null,
     reason: draft.reason,
     createdAt: draft.createdAt,
     decidedAt: draft.decidedAt,
@@ -112,11 +112,16 @@ export async function approveContractorDraft(
 
   const prepared = await hub.prepareMessage({
     threadId: draft.threadId, text, sinceMessageId: draft.sinceMessageId ?? SAW_NO_MESSAGE, source: "contractor",
-  });
+  }, id);
   if (prepared.verdict.hardBlocked) return { draft: toPublic(hub, draft), prepared };
 
-  if (!hub.store.claimContractorDraft(id, threadId, text, prepared.draftId, hub.nowFn())) {
-    retirePrepared(hub, prepared.draftId);
+  let claimed = false;
+  try {
+    claimed = hub.store.claimContractorDraft(id, threadId, text, prepared.draftId, hub.nowFn());
+  } finally {
+    if (!claimed) retirePrepared(hub, prepared.draftId);
+  }
+  if (!claimed) {
     const current = requireDraft(hub, id);
     const first = firstResult(hub, current, clientRequestId, text);
     if (first) return first;

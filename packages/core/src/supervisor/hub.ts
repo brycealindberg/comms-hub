@@ -1323,7 +1323,8 @@ export class CommsHub {
     return { thread: this.store.latestThreadForContact(contactId, channel) };
   }
 
-  async prepareMessage(req: PrepareMessageRequest): Promise<PrepareMessageResponse> {
+  /** `contractorDraftId` is not part of the request, so no caller of the API can set it. */
+  async prepareMessage(req: PrepareMessageRequest, contractorDraftId?: string): Promise<PrepareMessageResponse> {
     if (!req || typeof req.threadId !== "string" || !req.threadId) {
       throw new HubError(400, "invalid_request", "threadId is required");
     }
@@ -1414,6 +1415,7 @@ export class CommsHub {
       voiceNote: voice,
       options: { audio, profileId: profile.id, replyMode: req.replyMode, excludeRecipients: req.excludeRecipients, newChatTo },
       source: req.source ?? "api",
+      contractorDraftId,
       verdict,
       expiresAt,
       now,
@@ -1727,7 +1729,8 @@ export class CommsHub {
         sender: "Me",
         senderId: "me",
         isFromMe: true,
-        ts: ts ?? this.nowFn(),
+        // A worker can report the same send again much later.
+        ts: ts ?? this.store.getVisibleMessage(thread, 0, extId)?.ts ?? this.nowFn(),
         text: draft.text,
         subject: draft.subject,
         replyTo: draft.replyToExternalId ? { id: draft.replyToExternalId } : null,
