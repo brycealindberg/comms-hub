@@ -451,6 +451,24 @@ test("imessage: very long URLs get a compact label but keep the full href", () =
   assert.equal(msg.plainText, "Look click-notification.example.com/\u2026.");
 });
 
+test("web addresses without https:// or www. become links, and look-alikes stay text", () => {
+  const found = (text: string, channel: string) => links(fmt(text, channel).blocks).map((l) => [l.label, l.href]);
+  for (const channel of ["imessage", "whatsapp", "slack", "gmail", "upwork", "instagram"]) {
+    const text = "Add to wallet: w.example.com/?p=5YH\nReply STOP. Or (example.org), shop.example.co.uk:8080/a and youtu.be/abc.";
+    assert.deepEqual(found(text, channel), [
+      ["w.example.com/?p=5YH", "https://w.example.com/?p=5YH"],
+      ["example.org", "https://example.org"],
+      ["shop.example.co.uk:8080/a", "https://shop.example.co.uk:8080/a"],
+      ["youtu.be/abc", "https://youtu.be/abc"],
+    ], channel);
+    assert.equal(fmt(text, channel).plainText, text);
+    for (const plain of ["Safari.app", "call.us now", "sounds good.me too", "main.py", "v1.2", "10.0.0.1/x", "foo.co_bar", "a..com"]) {
+      assert.deepEqual(found(plain, channel), [], `${channel}: ${plain}`);
+    }
+    assert.deepEqual(found("john.smith.co@example.com", channel).filter(([, href]) => !href?.startsWith("mailto:")), [], channel);
+  }
+});
+
 test("generic channels: plain text, entity and noise cleanup, linkification", () => {
   for (const channel of ["instagram", "linkedin", "calls", "custom-crm"]) {
     const msg = fmt("Hi&nbsp;Alice\u200b &amp; *team* https://example.com/x", channel);
@@ -720,7 +738,8 @@ test("email: unsubscribe footers and legal notices move to signature", () => {
   assert.equal(body(news), "Big launch today.\n\nRead the announcement.");
   assert.ok(signatureText(news).startsWith("You are receiving this email"));
   assert.ok(signatureText(news).includes("1 Main St"));
-  assert.deepEqual(links(news.signature?.blocks ?? []).map((l) => l.href), ["https://example.com/u", "https://example.com/p"]);
+  assert.deepEqual(links(news.signature?.blocks ?? []).map((l) => l.href),
+    ["https://example.com", "https://example.com/u", "https://example.com/p"]);
 
   for (const legal of [
     "CONFIDENTIALITY NOTICE: This message is for the named recipient.",
