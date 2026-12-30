@@ -436,8 +436,8 @@ export class IMessageAdapter implements ChannelAdapter {
       attachments,
       truncated: false,
       more: null,
-      extra: row.service || !sentAt
-        ? { ...(row.service && { service: row.service }), ...(!sentAt && { undated: true }) } : undefined,
+      extra: row.service || sentAt
+        ? { ...(row.service && { service: row.service }), ...(sentAt && { dated: true }) } : undefined,
     };
   }
 

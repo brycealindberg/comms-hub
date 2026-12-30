@@ -1729,8 +1729,7 @@ export class CommsHub {
         sender: "Me",
         senderId: "me",
         isFromMe: true,
-        // A worker can report the same send again much later.
-        ts: ts ?? this.store.getVisibleMessage(thread, 0, extId)?.ts ?? this.nowFn(),
+        ts: ts ?? this.nowFn(),
         text: draft.text,
         subject: draft.subject,
         replyTo: draft.replyToExternalId ? { id: draft.replyToExternalId } : null,
@@ -1740,6 +1739,7 @@ export class CommsHub {
         attachments: audio ? [audio, ...files] : files,
         truncated: false,
         more: null,
+        ...(ts && { extra: { dated: true } }),
       },
     });
   }
@@ -1957,20 +1957,20 @@ export class CommsHub {
       );
     }
 
-    const updated = this.store.updateOutbox(req.draftId, {
-      state: req.outcome,
-      externalMessageId: req.externalMessageId ?? null,
-      error: req.error ?? null,
-      now: this.nowFn(),
-    })!;
+    // Workers repeat a report when they miss the answer, sometimes much later. Once a message counts as sent, that stands.
+    const isKnown = existing.state === "sent";
+    const updated = this.store.inTransaction(() => {
+      const outbox = this.store.updateOutbox(req.draftId, isKnown ? { now: existing.updatedAt } : {
+        state: req.outcome,
+        externalMessageId: req.externalMessageId ?? null,
+        error: req.error ?? null,
+        now: this.nowFn(),
+      })!;
+      const thread = !isKnown && req.outcome === "sent" ? this.store.getThread(existing.threadId) : null;
+      if (thread) this.recordSentOutboundMessage(existing, thread, req.externalMessageId ?? null, req.ts);
+      return outbox;
+    });
     this.broker.publish({ kind: "outbox.updated", outbox: updated });
-
-    if (req.outcome === "sent") {
-      const thread = this.store.getThread(existing.threadId);
-      if (thread) {
-        this.recordSentOutboundMessage(existing, thread, req.externalMessageId ?? null, req.ts);
-      }
-    }
 
     return { outbox: updated };
   }

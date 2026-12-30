@@ -14,7 +14,7 @@ import { UUID_RE, type CommsHub } from "../supervisor/hub.ts";
 
 const STATES: readonly string[] = ["pending", "approved", "rejected"] satisfies ContractorDraftState[];
 const MAX_REASON_CHARS = 1000;
-/** Matches no message id, so the race check asks when the contractor could see none of the thread's messages. */
+/** Matches no message id, so the race check asks when the thread has any message. */
 const SAW_NO_MESSAGE = "none";
 
 function requireDraft(hub: CommsHub, id: string): ContractorDraftRecord {
@@ -45,6 +45,7 @@ function threadChanged(): HubError {
 function toPublic(hub: CommsHub, draft: ContractorDraftRecord): ContractorDraft {
   const thread = hub.store.getThread(draft.threadId);
   const attempt = draft.outboxDraftId ? hub.store.getOutboxByDraftId(draft.outboxDraftId) : null;
+  const delivered = draft.reported ?? attempt?.state;
   return {
     id: draft.id,
     personId: draft.personId,
@@ -56,7 +57,7 @@ function toPublic(hub: CommsHub, draft: ContractorDraftRecord): ContractorDraft 
     state: draft.state,
     sentText: draft.sentText,
     delivery: attempt && (draft.state === "approved" || attempt.state === "failed_before_send")
-      ? { state: draft.reported ?? attempt.state, error: attempt.error } : null,
+      ? { state: delivered!, error: attempt.state === delivered ? attempt.error : null } : null,
     reason: draft.reason,
     createdAt: draft.createdAt,
     decidedAt: draft.decidedAt,
@@ -110,8 +111,9 @@ export async function approveContractorDraft(
   // The owner approved what was on the screen. After a merge the draft would go to a conversation they did not see.
   if (draft.threadId !== threadId) throw threadChanged();
 
+  const isUnchanged = hub.store.threadHeadSeq(draft.threadId) === draft.threadHead;
   const prepared = await hub.prepareMessage({
-    threadId: draft.threadId, text, sinceMessageId: draft.sinceMessageId ?? SAW_NO_MESSAGE, source: "contractor",
+    threadId: draft.threadId, text, sinceMessageId: (isUnchanged && draft.sinceMessageId) || SAW_NO_MESSAGE, source: "contractor",
   }, id);
   if (prepared.verdict.hardBlocked) return { draft: toPublic(hub, draft), prepared };
 

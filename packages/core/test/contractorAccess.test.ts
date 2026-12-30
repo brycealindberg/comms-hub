@@ -29,7 +29,7 @@ test("a signed-in contractor reaches no owner route with any method, and nothing
   const { threadId, messageId } = receive(hub, "ana", { text: "Hello", attachments: [file("plan")] });
   people.push(person("sam", [threadId]));
   const { draft } = hub.store.addContractorDraft({
-    personId: "sam", personName: "Sam", threadId, text: "Draft", textHash: "", sinceMessageId: messageId,
+    personId: "sam", personName: "Sam", threadId, text: "Draft", textHash: "", sinceMessageId: messageId, threadHead: 1,
     clientRequestId: "6f0a1c1e-5d1c-4f7e-9b0a-0d7c6f1c2a01", createdAt: NOW,
   });
   const ids: Record<string, string> = {
@@ -163,9 +163,10 @@ test("an allowed thread that was merged into one that is not listed is refused, 
   }
 });
 
-test("a message one millisecond before visibleFrom does not exist, and one exactly at it does", async (t) => {
+test("a message at or before visibleFrom does not exist, and one a millisecond after it does", async (t) => {
   const { hub, people, raw, get, saveDraft } = await setup(t);
-  const old = receive(hub, "ana", { text: MARKER, ts: FLOOR - 1, externalId: "old", attachments: [file("old-file", { name: MARKER })] });
+  // Dated exactly at visibleFrom, as a message sent just before it is when its date was rounded up.
+  const old = receive(hub, "ana", { text: MARKER, ts: FLOOR, externalId: "old", attachments: [file("old-file", { name: MARKER })] });
   const { threadId } = old;
   people.push(person("sam", [threadId]));
 
@@ -176,9 +177,9 @@ test("a message one millisecond before visibleFrom does not exist, and one exact
   assert.equal(hub.store.listContractorDrafts()[0]!.sinceMessageId, null);
 
   const first = receive(hub, "ana", {
-    text: "At the line", ts: FLOOR, replyTo: { id: "old", text: MARKER }, externalId: "first", attachments: [file("new-file")],
+    text: "At the line", ts: FLOOR + 1, replyTo: { id: "old", text: MARKER }, externalId: "first", attachments: [file("new-file")],
   });
-  receive(hub, "ana", { text: "After it", ts: FLOOR + 1, replyTo: { id: "first", text: "At the line" } });
+  receive(hub, "ana", { text: "After it", ts: FLOOR + 2, replyTo: { id: "first", text: "At the line" } });
   const page = await get(`/api/threads/${threadId}/messages`);
   assert.deepEqual(page.body.messages.map((message: Json) => [message.text, message.quote]), [
     ["At the line", { sender: null, text: null }], ["After it", { sender: "Ana Lopez", text: "At the line" }],
@@ -192,10 +193,10 @@ test("a message one millisecond before visibleFrom does not exist, and one exact
   assert.equal((await raw("GET", `/api/attachments/${first.messageId}.0`, SAM)).status, 200);
 
   // A deleted newest message must not bring an older one back as the preview.
-  database(hub).prepare("UPDATE messages SET ts = ? WHERE thread_id = ? AND ts > ?").run(FLOOR - 1, threadId, FLOOR);
+  database(hub).prepare("UPDATE messages SET ts = ? WHERE thread_id = ? AND ts > ?").run(FLOOR - 1, threadId, FLOOR + 1);
   hub.store.markMessageDeletedById(first.messageId);
   const list = await get("/api/threads");
-  assert.deepEqual([list.body.threads[0].preview, list.body.threads[0].lastMessageAt], ["Deleted message", FLOOR]);
+  assert.deepEqual([list.body.threads[0].preview, list.body.threads[0].lastMessageAt], ["Deleted message", FLOOR + 1]);
   assert.ok(![page.text, list.text].join().includes(MARKER));
 });
 
@@ -234,7 +235,7 @@ test("responses hold exactly the allowed fields and none of the owner's private 
   await hub.prepareMessage({ threadId, text: `${MARKER} unsent owner draft` });
   assert.equal(hub.getThreadMessages(threadId).pendingOutbox.length, 1);
   hub.store.addContractorDraft({
-    personId: "kim", personName: MARKER, threadId, text: MARKER, textHash: MARKER, sinceMessageId: null,
+    personId: "kim", personName: MARKER, threadId, text: MARKER, textHash: MARKER, sinceMessageId: null, threadHead: 0,
     clientRequestId: MARKER, createdAt: NOW,
   });
   people.push(person("sam", [threadId]));
@@ -282,31 +283,30 @@ test("a name in capitals, or one that a channel repeats as its id, is still show
   const { hub, people, get } = await setup(t);
   const group = receive(hub, "one", { text: "Hi @GROUPNAME" }, { title: "COMMUNITY", isGroup: true });
   const upwork = receive(hub, "two", { text: "Hi", sender: "Ana Lopez", senderId: "Ana Lopez", ts: NOW - 1 }, { channel: "upwork" });
-  people.push(person("sam", [group.threadId, upwork.threadId]));
-  assert.equal((await get("/api/threads")).body.threads[0].title, "COMMUNITY");
+  const likeSlackId = receive(hub, "three", { text: "Hi", sender: "UNIVERSITY", ts: NOW - 2 }, { title: "DEVELOPMENT", isGroup: true });
+  people.push(person("sam", [group.threadId, upwork.threadId, likeSlackId.threadId]));
+  const titles = (await get("/api/threads")).body.threads.map((thread: Json) => thread.title);
+  assert.deepEqual(titles, ["COMMUNITY", "Talk with two", "DEVELOPMENT"]);
   const shown = async (threadId: string) => (await get(`/api/threads/${threadId}/messages`)).body.messages[0];
   assert.equal((await shown(group.threadId)).text, "Hi @GROUPNAME");
   assert.equal((await shown(upwork.threadId)).sender, "Ana Lopez");
+  assert.equal((await shown(likeSlackId.threadId)).sender, "UNIVERSITY");
 });
 
-test("a message without a date stays hidden, and importing it again does not move it", async (t) => {
+test("an iMessage stays hidden until its date is known, also one stored by an earlier version", async (t) => {
   const { hub, people, raw, get } = await setup(t);
-  const undated = (ts: number, extra?: Json) =>
+  // Without a date the Mac worker gives the time of the import. Earlier versions did not say so.
+  const imported = (ts: number, extra?: Json) =>
     receive(hub, "ana", { text: MARKER, externalId: "old", ts, extra, attachments: [file("old-file")] }, { channel: "imessage" });
-  const { threadId, messageId } = undated(FLOOR - 9, { undated: true });
-  undated(NOW, { undated: true });
-  const storedAt = () => hub.store.getMessageById(messageId)!.ts;
-  assert.equal(storedAt(), FLOOR - 9);
-
-  database(hub).prepare("UPDATE messages SET ts = ? WHERE id = ?").run(NOW, messageId);
+  const { threadId, messageId } = imported(NOW);
+  imported(NOW + 1, { service: "iMessage" });
   receive(hub, "ana", { text: "Answer", replyTo: { id: "old", text: MARKER } }, { channel: "imessage" });
   people.push(person("sam", [threadId]));
   const page = await get(`/api/threads/${threadId}/messages`);
   assert.deepEqual(page.body.messages.map((message: Json) => [message.text, message.quote]), [["Answer", { sender: null, text: null }]]);
   assert.equal((await raw("GET", `/api/attachments/${messageId}.0`, SAM)).text, NOT_FOUND);
 
-  undated(FLOOR + 1);
-  assert.equal(storedAt(), FLOOR + 1, "a real date replaces the guess");
+  imported(FLOOR + 1, { dated: true });
   assert.equal((await get(`/api/threads/${threadId}/messages`)).body.messages.length, 2);
 });
 
@@ -413,10 +413,13 @@ test("a mention of someone known only by an email or a number shows neither", as
   const plain = "@someone, @someone, @someone, @someone or @Ben Ortiz";
   assert.deepEqual(messages.slice(-2).map((message: Json) => message.text), [`Ask ${plain}`, plain]);
 
-  const chat = receive(hub, "ana", { text: "`@15550100077` and @15550100078, not ana@15550100.test" });
+  const chat = receive(hub, "ana", {
+    text: "`@15550100077` and @15550100078 or @15550100079, not ana@15550100.test",
+    extra: { mentionNames: { "15550100078": phone, "15550100079": name } },
+  });
   people.push(person("kim", [chat.threadId]));
   assert.equal((await get(`/api/threads/${chat.threadId}/messages`, KIM)).body.messages[0].text,
-    "@someone and @someone, not ana@15550100.test");
+    "@someone and @someone or @Ben Ortiz, not ana@15550100.test");
 });
 
 test("a file named after a chat address or an id shows and downloads under a general name", async (t) => {
@@ -448,7 +451,7 @@ test("a file named after a chat address or an id shows and downloads under a gen
 test("paging walks back through the visible messages and never returns more than 100", async (t) => {
   const { hub, people, get } = await setup(t);
   let threadId = "";
-  for (let i = 0; i < 130; i += 1) ({ threadId } = receive(hub, "ana", { text: `m${i}`, ts: FLOOR + Math.floor(i / 2) }));
+  for (let i = 0; i < 130; i += 1) ({ threadId } = receive(hub, "ana", { text: `m${i}`, ts: FLOOR + 1 + Math.floor(i / 2) }));
   people.push(person("sam", [threadId]));
   const newest = (await get(`/api/threads/${threadId}/messages?limit=5000`)).body;
   assert.deepEqual([newest.messages.length, newest.more], [100, true]);

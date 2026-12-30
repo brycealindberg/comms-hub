@@ -1175,7 +1175,7 @@ test("a sent message is one message whichever of its two ids the hub saves first
   }
 });
 
-test("a second report of the same send without a date does not move the message", async t => {
+test("once a send is reported as sent, later reports leave the message and its state alone", async t => {
   let now = 1_760_000_000_000;
   const hub = createMemoryHub({ nowFn: () => now, config: { channels: { imessage: { enabled: true, allowSends: true } } } });
   t.after(() => hub.stop());
@@ -1183,12 +1183,38 @@ test("a second report of the same send without a date does not move the message"
   const { draftId, textHash } = await hub.prepareMessage({ threadId: thread!.id, text: "On my way" });
   await hub.sendMessage({ draftId, textHash, clientRequestId: randomUUID() });
   hub.pullEdgeOutbox({ edgeId: "mac-edge" });
-  const report = () => hub.ackEdgeOutbox({ edgeId: "mac-edge", draftId, outcome: "sent", externalMessageId: "sent-1" });
-  const sentAt = () => hub.getThreadMessages(thread!.id).messages.filter(m => m.isFromMe).map(m => m.ts);
-  report();
+  const report = (over: object = {}) =>
+    hub.ackEdgeOutbox({ edgeId: "mac-edge", draftId, outcome: "sent", externalMessageId: "sent-1", ...over }).outbox;
+  const mine = () => hub.getThreadMessages(thread!.id).messages.filter(m => m.isFromMe);
+  const first = report();
+  const [message] = mine();
+  hub.store.applyMessageEdit(message!.id, "Almost there", now);
+  hub.store.updateMessageReaction(message!.id, { key: "👍", sender: "Ana" }, false);
+  const edited = mine();
   now += 86_400_000;
-  report();
-  assert.deepEqual(sentAt(), [now - 86_400_000]);
+  for (const over of [{}, { externalMessageId: null }, { outcome: "failed_before_send", error: "offline" }, { outcome: "uncertain" }]) {
+    assert.deepEqual(report(over), first);
+  }
+  assert.deepEqual(mine(), edited);
+  assert.deepEqual([edited.length, edited[0]!.text, edited[0]!.reactions.length], [1, "Almost there", 1]);
+  assert.equal(hub.search({ q: "almost" }).hits.length, 1);
+});
+
+test("a sent report whose message could not be stored is not stored either, so it can be reported again", async t => {
+  const hub = createMemoryHub({ config: { channels: { imessage: { enabled: true, allowSends: true } } } });
+  t.after(() => hub.stop());
+  const { thread } = hub.ingestInboundEvent(makeInboundMsg({ channel: "imessage" }));
+  const { draftId, textHash } = await hub.prepareMessage({ threadId: thread!.id, text: "On my way" });
+  await hub.sendMessage({ draftId, textHash, clientRequestId: randomUUID() });
+  hub.pullEdgeOutbox({ edgeId: "mac-edge" });
+  const db = (hub.store as unknown as { db: import("node:sqlite").DatabaseSync }).db;
+  const report = () => hub.ackEdgeOutbox({ edgeId: "mac-edge", draftId, outcome: "sent", externalMessageId: "sent-1" });
+  db.exec("CREATE TRIGGER disk_full BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+  assert.throws(report, /disk full/);
+  assert.equal(hub.store.getOutboxByDraftId(draftId)!.state, "dispatching");
+  db.exec("DROP TRIGGER disk_full");
+  assert.equal(report().outbox.state, "sent");
+  assert.equal(hub.getThreadMessages(thread!.id).messages.filter(m => m.isFromMe).length, 1);
 });
 
 test("after a transaction that could not be committed, the next one still works as one", t => {

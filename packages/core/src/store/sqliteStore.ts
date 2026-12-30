@@ -74,6 +74,8 @@ export interface ContractorDraftRecord {
   readonly textHash: string;
   /** The newest message the contractor could see when they saved this. */
   readonly sinceMessageId: string | null;
+  /** `threadHeadSeq` when this was saved. A message that arrives late can have an older date than the newest one. */
+  readonly threadHead: number;
   readonly clientRequestId: string;
   readonly state: ContractorDraftState;
   readonly sentText: string | null;
@@ -535,6 +537,7 @@ CREATE TABLE IF NOT EXISTS contractor_drafts (
   text TEXT NOT NULL,
   text_hash TEXT NOT NULL,
   since_message_id TEXT,
+  thread_head INTEGER NOT NULL,
   client_request_id TEXT NOT NULL,
   state TEXT NOT NULL DEFAULT 'pending',
   sent_text TEXT,
@@ -557,8 +560,12 @@ CREATE INDEX IF NOT EXISTS idx_contractor_sends_draft ON contractor_sends(contra
 
 export const CONTRACTOR_DRAFT_NOT_SENT = "Not sent. The contractor's draft is still waiting for approval";
 
-/** WARNING: A message that came without a date has a guessed one, which proves nothing about `visibleFrom`. */
-const VISIBLE_MESSAGE_SQL = "thread_id = ? AND ts >= ? AND COALESCE(json_extract(extra_json, '$.undated'), 0) = 0";
+/**
+ * WARNING: Stored dates can be rounded up to the next millisecond, so a message dated exactly at `visibleFrom` can be
+ * older. An iMessage without a date is stored with the time of its import, so only one marked as dated counts.
+ */
+const VISIBLE_MESSAGE_SQL =
+  "thread_id = ? AND ts > ? AND (channel <> 'imessage' OR json_extract(extra_json, '$.dated') = 1)";
 
 /** A prepared first message has a thread before the chat exists. It stays out of lists until the message is sent. */
 const LISTED_SQL = "(t.new_chat_address IS NULL OR t.last_message_at > 0)";
@@ -618,13 +625,14 @@ export function phoneLookupKeys(rawHandle: string): readonly string[] {
 
 const SLACK_ID = /^[DU][A-Z0-9]{8,}$/;
 
+/** A phone number, an email address or a WhatsApp id. */
+export function isRawAddress(value: string): boolean {
+  return WHATSAPP_JID.test(value) || /^[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+$/.test(value) || phoneLookupKeys(value).length > 0;
+}
+
 export function isRawHandleTitle(title: string, externalId?: string): boolean {
   const value = title.trim();
-  return Boolean(value && (
-    value === externalId?.trim() || WHATSAPP_JID.test(value) ||
-    SLACK_ID.test(value) ||
-    /^[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+$/.test(value) || phoneLookupKeys(value).length
-  ));
+  return Boolean(value && (value === externalId?.trim() || SLACK_ID.test(value) || isRawAddress(value)));
 }
 
 function splitMultiHandleGroupTitle(title: string): string[] | null {
@@ -2138,8 +2146,6 @@ export class SqliteStore {
               reactions: safeJsonParse<CommsMessage["reactions"]>(existingMsg.reactions_json, []),
             } };
           }
-          // A channel that gives no date guesses a new one on every import. The first guess stays.
-          const ts = ev.message.extra?.undated ? Number(existingMsg.ts) : ev.message.ts;
           this.db
             .prepare(
               `UPDATE messages SET
@@ -2163,7 +2169,7 @@ export class SqliteStore {
               ev.message.sender,
               ev.message.senderId ?? null,
               ev.message.isFromMe ? 1 : 0,
-              ts,
+              ev.message.ts,
               ev.message.text,
               ev.message.subject ?? null,
               ev.message.replyTo ? JSON.stringify(ev.message.replyTo) : null,
@@ -3146,7 +3152,7 @@ export class SqliteStore {
     };
   }
 
-  /** Messages from `visibleFrom` on. A `before` that is not one of them gives an empty page. */
+  /** Messages after `visibleFrom`. A `before` that is not one of them gives an empty page. */
   listVisibleMessages(
     thread: CommsThread, visibleFrom: number, opts: { readonly limit: number; readonly before?: string },
   ): { readonly messages: readonly CommsMessage[]; readonly more: boolean } {
@@ -3178,6 +3184,7 @@ export class SqliteStore {
       text: String(row.text),
       textHash: String(row.text_hash),
       sinceMessageId: text(row.since_message_id),
+      threadHead: Number(row.thread_head),
       clientRequestId: String(row.client_request_id),
       state: String(row.state) as ContractorDraftState,
       sentText: text(row.sent_text),
@@ -3191,14 +3198,15 @@ export class SqliteStore {
 
   /** Saves a draft once per person and request id. A repeat returns the draft saved first. */
   addContractorDraft(input: Pick<ContractorDraftRecord,
-    "personId" | "personName" | "threadId" | "text" | "textHash" | "sinceMessageId" | "clientRequestId" | "createdAt">,
+    "personId" | "personName" | "threadId" | "text" | "textHash" | "sinceMessageId" | "threadHead" | "clientRequestId" |
+    "createdAt">,
   ): { readonly draft: ContractorDraftRecord; readonly created: boolean } {
     const added = this.db.prepare(`
       INSERT INTO contractor_drafts
-        (id, person_id, person_name, thread_id, text, text_hash, since_message_id, client_request_id, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (person_id, client_request_id) DO NOTHING
+        (id, person_id, person_name, thread_id, text, text_hash, since_message_id, thread_head, client_request_id, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (person_id, client_request_id) DO NOTHING
     `).run(`cd_${randomUUID()}`, input.personId, input.personName, input.threadId, input.text,
-      input.textHash, input.sinceMessageId, input.clientRequestId, input.createdAt);
+      input.textHash, input.sinceMessageId, input.threadHead, input.clientRequestId, input.createdAt);
     const row = this.db.prepare("SELECT * FROM contractor_drafts WHERE person_id = ? AND client_request_id = ?")
       .get(input.personId, input.clientRequestId) as SqlRow;
     return { draft: this.mapContractorDraft(row), created: Number(added.changes) > 0 };

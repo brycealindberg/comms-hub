@@ -170,6 +170,21 @@ test("a newer message makes the race check ask, and the confirmed approval sends
   assert.equal(sent.length, 1);
 });
 
+test("a message that arrives late asks too, although its date is older than the newest one or equal to it", async (t) => {
+  for (const ts of [NOW - 86_400_000, NOW - 5]) {
+    const { hub, client, saveDraft, sent, people } = await setup(t);
+    const { threadId } = receive(hub, "ana", { text: "Is it ready?", ts: NOW - 5 });
+    people.push(person("sam", [threadId]));
+    const { body } = await saveDraft(threadId, { text: "Hello Ana", clientRequestId: randomUUID() });
+    const late = receive(hub, "ana", { text: "Wait", ts });
+    // Ids are random and decide the order of equal dates. This one sorts before every other id.
+    database(hub).exec(`PRAGMA foreign_keys = OFF; UPDATE messages SET id = 'a' WHERE id = '${late.messageId}'; PRAGMA foreign_keys = ON`);
+    assert.equal(hub.store.getLatestMessage(threadId)?.text, "Is it ready?");
+    const asked = await client.approveContractorDraft(body.draft.id, { threadId, text: "Hello Ana", clientRequestId: randomUUID() });
+    assert.deepEqual([asked.prepared?.verdict.requiredConfirmations, sent], [["raceOk"], []]);
+  }
+});
+
 test("a draft from someone who could see no message always asks about the ones there are", async (t) => {
   const { hub, client, people, saveDraft, sent } = await setup(t);
   const { threadId } = receive(hub, "ana", { text: "Before their time", ts: NOW - 5 });
@@ -265,6 +280,23 @@ test("a send that waits for the Mac stays approved, and goes back to pending whe
   assert.deepEqual([pending?.id, pending?.delivery], [body.draft.id, { state: "failed_before_send", error: "Messages is closed" }]);
 });
 
+test("an iMessage reply that was approved shows in the contractor's chat, and a repeated report does not change it", async (t) => {
+  const { hub, client, people, saveDraft, get } = await setup(t, {
+    config: { channels: { imessage: { enabled: true, allowSends: true } } },
+  });
+  const { threadId } = receive(hub, "ana", { text: "Hi", ts: NOW - 5 }, { channel: "imessage" });
+  people.push(person("sam", [threadId]));
+  const { body } = await saveDraft(threadId, { text: "Hello Ana", clientRequestId: randomUUID() });
+  await client.approveContractorDraft(body.draft.id, { threadId, text: "Hello Ana", clientRequestId: randomUUID() });
+  const [item] = hub.pullEdgeOutbox({ edgeId: "mac-edge", channels: ["imessage"] }).items;
+  const shown = async () => (await get(`/api/threads/${threadId}/messages`)).body.messages
+    .map((message: { text: string; sentAt: number }) => [message.text, message.sentAt]);
+  for (const ts of [NOW, NOW + 60_000]) {
+    hub.ackEdgeOutbox({ edgeId: "mac-edge", draftId: item!.draftId, outcome: "sent", externalMessageId: "guid-1", ts });
+    assert.deepEqual(await shown(), [["Hi", NOW - 5], ["Hello Ana", NOW]]);
+  }
+});
+
 test("a send that may have gone out is never sent again, whatever is reported later", async (t) => {
   const { hub, client, people, saveDraft, get } = await setup(t, {
     config: { channels: { imessage: { enabled: true, allowSends: true } } },
@@ -279,7 +311,7 @@ test("a send that may have gone out is never sent again, whatever is reported la
     await client.approveContractorDraft(id, request);
     const [item] = hub.pullEdgeOutbox({ edgeId: "mac-edge", channels: ["imessage"] }).items;
     for (const outcome of reports) {
-      hub.ackEdgeOutbox({ edgeId: "mac-edge", draftId: item!.draftId, outcome });
+      hub.ackEdgeOutbox({ edgeId: "mac-edge", draftId: item!.draftId, outcome, error: outcome === "sent" ? null : outcome });
       await client.listContractorDrafts();
     }
     const strongest = reports.find((outcome) => outcome !== "failed_before_send");
@@ -288,7 +320,9 @@ test("a send that may have gone out is never sent again, whatever is reported la
     const shown = (await get("/api/drafts")).body.drafts.find((draft: { id: string }) => draft.id === id);
     assert.equal(shown.state, strongest === "sent" ? "sent" : "approved", name);
     const owners = (await client.listContractorDrafts()).drafts.find((draft) => draft.id === id);
-    assert.equal(owners?.delivery?.state, strongest, name);
+    const isLast = reports.at(-1) === strongest;
+    assert.deepEqual(owners?.delivery, { state: strongest, error: isLast ? strongest : null }, name);
+    if (strongest === "sent") assert.equal(hub.store.getOutboxByDraftId(item!.draftId)!.state, "sent");
     await assert.rejects(client.approveContractorDraft(id, { ...request, clientRequestId: randomUUID() }), refusedWith(409, "draft_already_decided"), name);
     assert.deepEqual(hub.pullEdgeOutbox({ edgeId: "mac-edge", channels: ["imessage"] }).items, [], name);
   }

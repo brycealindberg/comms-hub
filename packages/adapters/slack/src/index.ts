@@ -184,8 +184,7 @@ function parseSlackTsMs(raw: string | number | null | undefined): number {
   if (raw === null || raw === undefined) return 0;
   const num = typeof raw === "number" ? raw : Number(raw);
   if (!Number.isFinite(num) || num <= 0) return 0;
-  // Slack gives microseconds. Rounding up would date a message after it was sent.
-  return num < 1_000_000_000_000 ? Math.floor(num * 1000) : Math.round(num);
+  return num < 1_000_000_000_000 ? Math.round(num * 1000) : Math.round(num);
 }
 
 function isGroupChannelType(type: string | null | undefined): boolean {

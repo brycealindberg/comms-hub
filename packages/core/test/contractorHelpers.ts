@@ -159,7 +159,8 @@ export function receive(hub: CommsHub, room: string, message: MessageInput, over
     },
     message: {
       channel, sender: "Ana Lopez", senderId: `id-of-${room}`, isFromMe: false, ts: NOW, edits: [], deleted: false,
-      reactions: [], attachments: [], truncated: false, ...message, externalId,
+      reactions: [], attachments: [], truncated: false, ...(channel === "imessage" && { extra: { dated: true } }),
+      ...message, externalId,
     },
   };
   const threadId = hub.ingestInboundEvent(event).thread!.id;

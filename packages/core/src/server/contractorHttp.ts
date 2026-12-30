@@ -13,7 +13,7 @@ import {
 } from "@comms-hub/contracts";
 import type { ContractorPersonConfig } from "../config.ts";
 import { computeTextHash } from "../policy/gate.ts";
-import { isRawHandleTitle, type ContractorDraftRecord } from "../store/sqliteStore.ts";
+import { isRawAddress, type ContractorDraftRecord } from "../store/sqliteStore.ts";
 import { UUID_RE, type CommsHub } from "../supervisor/hub.ts";
 import { contractorOf, verifyCloudflareJwtClaims } from "./cloudflareJwt.ts";
 import { contentDisposition, getHeader, readBodyBytes, sendJson, serverHandle, type HubServerHandle } from "./http.ts";
@@ -77,7 +77,7 @@ function safeName(
 ): string {
   const parts = (isList ? name.split(",") : [name]).map((part) => part.trim().replace(/^Chat (?=\S+$)| \(thread\)$/g, ""));
   return !name.trim() || parts.some((part) =>
-    ids.includes(part) || isRawHandleTitle(part) || (channel === "slack" && SLACK_ID_ONLY_RE.test(part))) ? fallback : name;
+    ids.includes(part) || isRawAddress(part) || (channel === "slack" && SLACK_ID_ONLY_RE.test(part))) ? fallback : name;
 }
 
 const plainMention = (mention: string) => (mention.startsWith("#") ? "#channel" : "@someone");
@@ -93,7 +93,7 @@ function plainSlackTokens(text: string, names: Names): string {
     if (!mention) return SLACK_ID_ONLY_RE.test(label.trim()) ? `<${target}>` : token;
     const sign = mention[1] ?? "@";
     const name = (label || names[target.slice(mention[0].length)] || "").trim().replace(/^[#@]/, "");
-    return !name || isRawHandleTitle(name) || SLACK_ID_ONLY_RE.test(name) ? plainMention(sign) : sign + name;
+    return !name || isRawAddress(name) || SLACK_ID_ONLY_RE.test(name) ? plainMention(sign) : sign + name;
   });
 }
 
@@ -109,7 +109,7 @@ function plainInline(nodes: readonly InlineNode[]): InlineNode[] {
       const isTarget = node.truncatedUrl || target.endsWith(node.label.replace(/\/$/, ""));
       return { kind: "text", text: isTarget ? target : `${node.label} (${target})` };
     }
-    if (node.kind === "mention" && (node.label === node.raw || isRawHandleTitle(node.label.replace(/^[@#]/, "")))) {
+    if (node.kind === "mention" && (node.label === node.raw || isRawAddress(node.label.replace(/^[@#]/, "")))) {
       return { kind: "text", text: plainMention(node.label) };
     }
     return "children" in node ? { ...node, children: plainInline(node.children) } : node;
@@ -154,7 +154,7 @@ function fileName(file: CommsAttachment): string | null {
   const name = file.name?.trim();
   if (!name || name === file.id || name === file.externalId || /^>|[\r\n]/.test(name)) return null;
   const base = name.split(/[\\/]/).pop()!;
-  return !base || CHAT_ADDRESS_RE.test(base) || isRawHandleTitle(base) ? null : base;
+  return !base || CHAT_ADDRESS_RE.test(base) || isRawAddress(base) ? null : base;
 }
 
 const oneLine = (text: string) => truncatePreview(text.replace(/\s+/g, " ").trim());
@@ -328,6 +328,7 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
       text,
       textHash: computeTextHash(text),
       sinceMessageId: store.listVisibleMessages(thread, visibleFrom, { limit: 1 }).messages[0]?.id ?? null,
+      threadHead: store.threadHeadSeq(thread.id),
       clientRequestId,
       createdAt: hub.nowFn(),
     });

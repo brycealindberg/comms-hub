@@ -293,9 +293,7 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
       onSelectView={handleSelectView}
       clientCount={namedClientCount}
       needsYouCount={needsYouClean.length}
-      draftCount={
-        contractorDrafts.enabled || contractorDrafts.drafts.length > 0 ? contractorDrafts.drafts.length : null
-      }
+      draftCount={contractorDrafts.enabled ? contractorDrafts.drafts.length : null}
       totalUnread={unreadSummary.totalUnread}
       noiseCount={noiseThreads.length}
       channels={channels}
