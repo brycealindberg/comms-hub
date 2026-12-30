@@ -802,6 +802,31 @@ function isUrlStart(text: string, i: number): number {
   return 0;
 }
 
+const BARE_HOST_ENDINGS = new Set("com org edu gov io ai dev co uk eu ca au nz za".split(" "));
+/** Also ordinary words or file endings ("call.us", "Safari.app"), so these need a path: "youtu.be/abc". */
+const BARE_HOST_ENDINGS_WITH_PATH = new Set(
+  "net app me us be to in it is im ly gl gg gy cc tv so sh link info page site shop store online xyz tech cloud de fr es nl ie".split(" "),
+);
+
+/** End of a web address written without `https://` or `www.`, such as `shop.example.com/a`, or -1. */
+function scanBareUrlEnd(text: string, i: number): number {
+  let end = i;
+  let labelStart = i;
+  while (isDomainChar(text[end]) || (text[end] === "." && end > labelStart && isDomainChar(text[end + 1]))) {
+    if (text[end] === ".") labelStart = end + 1;
+    end += 1;
+  }
+  if (labelStart === i) return -1;
+  const ending = text.slice(labelStart, end).toLowerCase();
+  const next = text[end];
+  const isCommon = BARE_HOST_ENDINGS.has(ending);
+  if (next === "/" || next === "?" || (next === ":" && /\d/.test(text[end + 1] ?? ""))) {
+    return isCommon || BARE_HOST_ENDINGS_WITH_PATH.has(ending) ? scanUrlEnd(text, end) : -1;
+  }
+  const isWholeWord = !isWordChar(next) && next !== "@" && !(next === "_" && isWordChar(text[end + 1]));
+  return isCommon && isWholeWord ? end : -1;
+}
+
 function isUrlBoundary(prev: string | undefined): boolean {
   if (prev === undefined) return true;
   if (isWordChar(prev)) return false;
@@ -968,6 +993,18 @@ function scanFreeText(
         }
         i = Math.max(i + 1, end);
         continue;
+      }
+      const bareEnd = isDomainChar(ch) ? scanBareUrlEnd(text, i) : -1;
+      if (bareEnd !== -1) {
+        const raw = trimUrlWithOpenDelims(text.slice(i, bareEnd), openState);
+        const href = sanitizeLinkHref(`https://${raw}`);
+        if (href) {
+          pushText(out, text.slice(textStart, i));
+          out.push({ node: makeLinkNode(href, undefined, raw) });
+          i += raw.length;
+          textStart = i;
+          continue;
+        }
       }
     }
     if (opts.slackEmoji && ch === ":") {
