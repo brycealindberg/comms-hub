@@ -1,6 +1,6 @@
 import type { AdapterHealth, ChannelId, SearchHit } from "@comms-hub/contracts";
 import { formatMessagePreview } from "@comms-hub/contracts";
-import { useSearch } from "@comms-hub/react";
+import { useSearch, type SearchOptions } from "@comms-hub/react";
 import {
   ArrowRightIcon,
   BriefcaseIcon,
@@ -29,6 +29,16 @@ export interface CommandSearchProps {
   channels: readonly AdapterHealth[];
   onSelectThread: (threadId: string, messageId?: string) => void;
   onSelectView?: (view: NavView) => void;
+  /** Shown before anything is typed, instead of the owner's views. */
+  quickActions?: readonly QuickAction[];
+  /** Must be the same hook on every render. */
+  useHits?: (query: string, options: SearchOptions) => Pick<ReturnType<typeof useSearch>, "hits" | "loading" | "error">;
+}
+
+export interface QuickAction {
+  readonly label: string;
+  readonly icon: ReactNode;
+  readonly onSelect: () => void;
 }
 
 const QUICK_ACTIONS: ReadonlyArray<{ view: NavView; label: string; icon: ReactNode }> = [
@@ -98,11 +108,13 @@ function SearchBody({
   onClose,
   onSelectThread,
   onSelectView,
+  quickActions,
+  useHits = useSearch,
 }: Omit<CommandSearchProps, "open" | "onOpenChange"> & { onClose: () => void }) {
   const [query, setQuery] = useState("");
   const [channel, setChannel] = useState<string | null>(null);
   const [cursor, setCursor] = useState(0);
-  const { hits, loading, error } = useSearch(query, {
+  const { hits, loading, error } = useHits(query, {
     channel: channel ?? undefined,
     limit: 40,
     debounceMs: 200,
@@ -112,8 +124,12 @@ function SearchBody({
   const now = Date.now();
 
   const actions = useMemo(
-    () => (onSelectView ? QUICK_ACTIONS : []),
-    [onSelectView],
+    () =>
+      quickActions ??
+      (onSelectView
+        ? QUICK_ACTIONS.map(({ view, ...action }) => ({ ...action, onSelect: () => onSelectView(view) }))
+        : []),
+    [quickActions, onSelectView],
   );
   const itemCount = hasQuery ? hits.length : actions.length;
   const active = Math.min(cursor, Math.max(0, itemCount - 1));
@@ -122,8 +138,8 @@ function SearchBody({
     onSelectThread(hit.message.threadId, hit.message.id);
     onClose();
   };
-  const pickView = (view: NavView) => {
-    onSelectView?.(view);
+  const pickAction = (action: QuickAction) => {
+    action.onSelect();
     onClose();
   };
 
@@ -141,7 +157,7 @@ function SearchBody({
         if (hit) pickHit(hit);
       } else {
         const action = actions[active];
-        if (action) pickView(action.view);
+        if (action) pickAction(action);
       }
     }
   };
@@ -208,12 +224,12 @@ function SearchBody({
                 <p className="px-2 pt-1 pb-1.5 text-xs font-medium text-muted-foreground">Quick navigation</p>
                 {actions.map((action, i) => (
                   <button
-                    key={action.view}
+                    key={action.label}
                     type="button"
                     role="option"
                     aria-selected={i === active}
                     onMouseEnter={() => setCursor(i)}
-                    onClick={() => pickView(action.view)}
+                    onClick={() => pickAction(action)}
                     className={cn(
                       "flex min-h-9 w-full min-w-0 items-center gap-2.5 rounded-md px-2 text-left text-sm whitespace-nowrap [&_svg]:size-4 [&_svg]:shrink-0 [&_svg]:text-muted-foreground",
                       i === active && "bg-accent text-accent-foreground",
@@ -293,6 +309,8 @@ export function CommandSearch({
   channels,
   onSelectThread,
   onSelectView,
+  quickActions,
+  useHits,
 }: CommandSearchProps) {
   return (
     <Dialog open={open} onOpenChange={(next) => onOpenChange(next)}>
@@ -310,6 +328,8 @@ export function CommandSearch({
             onClose={() => onOpenChange(false)}
             onSelectThread={onSelectThread}
             onSelectView={onSelectView}
+            quickActions={quickActions}
+            useHits={useHits}
           />
         )}
       </DialogContent>

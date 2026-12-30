@@ -34,10 +34,11 @@ export interface ThreadActionsBarProps {
   thread: CommsThread & Partial<Pick<CommsContact, "vipHold" | "doNotContact">>;
   channelHealth?: AdapterHealth;
   onBack?: () => void;
-  onMarkRead: () => Promise<void> | void;
-  onSnooze: (snoozedUntil: number | null) => Promise<void> | void;
-  onMute: (muted: boolean) => Promise<void> | void;
-  onPerformAction: (req: ThreadActionRequest) => Promise<unknown>;
+  /** An action without a handler is left out. */
+  onMarkRead?: () => Promise<void> | void;
+  onSnooze?: (snoozedUntil: number | null) => Promise<void> | void;
+  onMute?: (muted: boolean) => Promise<void> | void;
+  onPerformAction?: (req: ThreadActionRequest) => Promise<unknown>;
   onOpenForwardDraft?: () => void;
   busyAction?: string | null;
 }
@@ -82,7 +83,7 @@ export function ThreadActionsBar({
     }
   }
   const act = (action: ThreadActionRequest["action"], label?: string) =>
-    run(() => onPerformAction({ action, ...(label ? { label } : {}) }));
+    run(() => onPerformAction?.({ action, ...(label ? { label } : {}) }));
   return (
     <header className="flex min-w-0 shrink-0 flex-wrap items-center gap-2 border-b border-border bg-background p-3">
       {onBack && (
@@ -120,7 +121,7 @@ export function ThreadActionsBar({
         </div>
       </div>
       <div className="flex flex-wrap items-center gap-0.5">
-        {(unread || c?.markRead) && (
+        {onMarkRead && (unread || c?.markRead) && (
           <Button
             size="icon"
             variant="ghost"
@@ -132,40 +133,42 @@ export function ThreadActionsBar({
             {unread ? <MailOpen /> : <Mail />}
           </Button>
         )}
-        <DropdownMenu>
-          <DropdownMenuTrigger
-            render={
-              <Button
-                disabled={busy}
-                size="icon"
-                variant="ghost"
-                aria-label="Snooze"
-                title="Snooze"
-              >
-                <Clock className={snoozed ? "text-primary" : ""} />
-              </Button>
-            }
-          />
-          <DropdownMenuContent align="end" className="[&_[role=menuitem]]:min-h-8">
-            {snoozed ? (
-              <DropdownMenuItem onClick={() => run(() => onSnooze(null))}>
-                Clear snooze
-              </DropdownMenuItem>
-            ) : (
-              <>
-                <DropdownMenuItem onClick={() => run(() => onSnooze(Date.now() + 7200000))}>
-                  2 hours
+        {onSnooze && (
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              render={
+                <Button
+                  disabled={busy}
+                  size="icon"
+                  variant="ghost"
+                  aria-label="Snooze"
+                  title="Snooze"
+                >
+                  <Clock className={snoozed ? "text-primary" : ""} />
+                </Button>
+              }
+            />
+            <DropdownMenuContent align="end" className="[&_[role=menuitem]]:min-h-8">
+              {snoozed ? (
+                <DropdownMenuItem onClick={() => run(() => onSnooze(null))}>
+                  Clear snooze
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => run(() => onSnooze(morning()))}>
-                  Tomorrow 9 AM
-                </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => run(() => onSnooze(morning(true)))}>
-                  Next Monday
-                </DropdownMenuItem>
-              </>
-            )}
-          </DropdownMenuContent>
-        </DropdownMenu>
+              ) : (
+                <>
+                  <DropdownMenuItem onClick={() => run(() => onSnooze(Date.now() + 7200000))}>
+                    2 hours
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => run(() => onSnooze(morning()))}>
+                    Tomorrow 9 AM
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => run(() => onSnooze(morning(true)))}>
+                    Next Monday
+                  </DropdownMenuItem>
+                </>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )}
         {c?.archive && (
           <Button
             className="hidden sm:inline-flex"
@@ -229,50 +232,52 @@ export function ThreadActionsBar({
             </PopoverContent>
           </Popover>
         )}
-        <DropdownMenu>
-          <DropdownMenuTrigger
-            render={
-              <Button
-                size="icon"
-                variant="ghost"
-                disabled={busy}
-                title="More actions"
-                aria-label="More actions"
-              >
-                <Ellipsis />
-              </Button>
-            }
-          />
-          <DropdownMenuContent align="end" className="[&_[role=menuitem]]:min-h-8">
-            <DropdownMenuItem onClick={() => run(() => onMute(!t.muted))}>
-              {t.muted ? <Bell /> : <BellOff />}
-              {mute}
-            </DropdownMenuItem>
-            {c?.archive && (
-              <DropdownMenuItem className="sm:hidden" onClick={() => act("archive")}>
-                <Archive />
-                Archive
+        {onMute && (
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              render={
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  disabled={busy}
+                  title="More actions"
+                  aria-label="More actions"
+                >
+                  <Ellipsis />
+                </Button>
+              }
+            />
+            <DropdownMenuContent align="end" className="[&_[role=menuitem]]:min-h-8">
+              <DropdownMenuItem onClick={() => run(() => onMute(!t.muted))}>
+                {t.muted ? <Bell /> : <BellOff />}
+                {mute}
               </DropdownMenuItem>
-            )}
-            {c?.forwardToDraft && (
-              <DropdownMenuItem
-                disabled={
-                  !channelHealth?.allowSends || (t.isGroup && !channelHealth.allowGroupSends)
-                }
-                onClick={() => (onOpenForwardDraft ? onOpenForwardDraft() : act("forward_draft"))}
-              >
-                <Forward />
-                Forward draft
-              </DropdownMenuItem>
-            )}
-            {c?.trash && (
-              <DropdownMenuItem variant="destructive" onClick={() => act("trash")}>
-                <Trash2 />
-                Trash
-              </DropdownMenuItem>
-            )}
-          </DropdownMenuContent>
-        </DropdownMenu>
+              {c?.archive && (
+                <DropdownMenuItem className="sm:hidden" onClick={() => act("archive")}>
+                  <Archive />
+                  Archive
+                </DropdownMenuItem>
+              )}
+              {c?.forwardToDraft && (
+                <DropdownMenuItem
+                  disabled={
+                    !channelHealth?.allowSends || (t.isGroup && !channelHealth.allowGroupSends)
+                  }
+                  onClick={() => (onOpenForwardDraft ? onOpenForwardDraft() : act("forward_draft"))}
+                >
+                  <Forward />
+                  Forward draft
+                </DropdownMenuItem>
+              )}
+              {c?.trash && (
+                <DropdownMenuItem variant="destructive" onClick={() => act("trash")}>
+                  <Trash2 />
+                  Trash
+                </DropdownMenuItem>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )}
       </div>
       {error && (
         <p role="alert" className="w-full text-sm [overflow-wrap:anywhere]">
