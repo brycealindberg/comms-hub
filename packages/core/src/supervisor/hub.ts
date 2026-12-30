@@ -210,6 +210,7 @@ export class CommsHub {
   private readonly profiles: VoiceProfile[];
   private readonly transcribing = new Set<string>();
   private readonly pendingTranscriptions = new Set<Promise<void>>();
+  private readonly pendingSends = new Set<Promise<SendMessageResponse>>();
   private readonly adapters = new Map<ChannelId, ChannelAdapter>();
   private readonly pollTimers = new Map<ChannelId, ReturnType<typeof setTimeout>>();
   private readonly realtimeStops: (() => void)[] = [];
@@ -408,6 +409,11 @@ export class CommsHub {
     } catch (err) {
       console.error(`comms-hub: realtime failed to start for ${channel}, polling continues:`, err);
     }
+  }
+
+  /** Waits until every send in progress has its result saved. A send that never answers keeps this waiting. */
+  async finishSends(): Promise<void> {
+    await Promise.allSettled(this.pendingSends);
   }
 
   async stop(): Promise<void> {
@@ -1580,6 +1586,16 @@ export class CommsHub {
   }
 
   async sendMessage(req: SendMessageRequest): Promise<SendMessageResponse> {
+    const sending = this.sendPreparedMessage(req);
+    this.pendingSends.add(sending);
+    try {
+      return await sending;
+    } finally {
+      this.pendingSends.delete(sending);
+    }
+  }
+
+  private async sendPreparedMessage(req: SendMessageRequest): Promise<SendMessageResponse> {
     if (!req || typeof req.draftId !== "string" || !req.draftId) {
       throw new HubError(400, "invalid_request", "draftId is required");
     }

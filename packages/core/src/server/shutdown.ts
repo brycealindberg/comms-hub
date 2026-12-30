@@ -1,7 +1,7 @@
 import type { CommsHub } from "../supervisor/hub.ts";
 import type { HubServerHandle } from "./http.ts";
 
-/** Lets requests in progress finish, then stops the hub. Returns false when that failed or took longer than `limitMs`. */
+/** Lets requests and sends in progress finish, then stops the hub. Returns false when that failed or took longer than `limitMs`. */
 export async function shutDown(
   servers: readonly HubServerHandle[],
   hub: CommsHub,
@@ -9,6 +9,8 @@ export async function shutDown(
 ): Promise<boolean> {
   const stop = async (): Promise<boolean> => {
     await Promise.all(servers.map((server) => server.close()));
+    // WARNING: A send goes on after its client disconnects, and its result must be saved before the store closes.
+    await hub.finishSends();
     await hub.stop();
     return true;
   };

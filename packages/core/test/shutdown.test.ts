@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { Agent, request, type IncomingMessage } from "node:http";
 import { connect } from "node:net";
 import test, { type TestContext } from "node:test";
+import type { AdapterSendResult } from "@comms-hub/contracts";
 import { createHubServer, createMemoryHub, shutDown } from "../src/index.ts";
+import { NOW, receive, setup } from "./contractorHelpers.ts";
 
 const BODY = JSON.stringify({ edgeId: "mac", channels: [], events: [] });
 
@@ -34,6 +37,7 @@ async function startServer(t: TestContext) {
     socket.on("error", () => undefined);
     t.after(() => socket.destroy());
     await accepted;
+    return socket;
   };
   return { hub, handle, post, startRequestWithPartOfItsBody, connectWithoutRequest };
 }
@@ -66,6 +70,41 @@ test("closing does not wait for a connection that never sent a request", async (
   const { handle, connectWithoutRequest } = await startServer(t);
   await connectWithoutRequest();
   assert.equal(await settledWithin(handle.close(), 2_000), true);
+});
+
+test("an event stream opened while closing does not hold the server open", async (t) => {
+  const { handle, startRequestWithPartOfItsBody, connectWithoutRequest } = await startServer(t);
+  const socket = await connectWithoutRequest();
+  const req = await startRequestWithPartOfItsBody();
+  const closed = handle.close();
+  const asked = once(handle.server, "request");
+  socket.write("GET /api/events HTTP/1.1\r\nHost: hub.example.test\r\n\r\n");
+  await asked;
+  req.end(BODY.slice(5));
+  assert.equal(await settledWithin(closed, 2_000), true);
+});
+
+test("shutDown saves the result of a send in progress first", async (t) => {
+  let start = () => {};
+  const started = new Promise<void>((resolve) => { start = resolve; });
+  let deliver = (_result: AdapterSendResult) => {};
+  const delivered = new Promise<AdapterSendResult>((resolve) => { deliver = resolve; });
+  const { hub } = await setup(t, {
+    onSend: () => {
+      start();
+      return delivered;
+    },
+  });
+  const { threadId, messageId } = receive(hub, "ana", { text: "Are we on for Friday?" });
+  const { draftId, textHash } = await hub.prepareMessage({ threadId, text: "Yes, Friday works", sinceMessageId: messageId });
+  const sending = hub.sendMessage({ draftId, textHash, clientRequestId: randomUUID() });
+  await started;
+  const stopped = shutDown([], hub, 2_000);
+  assert.equal(await settledWithin(stopped, 50), false, "stopped before the send had a result");
+
+  deliver({ outcome: "sent", externalMessageId: "sent-1", ts: NOW });
+  assert.equal((await sending).outbox.state, "sent");
+  assert.equal(await stopped, true);
 });
 
 test("shutDown reports whether everything stopped in time", async (t) => {
