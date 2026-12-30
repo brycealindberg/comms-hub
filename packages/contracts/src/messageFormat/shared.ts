@@ -808,23 +808,27 @@ const BARE_HOST_ENDINGS_WITH_PATH = new Set(
   "net app me us be to in it is im ly gl gg gy cc tv so sh link info page site shop store online xyz tech cloud de fr es nl ie".split(" "),
 );
 
+const MAX_HOST_LENGTH = 253;
+
 /** End of a web address written without `https://` or `www.`, such as `shop.example.com/a`, or -1. */
 function scanBareUrlEnd(text: string, i: number): number {
   let end = i;
   let labelStart = i;
   while (isDomainChar(text[end]) || (text[end] === "." && end > labelStart && isDomainChar(text[end + 1]))) {
+    if (end - i >= MAX_HOST_LENGTH) return -1;
     if (text[end] === ".") labelStart = end + 1;
     end += 1;
   }
   if (labelStart === i) return -1;
   const ending = text.slice(labelStart, end).toLowerCase();
-  const next = text[end];
+  const port = /^:\d{1,5}(?![\w:])/.exec(text.slice(end, end + 7))?.[0] ?? "";
+  const next = text[end + port.length];
   const isCommon = BARE_HOST_ENDINGS.has(ending);
-  if (next === "/" || next === "?" || (next === ":" && /\d/.test(text[end + 1] ?? ""))) {
+  if (next === "/" || next === "?" || port) {
     return isCommon || BARE_HOST_ENDINGS_WITH_PATH.has(ending) ? scanUrlEnd(text, end) : -1;
   }
-  const isWholeWord = !isWordChar(next) && next !== "@" && !(next === "_" && isWordChar(text[end + 1]));
-  return isCommon && isWholeWord ? end : -1;
+  const joinsNextWord = isWordChar(next) || next === "@" || ((next === "_" || next === ":") && isWordChar(text[end + 1]));
+  return isCommon && !joinsNextWord ? end : -1;
 }
 
 function isUrlBoundary(prev: string | undefined): boolean {
@@ -1003,8 +1007,10 @@ function scanFreeText(
           out.push({ node: makeLinkNode(href, undefined, raw) });
           i += raw.length;
           textStart = i;
-          continue;
+        } else {
+          i = bareEnd;
         }
+        continue;
       }
     }
     if (opts.slackEmoji && ch === ":") {

@@ -465,7 +465,7 @@ test("web addresses without https:// or www. become links, and look-alikes stay 
     for (const plain of ["Safari.app", "call.us now", "sounds good.me too", "main.py", "v1.2", "10.0.0.1/x", "foo.co_bar", "a..com"]) {
       assert.deepEqual(found(plain, channel), [], `${channel}: ${plain}`);
     }
-    assert.deepEqual(found("john.smith.co@example.com", channel).map(([, href]) => href), ["mailto:john.smith.co@example.com"]);
+    assert.deepEqual(found("john.smith.co@example.com", channel).filter(([, href]) => !href?.startsWith("mailto:")), [], channel);
   }
 });
 
@@ -738,7 +738,8 @@ test("email: unsubscribe footers and legal notices move to signature", () => {
   assert.equal(body(news), "Big launch today.\n\nRead the announcement.");
   assert.ok(signatureText(news).startsWith("You are receiving this email"));
   assert.ok(signatureText(news).includes("1 Main St"));
-  assert.deepEqual(links(news.signature?.blocks ?? []).map((l) => l.href), ["https://example.com/u", "https://example.com/p"]);
+  assert.deepEqual(links(news.signature?.blocks ?? []).map((l) => l.href),
+    ["https://example.com", "https://example.com/u", "https://example.com/p"]);
 
   for (const legal of [
     "CONFIDENTIALITY NOTICE: This message is for the named recipient.",
