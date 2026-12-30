@@ -4,6 +4,7 @@ import { isIP } from "node:net";
 import type {
   AdapterDisplayMeta, AdapterHealth, AdapterManifest, AttachmentDownloadResult, BackfillOptions, ChannelId, AdapterSendRequest,
   AdapterReactionResult, AdapterSendResult, ChannelAdapter, CommsAttachment, CommsMessage, CommsReaction, FullReadEnvelope, HistoryOptions, InboundEvent, InboundThreadUpsert,
+  PendingDelivery,
 } from "@comms-hub/contracts";
 import { MSGSCHEMA_VERSION, stripReplyFallback } from "@comms-hub/contracts";
 import { createHealthSnapshot } from "./helpers.ts";
@@ -721,6 +722,10 @@ export class MatrixAdapter implements ChannelAdapter {
     };
   }
 
+  private isBridgeStatus(e: MatrixEvent): boolean {
+    return e.type === "com.beeper.message_send_status" && !!this.options.bot && e.sender === this.options.bot;
+  }
+
   private *events(id: string, room: Portal, events: MatrixEvent[]): Iterable<InboundEvent> {
     const thread = this.describe(id, room);
     const common = { channel: this.manifest.id, accountId: thread.accountId };
@@ -730,6 +735,9 @@ export class MatrixAdapter implements ChannelAdapter {
         yield { kind: "message.deleted", ...common, externalThreadId: id, externalMessageId: e.redacts };
       }
       const relation = e.content["m.relates_to"];
+      if (relation?.event_id && this.isBridgeStatus(e) && e.content.status === "SUCCESS") {
+        yield { kind: "message.delivered", ...common, externalThreadId: id, externalMessageId: relation.event_id };
+      }
       if (relation?.event_id && e.sender !== this.options.bot) {
         const target = { ...common, externalThreadId: id, externalMessageId: relation.event_id };
         const edited = e.type === "m.room.message" && relation.rel_type === "m.replace" && e.content["m.new_content"]?.body;
@@ -914,7 +922,7 @@ export class MatrixAdapter implements ChannelAdapter {
   private async runBridgeCommand(body: string): Promise<{ reply: Content } | { error: string }> {
     const { managementRoom, bot } = this.options;
     const command = await this.putMessage(managementRoom, crypto.randomUUID(), { msgtype: "m.text", body });
-    const isEndOf = (e: MatrixEvent, id: string) => e.type === "com.beeper.message_send_status" && e.sender === bot &&
+    const isEndOf = (e: MatrixEvent, id: string) => this.isBridgeStatus(e) &&
       e.content["m.relates_to"]?.event_id === id && /^(SUCCESS|FAIL)/.test(e.content.status ?? "");
     for (const delay of [0, 250, 500, ...Array<number>(15).fill(1000)]) {
       if (delay) await new Promise(resolve => setTimeout(resolve, delay));
@@ -975,6 +983,7 @@ export class MatrixAdapter implements ChannelAdapter {
     this.sending = true;
     let attempted = false;
     let recipientIds: string[] = [];
+    let pendingDelivery: PendingDelivery | undefined;
     let failure = "Attachment could not be read";
     try {
       const media = await loadMedia(req);
@@ -1001,23 +1010,25 @@ export class MatrixAdapter implements ChannelAdapter {
         eventId = await this.putMessage(id, req.clientRequestId + (i ? ":" + i : ""), content);
         pending.add(eventId);
       }
+      const receipt = { externalMessageId: eventId, ...(newNumber && { externalThreadId: id, recipientIds }) };
+      pendingDelivery = { ...receipt, unconfirmedIds: [...pending] };
       const seconds = media.length ? 30 : 10;
       for (const delay of [0, 250, 500, ...Array<number>(seconds).fill(1000)]) {
         if (delay) await new Promise(resolve => setTimeout(resolve, delay));
         const { chunk } = await this.messages(id, 30);
         let failed: MatrixEvent | undefined;
         for (const sent of pending) {
-          const status = chunk.find(e => e.type === "com.beeper.message_send_status" &&
-            e.sender === this.options.bot && e.content["m.relates_to"]?.event_id === sent);
+          const status = chunk.find(e => this.isBridgeStatus(e) && e.content["m.relates_to"]?.event_id === sent);
           if (status?.content.status === "SUCCESS") pending.delete(sent);
           else if (status?.content.status?.startsWith("FAIL")) failed = status;
         }
+        pendingDelivery = { ...receipt, unconfirmedIds: [...pending] };
         if (failed) {
           this.checkRestriction(JSON.stringify(failed.content));
           break;
         }
         if (!pending.size) {
-          return { outcome: "sent", externalMessageId: eventId, ...(newNumber && { externalThreadId: id, recipientIds }) };
+          return { outcome: "sent", ...receipt };
         }
       }
     } catch {
@@ -1025,6 +1036,6 @@ export class MatrixAdapter implements ChannelAdapter {
     } finally {
       this.sending = false;
     }
-    return { outcome: "uncertain", error: "Bridge did not confirm delivery" };
+    return { outcome: "uncertain", error: "Bridge did not confirm delivery", ...(pendingDelivery && { pendingDelivery }) };
   }
 }

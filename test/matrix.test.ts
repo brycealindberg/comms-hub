@@ -85,7 +85,7 @@ test("Matrix WhatsApp isolates portals, loads actual history, carries unread cou
   const { opts, calls } = fixture("whatsapp");
   const adapter = new WhatsAppMatrixAdapter(opts);
   const events = await collect(adapter.syncSince(null));
-  assert.equal(events.length, 1);
+  assert.deepEqual(events.map(e => e.kind), ["message.upserted", "message.delivered"]);
   const first = events[0]!;
   assert.equal(first.kind, "message.upserted");
   assert.equal(first.thread.title, "Ada");
@@ -104,7 +104,7 @@ test("Matrix WhatsApp isolates portals, loads actual history, carries unread cou
 test("Instagram only reads its own portals without typing, receipts or login writes, and reports empty bridges", async () => {
   const { opts, calls, state } = fixture("instagram");
   const adapter = new InstagramAdapter(opts);
-  assert.equal((await collect(adapter.syncSince(null))).length, 1);
+  assert.deepEqual((await collect(adapter.syncSince(null))).map(e => e.kind), ["message.upserted", "message.delivered"]);
   await adapter.fetchThreadHistory(portal);
   assert.ok(calls.every(path => path.startsWith("GET ") && !/receipt|typing|read_markers/.test(path)));
   state.empty = true;

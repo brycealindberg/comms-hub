@@ -156,6 +156,15 @@ export type InboundEvent =
       readonly cursor?: string | null;
     }
   | {
+      /** The channel confirmed that it delivered a message sent from here. A copy of the message in the chat is no such proof. */
+      readonly kind: "message.delivered";
+      readonly channel: ChannelId;
+      readonly accountId: string;
+      readonly externalThreadId: string;
+      readonly externalMessageId: string;
+      readonly cursor?: string | null;
+    }
+  | {
       readonly kind: "thread.read";
       readonly channel: ChannelId;
       readonly accountId: string;
@@ -232,6 +241,12 @@ export interface AdapterSendRequest {
   readonly voiceNote?: boolean;
 }
 
+/** What an uncertain send becomes once a `message.delivered` event has come for every id in `unconfirmedIds`. */
+export interface PendingDelivery extends Pick<AdapterSendResult, "externalThreadId" | "recipientIds"> {
+  readonly unconfirmedIds: readonly string[];
+  readonly externalMessageId: string;
+}
+
 export interface AdapterSendResult {
   readonly outcome: "sent" | "uncertain" | "failed_before_send";
   readonly externalMessageId?: string | null;
@@ -244,6 +259,11 @@ export interface AdapterSendResult {
   readonly recipientIds?: readonly string[];
   readonly ts?: number;
   readonly error?: string | null;
+  /**
+   * Only with `uncertain`, and only when every part of the message has an id. The hub keeps it to itself, because clients
+   * take a message id on a send as proof that it was sent.
+   */
+  readonly pendingDelivery?: PendingDelivery;
 }
 
 export interface AttachmentDownloadResult {
