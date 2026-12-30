@@ -503,7 +503,7 @@ test("Slack messages never show an account, channel or file id", async (t) => {
     "See https://acme.slack.com, this one (https://acme.slack.com) and https://acme.slack.com.");
   assert.equal(await read(`<${file}|the plan> and https://example.test/archives/plan`),
     "the plan (https://files.slack.com) and https://example.test/archives/plan");
-  assert.equal(await read(`Typed: ${ids}. Next line`), "Typed: acme.slack.com. Next line");
+  assert.equal(await read(`Typed: ${ids}. Next line`), "Typed: https://acme.slack.com. Next line");
   for (const host of ["acme.slack.com:443", "acme.slack.com."]) {
     assert.doesNotMatch(await read(`Typed: https://${ids.replace("acme.slack.com", host)} here`), /C0123ABCD|p17/, host);
     assert.doesNotMatch(await read(`Typed: https://${host}%2Farchives%2FC0123ABCD here`), /C0123ABCD/, host);
