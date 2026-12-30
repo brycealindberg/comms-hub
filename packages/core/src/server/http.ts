@@ -201,6 +201,16 @@ export function serverHandle(
   defaults: { readonly port: number; readonly host: string },
   beforeClose?: () => void,
 ): HubServerHandle {
+  let answering = 0;
+  server.on("request", (req, res) => {
+    answering += 1;
+    res.once("close", () => {
+      answering -= 1;
+      if (server.listening) return;
+      req.socket.destroySoon();
+      if (answering === 0) server.closeAllConnections();
+    });
+  });
   return {
     server,
     listen(port = defaults.port, host = defaults.host) {
@@ -231,6 +241,8 @@ export function serverHandle(
           if (err) reject(err);
           else resolve();
         });
+        // WARNING: Node waits for every open connection, also one that a client keeps reusing or never sent a request on.
+        if (answering === 0) server.closeAllConnections();
       });
     },
   };
