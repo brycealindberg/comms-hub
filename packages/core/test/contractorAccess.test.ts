@@ -343,7 +343,8 @@ test("responses hold exactly the allowed fields and none of the owner's private 
     assert.ok(!/1555010007/.test(JSON.stringify(body)), JSON.stringify(body));
   }
   assert.deepEqual(me.body, {
-    id: "sam", name: "Sam Example", ownerName: "Olive", canSend: false, mcpUrl: `${PUBLIC_URL}/mcp`, pageVersion: me.body.pageVersion,
+    id: "sam", name: "Sam Example", ownerName: "Olive", canSend: false, aiCanSend: false, mcpUrl: `${PUBLIC_URL}/mcp`,
+    pageVersion: me.body.pageVersion,
   });
   const { decision } = threads.body.threads[0];
   assert.deepEqual(Object.keys(decision), ["action", "priority"]);

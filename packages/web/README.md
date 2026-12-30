@@ -24,7 +24,7 @@ npm run preview
 
 A contractor gets the same app with only the conversations that were shared with them (see [ADR 0003](../../docs/adr/0003-contractor-workspace.md)). A person who may [send without approval](../../docs/adr/0004-contractor-direct-send.md) gets a Send button. It is a second Vite entry, `contractor.html`, built from the same components.
 
-- **Try it:** `http://localhost:5173/contractor.html?demo=1` on the dev server. Add `&send=1` for a person who can send. The demo is in `src/contractor/demo.ts` and is not part of a build.
+- **Try it:** `http://localhost:5173/contractor.html?demo=1` on the dev server. Add `&send=1` for a person who can send, and `&ai=1` for one whose AI tools can send too. The demo is in `src/contractor/demo.ts` and is not part of a build.
 - **Build:** `npm run build:contractor` writes `dist-contractor/` with an `index.html`. The hub serves that folder on the contractor listener, and the Docker image builds it.
 - **Data:** `client.ts` calls the contractor's API and `adapt.ts` turns its answers into the types the shared components take. There is no event stream: lists load every 10 seconds, the open conversation every 5, and nothing while the tab is hidden.
 - **Content security policy:** no inline scripts, no `<style>` elements and no other origins. Styles that Base UI would add in a `<style>` element are in `contractor.css`.

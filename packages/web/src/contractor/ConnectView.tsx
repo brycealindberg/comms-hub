@@ -145,7 +145,7 @@ function toolGuides(url: string): readonly { id: string; name: string; steps: Re
   ];
 }
 
-function Connected({ url, me: { ownerName, canSend } }: { url: string; me: ContractorMe }) {
+function Connected({ url, me: { ownerName, canSend, aiCanSend } }: { url: string; me: ContractorMe }) {
   const addressId = useId();
   const guides = toolGuides(url);
   return (
@@ -154,8 +154,10 @@ function Connected({ url, me: { ownerName, canSend } }: { url: string; me: Contr
         <CardHeader>
           <CardTitle>Your address</CardTitle>
           <CardDescription>
-            Your AI tool can read and search the conversations you see here, and save drafts. It cannot send anything:{" "}
-            {canSend ? "each draft waits under Drafts until you send it." : `${ownerName} still approves every draft.`}
+            Your AI tool can read and search the conversations you see here, and save drafts.{" "}
+            {aiCanSend
+              ? `It can also send a reply as ${ownerName} when you tell it to. If a reply needs a check, such as a price, it waits under Drafts for you.`
+              : `It cannot send anything: ${canSend ? "each draft waits under Drafts until you send it." : `${ownerName} still approves every draft.`}`}
           </CardDescription>
         </CardHeader>
         <CardContent>

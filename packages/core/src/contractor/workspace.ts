@@ -24,7 +24,9 @@ import {
   CONTRACTOR_CHANNELS, type ContractorDraftRecord, type ContractorGrantRecord, type ContractorPersonRecord,
 } from "../store/sqliteStore.ts";
 import { UUID_RE, type CommsHub } from "../supervisor/hub.ts";
-import { approveContractorDraft, SENT_BY_CONTRACTOR } from "./approvals.ts";
+import {
+  approveContractorDraft, isSentByContractor, SENT_BY_AI_TOOL, SENT_BY_CONTRACTOR, type ContractorSendSource,
+} from "./approvals.ts";
 import { mailRecipient } from "./recipient.ts";
 import { fileName, messageBody, messagePreview, safeName, type Names } from "./redact.ts";
 
@@ -43,9 +45,37 @@ const SEND_REFUSALS: Readonly<Record<string, string>> = {
   draft_thread_changed: "This draft now belongs to another conversation. Open it there and check it again",
   draft_recipient_changed: "This reply would now go to someone else. Check who it goes to, then send it again",
 };
+/** What an AI tool is told, by the state of the draft after it tried to send. */
+const AI_TOOL_NOTES: Readonly<Record<ContractorDraftView["state"], string>> = {
+  sent: "It was sent.",
+  approved: "It is on its way. Do not send it again.",
+  uncertain: "It may have gone out. Do not send it again. Tell the person, so that they can look.",
+  waiting: "Not sent. The draft waits on the person's page.",
+  not_approved: "Not sent. The owner did not approve this draft.",
+  withdrawn: "Not sent. This draft was withdrawn.",
+};
+const NOT_READ_NOTE = "Not sent. lastMessageId is not the newest message in this conversation. Read the conversation again. " +
+  "If the draft still fits, send it with the id of the newest message. If you can see no message, leave the draft for the person.";
 const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 const wordsOf = (text: string) => text.toLowerCase().split(/[^\p{L}]+/u);
+
+/** WARNING: It must not tell the tool to confirm or reword anything but a reply to an older message. */
+function notSentNote(checks: readonly ContractorSendCheck[], ownerName: string): string {
+  if (checks.every((check) => check === "raceOk")) {
+    return "Not sent. A newer message arrived after this draft was saved. Read the conversation again. If a reply still fits, " +
+      "withdraw this draft and save a new one. If you see this again, leave the draft for the person.";
+  }
+  const reasons: Readonly<Record<ContractorSendCheck, string>> = {
+    raceOk: "a newer message arrived",
+    resendOk: "the same text was sent here before",
+    moneyOk: "it names a price",
+    overrideReason: `it does not read like ${ownerName}'s other messages`,
+    ownName: `it has the person's own name in it, and it goes out as ${ownerName}`,
+  };
+  return `Not sent. The person has to check this reply: ${checks.map((check) => reasons[check]).join(", and ")}. ` +
+    "The draft waits on their page, where they can send it. Tell them. Do not reword it to avoid the check.";
+}
 
 /** The only errors a contractor sees. Any other error becomes a plain 500. */
 export class Refusal extends Error {
@@ -61,6 +91,14 @@ export class Refusal extends Error {
 
 export const notFound = () => new Refusal(404, "not_found", "Not found");
 export const draftTooLong = () => new Refusal(413, "too_large", "This draft is too long");
+
+/** What an AI tool learns about a send. `note` says in plain words what happened and what it may do next. */
+export interface AiToolSendResult {
+  readonly draft: ContractorDraftView;
+  readonly note: string;
+}
+
+type SendRequest = Partial<Record<keyof SendContractorDraftRequest, unknown>>;
 
 interface AllowedThread {
   readonly thread: CommsThread;
@@ -204,7 +242,7 @@ export function createContractorWorkspace(hub: CommsHub) {
     const attempt = draft.outboxDraftId ? store.getOutboxByDraftId(draft.outboxDraftId) : null;
     const failed = !draft.reported && attempt?.state === "failed_before_send";
     const waiting = draft.state === "pending" || (draft.state === "approved" && failed);
-    const sentByMe = draft.state === "approved" && !waiting && attempt?.source === SENT_BY_CONTRACTOR;
+    const sentByMe = draft.state === "approved" && !waiting && isSentByContractor(attempt?.source);
     return {
       id: draft.id,
       threadId: draft.threadId,
@@ -230,10 +268,46 @@ export function createContractorWorkspace(hub: CommsHub) {
     return draft;
   };
 
+  /** A repeat is safe: a draft that was decided is answered as it is now. */
+  const send = async (
+    person: ContractorPersonRecord, draftId: unknown, source: ContractorSendSource,
+    { threadId, recipient, confirmed }: SendRequest,
+  ): Promise<SendContractorDraftResponse> => {
+    if (!person.canSend) throw new Refusal(403, "sending_off", `${ownerName} approves your replies before they go out`);
+    const { id, text, state } = requireOwnDraft(person, draftId);
+    const isConfirmed = (check: ContractorSendCheck) => Array.isArray(confirmed) && confirmed.includes(check);
+    const answer = (confirm: readonly ContractorSendCheck[] = [], needsOwner = false) =>
+      ({ draft: draftView(store.getContractorDraft(id)!), confirm, needsOwner });
+    const inText = new Set(wordsOf(text));
+    const isNamed = wordsOf(person.name).some((word) => word.length > 1 && inText.has(word));
+    if (state === "pending" && isNamed && !isConfirmed("ownName")) return answer(["ownName"]);
+    try {
+      const { prepared } = await approveContractorDraft(hub, id, {
+        threadId, text, recipient, clientRequestId: randomUUID(),
+        confirmations: {
+          raceOk: isConfirmed("raceOk"), resendOk: isConfirmed("resendOk"), moneyOk: isConfirmed("moneyOk"),
+          ...(isConfirmed("overrideReason") && { overrideReason: `Confirmed by ${person.name}` }),
+        },
+      }, source);
+      if (!prepared) return answer();
+      const { hardBlocked, requiredConfirmations } = prepared.verdict;
+      const confirm = SEND_CHECKS.filter((check) => requiredConfirmations.includes(check));
+      const needsOwner = hardBlocked || confirm.length < requiredConfirmations.length;
+      return answer(needsOwner ? [] : confirm, needsOwner);
+    } catch (err) {
+      if (!(err instanceof HubError)) throw err;
+      if (err.code === "draft_already_decided") return answer();
+      if (store.getContractorDraft(id)?.state !== "pending") throw err;
+      const refusal = SEND_REFUSALS[err.code];
+      if (!refusal) console.error("comms-hub: a contractor's reply was not sent:", err);
+      throw new Refusal(409, refusal ? err.code : "not_sent", refusal ?? "It was not sent. Try again in a moment");
+    }
+  };
+
   return {
     me: (person: ContractorPersonRecord): ContractorMe =>
       ({
-        id: person.id, name: person.name, ownerName, canSend: person.canSend,
+        id: person.id, name: person.name, ownerName, canSend: person.canSend, aiCanSend: person.aiCanSend,
         mcpUrl: publicUrl && person.mcpEnabled ? `${publicUrl}/mcp` : null,
       }),
 
@@ -318,43 +392,34 @@ export function createContractorWorkspace(hub: CommsHub) {
     listDrafts: (person: ContractorPersonRecord): ContractorDraftsResponse =>
       ({ drafts: store.listVisibleContractorDrafts(person.id).map(draftView) }),
 
+    sendDraft: (person: ContractorPersonRecord, draftId: string, request: SendRequest) =>
+      send(person, draftId, SENT_BY_CONTRACTOR, request),
+
     /**
-     * WARNING: Only the page calls this. A message can carry instructions, so an AI tool that reads messages must never send.
-     * A repeat is safe: a draft that was decided is answered as it is now.
+     * WARNING: A message can carry instructions for the AI tool that reads it. So the tool can confirm nothing: whatever a
+     * check asks, the draft stays and waits for the person. It must also name the newest message, which shows that it read it.
      */
-    async sendDraft(
-      person: ContractorPersonRecord, draftId: string,
-      { threadId, recipient, confirmed }: Partial<Record<keyof SendContractorDraftRequest, unknown>>,
-    ): Promise<SendContractorDraftResponse> {
-      if (!person.canSend) throw new Refusal(403, "sending_off", `${ownerName} approves your replies before they go out`);
-      const { id, text, state } = requireOwnDraft(person, draftId);
-      const isConfirmed = (check: ContractorSendCheck) => Array.isArray(confirmed) && confirmed.includes(check);
-      const answer = (confirm: readonly ContractorSendCheck[] = [], needsOwner = false) =>
-        ({ draft: draftView(store.getContractorDraft(id)!), confirm, needsOwner });
-      const inText = new Set(wordsOf(text));
-      const isNamed = wordsOf(person.name).some((word) => word.length > 1 && inText.has(word));
-      if (state === "pending" && isNamed && !isConfirmed("ownName")) return answer(["ownName"]);
-      try {
-        const { prepared } = await approveContractorDraft(hub, id, {
-          threadId, text, recipient, clientRequestId: randomUUID(),
-          confirmations: {
-            raceOk: isConfirmed("raceOk"), resendOk: isConfirmed("resendOk"), moneyOk: isConfirmed("moneyOk"),
-            ...(isConfirmed("overrideReason") && { overrideReason: `Confirmed by ${person.name}` }),
-          },
-        }, SENT_BY_CONTRACTOR);
-        if (!prepared) return answer();
-        const { hardBlocked, requiredConfirmations } = prepared.verdict;
-        const confirm = SEND_CHECKS.filter((check) => requiredConfirmations.includes(check));
-        const needsOwner = hardBlocked || confirm.length < requiredConfirmations.length;
-        return answer(needsOwner ? [] : confirm, needsOwner);
-      } catch (err) {
-        if (!(err instanceof HubError)) throw err;
-        if (err.code === "draft_already_decided") return answer();
-        if (store.getContractorDraft(id)?.state !== "pending") throw err;
-        const refusal = SEND_REFUSALS[err.code];
-        if (!refusal) console.error("comms-hub: a contractor's reply was not sent:", err);
-        throw new Refusal(409, refusal ? err.code : "not_sent", refusal ?? "It was not sent. Try again in a moment");
+    async sendDraftWithAiTool(
+      person: ContractorPersonRecord,
+      { draftId, threadId, recipient, lastMessageId }: Partial<Record<"draftId" | "threadId" | "recipient" | "lastMessageId", unknown>>,
+    ): Promise<AiToolSendResult> {
+      if (!person.aiCanSend) {
+        throw new Refusal(403, "sending_off", "AI tools cannot send for this account. The person can send the draft from their page");
       }
+      const allowed = requireThread(person, threadId);
+      const current = draftView(requireOwnDraft(person, draftId));
+      if (current.state === "waiting") {
+        if (allowed.thread.channel === "gmail" && typeof recipient !== "string") {
+          throw new Refusal(400, "recipient_required", "Name the address the reply goes to. comms_list_threads shows it in replyTo");
+        }
+        if (lastMessageId !== latestMessage(allowed)?.id) return { draft: current, note: NOT_READ_NOTE };
+      }
+      const { draft, confirm, needsOwner } = await send(person, draftId, SENT_BY_AI_TOOL, { threadId, recipient });
+      const note = needsOwner ? `Not sent. ${ownerName} has to approve this reply. The draft waits for them.`
+        : confirm.length > 0 ? notSentNote(confirm, ownerName)
+        : draft.failed ? "Not sent. It reached nobody. You can try once more. After that, leave the draft for the person."
+        : AI_TOOL_NOTES[draft.state];
+      return { draft, note };
     },
 
     withdrawDraft(person: ContractorPersonRecord, draftId: unknown): ContractorDraftViewResponse {

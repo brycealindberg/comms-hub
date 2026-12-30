@@ -1,10 +1,17 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { request as httpRequest } from "node:http";
 import test, { type TestContext } from "node:test";
 import { createContractorServer } from "../src/index.ts";
 import { KIM, NOW, SAM, builtPage, fetchImpl, person, receive, receiveMail, setup, snapshot } from "./contractorHelpers.ts";
 
 type Options = Parameters<typeof setup>[1];
+type Rpc = Awaited<ReturnType<typeof setup>>["rpc"];
+const DRAFT_TOOLS = [
+  "comms_list_threads", "comms_read_thread", "comms_search", "comms_save_draft", "comms_list_drafts", "comms_withdraw_draft",
+];
+const toolNames = async (rpc: Rpc): Promise<string[]> =>
+  (await rpc("tools/list")).body.result.tools.map(({ name }: { name: string }) => name);
 const WHOLE = new Date(0).toISOString();
 
 /** One conversation, one draft that Sam saved in it, and Sam may send. */
@@ -130,16 +137,152 @@ test("a name with a hyphen or an apostrophe is found too, and a reply that went 
 });
 
 test("turning it on sends no draft that waits, and gives AI tools no way to send", async (t) => {
-  const { client, rpc, callTool, sent, mine, threadId } = await withSender(t);
+  const { client, rpc, sent, mine, callTool, draftId, threadId } = await withSender(t);
   await client.updateContractor("sam", { canSend: false });
   await client.updateContractor("sam", { canSend: true });
   assert.deepEqual([(await mine()).state, sent], ["waiting", []]);
-  const { tools } = (await rpc("tools/list")).body.result;
-  assert.deepEqual(tools.map(({ name }: { name: string }) => name), [
-    "comms_list_threads", "comms_read_thread", "comms_search", "comms_save_draft", "comms_list_drafts", "comms_withdraw_draft",
-  ]);
+  assert.deepEqual(await toolNames(rpc), DRAFT_TOOLS);
+  const call = (await rpc("tools/call", { name: "comms_send_draft", arguments: { draftId, threadId, lastMessageId: "" } })).body;
+  assert.deepEqual([call.error?.code, sent], [-32602, []]);
   const saved = await callTool("comms_save_draft", { threadId, text: "Yes, today", clientRequestId: randomUUID() });
   assert.deepEqual([saved.value.draft.state, sent], ["waiting", []]);
+});
+
+/** Sam's AI tools may send too. `sendWithTool` first reads the conversation, as a tool has to. */
+async function withAiSender(t: TestContext, options: Parameters<typeof withSender>[1] = {}) {
+  const context = await withSender(t, options);
+  const { client, callTool, threadId, draftId } = context;
+  await client.updateContractor("sam", { aiCanSend: true });
+  const newestId = async (): Promise<string> =>
+    (await callTool("comms_read_thread", { threadId })).value.messages.at(-1).id;
+  const sendWithTool = async (more: object = {}) =>
+    callTool("comms_send_draft", { draftId, threadId, lastMessageId: await newestId(), ...more });
+  return { ...context, newestId, sendWithTool };
+}
+
+test("an AI tool that may send sends a saved draft once, and the owner sees that the tool did it", async (t) => {
+  const { hub, client, rpc, sent, get, callTool, threadId, newestId, sendWithTool, send } = await withAiSender(t);
+  assert.deepEqual([(await get("/api/me")).body.aiCanSend, await toolNames(rpc)], [true, [...DRAFT_TOOLS, "comms_send_draft"]]);
+  const text = "Yes, today";
+  const saved = await callTool("comms_save_draft", { threadId, text, clientRequestId: randomUUID() });
+  const { id } = saved.value.draft;
+  assert.deepEqual([saved.value.draft.state, sent], ["waiting", []], "saving does not send");
+
+  const call = { draftId: id, lastMessageId: await newestId() };
+  const answers = await Promise.all([sendWithTool(call), sendWithTool(call), sendWithTool(call)]);
+  assert.deepEqual([answers.map(({ isError }) => isError), sent.map((req) => req.text)], [[false, false, false], [text]]);
+  const again = await sendWithTool(call);
+  assert.deepEqual([again.value.draft.state, again.value.draft.sentByMe, again.value.note, sent.length], ["sent", true, "It was sent.", 1]);
+
+  assert.equal((await send({ confirmed: ["raceOk"] })).body.draft.state, "sent", "the page still sends the other draft");
+  const { drafts } = await client.listContractorDrafts({ state: "approved" });
+  assert.deepEqual(drafts.map((draft) => [draft.id === id, draft.sentByContractor, draft.sentByAiTool]).sort(), [[false, true, false], [true, true, true]]);
+  assert.equal(hub.store.getOutboxByDraftId(hub.store.getContractorDraft(id)!.outboxDraftId!)!.source, "contractor-ai");
+});
+
+test("an AI tool can confirm nothing: what a check asks waits for the person, who can still send it", async (t) => {
+  const cases = [
+    ["The price is $500", "moneyOk", /names a price/], ["Best, Sam", "ownName", /own name/],
+    ["word ".repeat(200).trim(), "overrideReason", /other messages/],
+  ] as const;
+  for (const mode of ["enforce", "report"] as const) {
+    for (const [text, check, why] of cases) {
+      const { sendWithTool, send, sent, mine } = await withAiSender(t, { text, opts: { config: { policy: { mode } } } });
+      const { isError, value } = await sendWithTool();
+      assert.deepEqual([isError, value.draft.state, (await mine()).state, sent], [false, "waiting", "waiting", []], `${mode} ${check}`);
+      assert.match(value.note, why);
+      assert.match(value.note, /^Not sent\. The person has to check/);
+      const forced = await sendWithTool({ confirmed: [check] });
+      assert.deepEqual([forced.isError, forced.value.code, sent], [true, "invalid_arguments", []]);
+      assert.equal((await send({ confirmed: [check] })).body.draft.state, "sent");
+    }
+  }
+  const repeated = await withAiSender(t);
+  await repeated.sendWithTool();
+  const twin = await repeated.sendWithTool({ draftId: await repeated.write(repeated.text) });
+  assert.deepEqual([twin.value.draft.state, repeated.sent.length], ["waiting", 1]);
+  assert.match(twin.value.note, /same text/);
+});
+
+test("an AI tool sends nothing past a message it did not read, or one that came after the draft", async (t) => {
+  const { hub, newestId, sendWithTool, write, sent } = await withAiSender(t);
+  const old = await newestId();
+  receive(hub, "ana", { text: "Stop, do not send it", ts: NOW - 1 });
+  for (const lastMessageId of [old, "", undefined, null]) {
+    const { value } = await sendWithTool({ lastMessageId });
+    assert.deepEqual([value.draft.state, sent], ["waiting", []]);
+    assert.match(value.note, /lastMessageId is not the newest message/);
+  }
+  const late = await sendWithTool();
+  assert.deepEqual([late.value.draft.state, sent], ["waiting", []]);
+  assert.match(late.value.note, /arrived after this draft was saved/);
+  assert.equal((await sendWithTool({ draftId: await write("I have stopped") })).value.draft.state, "sent");
+  assert.deepEqual(sent.map(({ text }) => text), ["I have stopped"]);
+});
+
+test("an AI tool cannot send what the owner has to approve, and does not learn why", async (t) => {
+  const { hub, sendWithTool, sent } = await withAiSender(t);
+  receive(hub, "ana", { text: "Is the plan ready?", ts: NOW - 10, externalId: "again" }, { title: "Ana Lopez", handles: ["ana@example.test"] });
+  hub.store.upsertContact({
+    id: "ct_ana", displayName: "Private Ana", identities: [{ channel: "whatsapp", handle: "ana@example.test" }], vipHold: true,
+  });
+  const { value } = await sendWithTool({ draftId: undefined });
+  assert.equal(value.code, "not_found");
+  const held = await sendWithTool();
+  assert.deepEqual([held.value.draft.state, sent], ["waiting", []]);
+  assert.match(held.value.note, /^Not sent\. \w+ has to approve this reply\. The draft waits for them\.$/);
+});
+
+test("an AI tool sends an email only to the address it names, and nothing for another person or conversation", async (t) => {
+  const { hub, client, callTool, sendWithTool, threadId, draftId, newestId, sent } = await withAiSender(t, { mail: true });
+  const refusal = async (more: object) => {
+    const { isError, value } = await sendWithTool(more);
+    return [isError, value.code];
+  };
+  assert.deepEqual(await refusal({}), [true, "recipient_required"]);
+  assert.deepEqual(await refusal({ recipient: "ben@example.test" }), [true, "draft_recipient_changed"]);
+  assert.deepEqual(await refusal({ recipient: "ana@example.test", threadId: "th_other" }), [true, "not_found"]);
+  const { threadId: private_ } = receive(hub, "ben", { text: "Private" });
+  assert.deepEqual(await refusal({ recipient: "ana@example.test", threadId: private_ }), [true, "not_found"]);
+  await client.updateContractor("kim", { canSend: true });
+  await client.updateContractor("kim", { aiCanSend: true });
+  const call = { draftId, threadId, lastMessageId: await newestId(), recipient: "ana@example.test" };
+  assert.equal((await callTool("comms_send_draft", call, KIM)).value.code, "not_found", "the draft is Sam's");
+  assert.deepEqual(sent, []);
+  assert.equal((await sendWithTool({ recipient: "ana@example.test" })).value.draft.state, "sent");
+  assert.equal(sent.length, 1);
+});
+
+test("an AI tool whose right to send ends while its request is still on the way sends nothing", async (t) => {
+  const { hub, baseUrl, threadId, draftId, newestId, sent, mine } = await withAiSender(t);
+  const { hostname, port } = new URL(baseUrl);
+  const { store } = hub;
+  const sam = store.getContractorPerson("sam")!;
+  const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+    name: "comms_send_draft", arguments: { draftId, threadId, lastMessageId: await newestId() },
+  } });
+  const answer = await new Promise<string>((resolve, reject) => {
+    const req = httpRequest({
+      hostname, port, method: "POST", path: "/mcp", agent: false, headers: {
+        ...SAM, "content-type": "application/json", accept: "application/json, text/event-stream",
+        "content-length": Buffer.byteLength(body),
+      },
+    }, (res) => {
+      let text = "";
+      res.setEncoding("utf8").on("data", (part) => { text += part; }).on("end", () => resolve(text));
+    });
+    req.on("error", reject).flushHeaders();
+    const find = t.mock.method(store, "findContractorByEmail", (email: string) => {
+      find.mock.restore();
+      setImmediate(() => {
+        store.updateContractorPerson(sam, { ...sam, aiCanSend: false }, NOW);
+        req.end(body);
+      });
+      return store.findContractorByEmail(email);
+    });
+  });
+  assert.match(answer, /sending_off/);
+  assert.deepEqual([(await mine()).state, sent], ["waiting", []]);
 });
 
 test("a check that only the owner can answer keeps the draft waiting for them, and says nothing about it", async (t) => {

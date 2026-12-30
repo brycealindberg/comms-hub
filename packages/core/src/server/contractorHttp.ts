@@ -156,12 +156,14 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
 
     if (path === "/mcp") {
       requireMcp(person);
-      return sendMcpReply(res, await answerMcpRequest(createContractorMcpServer(workspace, person), {
+      let current = person;
+      return sendMcpReply(res, await answerMcpRequest(createContractorMcpServer(workspace, () => current), {
         method: req.method ?? "",
         headers: req.headers,
         readText: async () => {
           const text = await readBody(req);
-          requireMcp(await signedInStill(req, person));
+          current = await signedInStill(req, person);
+          requireMcp(current);
           return text;
         },
       }));

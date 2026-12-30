@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
-import { CommsHubApiError, CommsHubClient, type ContractorChange } from "@comms-hub/contracts";
+import { CommsHubApiError, CommsHubClient, type ContractorChange, type UpdateContractorRequest } from "@comms-hub/contracts";
 import { CommsHub, SqliteStore, validateConfig } from "../src/index.ts";
 import {
   AUDIENCE, FLOOR, KIM, NOW, PUBLIC_URL, SAM, TEAM, as, database, jwt, person, receive, setup, snapshot,
@@ -141,8 +141,8 @@ test("a change to a person or their list applies on the next request, on both li
   await client.updateContractorGrants(kim.id, { set: [{ threadId: ana, visibleFrom: 0 }] });
   const { person: sam } = await client.createContractor({ name: " Sam Example ", email: " SAM@Example.test " });
   assert.deepEqual(sam, {
-    id: sam.id, name: "Sam Example", email: "sam@example.test", enabled: true, mcpEnabled: true, canSend: false, createdAt: NOW,
-    lastSeenAt: null, grants: [],
+    id: sam.id, name: "Sam Example", email: "sam@example.test", enabled: true, mcpEnabled: true, canSend: false, aiCanSend: false,
+    createdAt: NOW, lastSeenAt: null, grants: [],
   });
   assert.deepEqual(await now(), [200, 404, 401]);
   await client.updateContractorGrants(sam.id, { set: [{ threadId: ana, visibleFrom: FLOOR }, { threadId: ben, visibleFrom: 0 }] });
@@ -207,6 +207,7 @@ test("a bad change is refused as a whole and stores nothing", async (t) => {
     [add, { ...eve, email: "Olive@Example.test" }], [add, { ...eve, email: " SAM@example.test" }, 409],
     [sam, { name: "" }], [sam, { name: "Samuel", email: "sam" }], [sam, { email: "olive@example.test" }],
     [sam, { name: "Samuel", email: "KIM@example.test" }, 409], [sam, { name: "Samuel", enabled: "no" }], [sam, { mcpEnabled: 0 }], [sam, { canSend: 1 }],
+    [sam, { canSend: true, aiCanSend: 1 }], [sam, { aiCanSend: true }], [sam, { canSend: true, mcpEnabled: false, aiCanSend: true }],
     ["PATCH /api/contractors/cp_none", { enabled: false }, 404], ["DELETE /api/contractors/cp_none", undefined, 404],
     ["PUT /api/contractors/cp_none/grants", { set: [good] }, 404],
     ...["th_none", mail, other, opened.threadId, 5, null].map((threadId) => [grants, { set: [good, { threadId, visibleFrom: 5 }] }] as const),
@@ -269,6 +270,22 @@ test("a start of now is the hub's own time, and a change made on an outdated lis
     refusedWith(409, "grant_changed"));
   await client.updateContractorGrants(id, { set: [{ threadId: ben, visibleFrom: 5, expected: NOW + 1000 }] });
   assert.deepEqual(await stored(), [{ threadId: ben, visibleFrom: 5 }]);
+});
+
+test("AI tools may send only while they are on and the person may send, and that does not come back on its own", async (t) => {
+  const { client } = await setup(t);
+  const { person: { id } } = await client.createContractor({ name: "Sam", email: "sam@example.test" });
+  const set = async (change: UpdateContractorRequest) => (await client.updateContractor(id, change)).person.aiCanSend;
+  assert.equal(await set({ canSend: true }), false, "it is a decision of its own");
+  assert.equal(await set({ aiCanSend: true }), true);
+  assert.equal(await set({ name: "Sam Example" }), true);
+  for (const off of [{ canSend: false }, { mcpEnabled: false }]) {
+    assert.equal(await set(off), false);
+    assert.equal(await set({ canSend: true, mcpEnabled: true }), false, JSON.stringify(off));
+    assert.equal(await set({ aiCanSend: true }), true);
+  }
+  const { changes } = await client.listContractors();
+  assert.deepEqual(kinds(changes).slice(0, 5), ["ai_send_on", "mcp_on", "ai_send_off", "mcp_off", "ai_send_on"]);
 });
 
 test("the history says who, what and when, with the names of that time", async (t) => {

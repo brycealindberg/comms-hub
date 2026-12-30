@@ -219,6 +219,8 @@ export interface ContractorDraft {
   readonly sentText: string | null;
   /** The contractor sent it without the owner's approval. */
   readonly sentByContractor: boolean;
+  /** The contractor's AI tool sent it. Then `sentByContractor` is true too. */
+  readonly sentByAiTool: boolean;
   /**
    * Who a pending email reply goes to right now. A newer email can change it. Null on other channels, after the decision,
    * and while the conversation has nobody to answer.

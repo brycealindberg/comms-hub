@@ -163,9 +163,19 @@ Every normal send check still runs. The person can confirm a newer message, a re
 
 You find what they sent under **Sent without approval** on their page in **People & access**, and in the conversation. Their AI app can still only save drafts. See [ADR 0004](adr/0004-contractor-direct-send.md).
 
+### Let a contractor's AI app send
+
+Turn on **AI tools can send** for the person, or set `aiCanSend` with `PATCH /api/contractors/{personId}`. It needs **AI tools (MCP)** and **Send without approval**, and turning either of them off turns this off too. The person then connects their AI app again, because most apps read the list of tools only when they connect.
+
+The app gets one more tool, `comms_send_draft`, which sends a saved draft at once, as you. It cannot confirm anything: if a check asks about a price, a repeated text, the writing style, the person's name or a newer message, the reply waits on the person's page. What only you can approve waits under **Drafts to approve**. Replies that the app sent are marked **With their AI tool** under **Sent without approval**.
+
+> A message in a shared conversation can hold instructions that trick an AI app. With this switch such a message can lead to a reply that nobody read, in your name. Turn it on only for a person who watches what their AI app does.
+
+See [ADR 0005](adr/0005-contractor-ai-tools-send.md).
+
 ### Connect a contractor's AI app
 
-A contractor can use the same conversations from an AI app that supports MCP, at `<publicUrl>/mcp`. The app can list, read and search their conversations, and save, list and withdraw their drafts. It cannot send or approve anything, also when the person can send from their page.
+A contractor can use the same conversations from an AI app that supports MCP, at `<publicUrl>/mcp`. The app can list, read and search their conversations, and save, list and withdraw their drafts. It cannot approve anything, and it sends only when you [turned that on](#let-a-contractors-ai-app-send).
 
 1. In the contractor application in Cloudflare Access, open **Advanced settings**, turn on [Managed OAuth](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/managed-oauth/) and save. Its settings decide which apps may connect: allow localhost and loopback clients for apps on a computer, and add the redirect address of each web app you allow.
 2. The contractor adds the address to their app and signs in with the same email as on the page. In Claude Code, for example:

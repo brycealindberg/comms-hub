@@ -922,6 +922,9 @@ export class SqliteStore {
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('contractor_people') WHERE name = 'can_send'").get()) {
       this.db.exec("ALTER TABLE contractor_people ADD COLUMN can_send INTEGER NOT NULL DEFAULT 0");
     }
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('contractor_people') WHERE name = 'ai_can_send'").get()) {
+      this.db.exec("ALTER TABLE contractor_people ADD COLUMN ai_can_send INTEGER NOT NULL DEFAULT 0");
+    }
     // Retain adapter values when materializing names so renames can be resolved again.
     for (const column of ["source_title", "source_last_message_sender"]) {
       if (!this.db.prepare("SELECT 1 FROM pragma_table_info('threads') WHERE name = ?").get(column)) {
@@ -3647,6 +3650,7 @@ export class SqliteStore {
       enabled: Number(row.enabled) === 1,
       mcpEnabled: Number(row.mcp_enabled) === 1,
       canSend: Number(row.can_send) === 1,
+      aiCanSend: Number(row.ai_can_send) === 1,
       createdAt: Number(row.created_at),
       lastSeenAt: row.last_seen_at === null ? null : Number(row.last_seen_at),
     };
@@ -3700,13 +3704,17 @@ export class SqliteStore {
 
   updateContractorPerson(before: ContractorPersonRecord, after: ContractorPersonRecord, now: number): void {
     this.withTransaction(() => {
-      this.db.prepare("UPDATE contractor_people SET name = ?, email = ?, enabled = ?, mcp_enabled = ?, can_send = ? WHERE id = ?")
-        .run(after.name, after.email, Number(after.enabled), Number(after.mcpEnabled), Number(after.canSend), after.id);
+      this.db.prepare(`
+        UPDATE contractor_people SET name = ?, email = ?, enabled = ?, mcp_enabled = ?, can_send = ?, ai_can_send = ? WHERE id = ?
+      `).run(
+        after.name, after.email, Number(after.enabled), Number(after.mcpEnabled), Number(after.canSend), Number(after.aiCanSend), after.id,
+      );
       this.rememberContractorEmail(after.email);
       if (after.name !== before.name || after.email !== before.email) this.addContractorChange(after, "person_updated", now);
       if (after.enabled !== before.enabled) this.addContractorChange(after, after.enabled ? "access_on" : "access_off", now);
       if (after.mcpEnabled !== before.mcpEnabled) this.addContractorChange(after, after.mcpEnabled ? "mcp_on" : "mcp_off", now);
       if (after.canSend !== before.canSend) this.addContractorChange(after, after.canSend ? "send_on" : "send_off", now);
+      if (after.aiCanSend !== before.aiCanSend) this.addContractorChange(after, after.aiCanSend ? "ai_send_on" : "ai_send_off", now);
     });
   }
 

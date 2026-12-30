@@ -528,7 +528,7 @@ const DEMO_PEOPLE: readonly (Omit<ContractorPerson, "createdAt" | "lastSeenAt" |
   readonly shares: readonly (readonly [threadId: string, ago: number | null])[];
 })[] = [
   {
-    id: "robin", name: "Robin Hale", email: "robin.hale@example.com", enabled: true, mcpEnabled: true, canSend: true,
+    id: "robin", name: "Robin Hale", email: "robin.hale@example.com", enabled: true, mcpEnabled: true, canSend: true, aiCanSend: true,
     addedAgo: 40 * DAY, seenAgo: 8 * MINUTE,
     shares: [
       ["thr_harbor_ops", 14 * DAY], ["thr_harbor_upwork", null], ["thr_northstar_jonas", 3 * DAY], ["thr_harbor_merged", 30 * DAY],
@@ -536,15 +536,15 @@ const DEMO_PEOPLE: readonly (Omit<ContractorPerson, "createdAt" | "lastSeenAt" |
     ],
   },
   {
-    id: "ines", name: "Ines Duarte", email: "ines.duarte@example.com", enabled: true, mcpEnabled: false, canSend: false,
+    id: "ines", name: "Ines Duarte", email: "ines.duarte@example.com", enabled: true, mcpEnabled: false, canSend: false, aiCanSend: false,
     addedAgo: 21 * DAY, seenAgo: 2 * DAY, shares: [["thr_northstar_jonas", 21 * DAY], ["thr_older_5", 21 * DAY]],
   },
   {
-    id: "tomas", name: "Tomas Reyes", email: "tomas.reyes@example.com", enabled: false, mcpEnabled: false, canSend: false,
+    id: "tomas", name: "Tomas Reyes", email: "tomas.reyes@example.com", enabled: false, mcpEnabled: false, canSend: false, aiCanSend: false,
     addedAgo: 90 * DAY, seenAgo: 45 * DAY, shares: [["thr_older_8", 90 * DAY]],
   },
   {
-    id: "noor", name: "Noor Haddad", email: "noor.haddad@example.com", enabled: true, mcpEnabled: false, canSend: false,
+    id: "noor", name: "Noor Haddad", email: "noor.haddad@example.com", enabled: true, mcpEnabled: false, canSend: false, aiCanSend: false,
     addedAgo: 3 * HOUR, seenAgo: null, shares: [],
   },
 ];
@@ -699,6 +699,7 @@ export class DemoCommsHubClient implements CommsHubClientLike {
       const recipient = this.contractorRecipient(draft.threadId);
       this.contractorDrafts.set(draft.id, {
         ...draft, threadTitle: title, channel, recipient, state: "pending", sentText: null, sentByContractor: false,
+        sentByAiTool: false,
         delivery: null, reason: null,
         createdAt: now - ago, decidedAt: null,
       });
@@ -742,6 +743,7 @@ export class DemoCommsHubClient implements CommsHubClientLike {
       if (!next.enabled) this.recordChange(next, "access_off", { at: now - 44 * DAY });
       if (next.mcpEnabled) this.recordChange(next, "mcp_on", { at: now - 6 * DAY });
       if (next.canSend) this.recordChange(next, "send_on", { at: now - 5 * DAY });
+      if (next.aiCanSend) this.recordChange(next, "ai_send_on", { at: now - 4 * DAY });
     }
   }
 
@@ -826,7 +828,7 @@ export class DemoCommsHubClient implements CommsHubClientLike {
     this.checkPerson(req);
     const person: ContractorPerson = {
       id: randomId("person"), name: req.name.trim(), email: req.email.trim().toLowerCase(), enabled: true,
-      mcpEnabled: false, canSend: false, createdAt: Date.now(), lastSeenAt: null, grants: [],
+      mcpEnabled: false, canSend: false, aiCanSend: false, createdAt: Date.now(), lastSeenAt: null, grants: [],
     };
     this.people.set(person.id, person);
     this.recordChange(person, "person_added");
@@ -839,12 +841,14 @@ export class DemoCommsHubClient implements CommsHubClientLike {
     await this.peopleRequest("save", signal);
     const old = this.requirePerson(personId);
     this.checkPerson(req, personId);
-    const person = { ...old, ...req };
+    const next = { ...old, ...req };
+    const person = { ...next, aiCanSend: next.aiCanSend && next.mcpEnabled && next.canSend };
     this.people.set(personId, person);
     if (person.name !== old.name || person.email !== old.email) this.recordChange(person, "person_updated");
     if (person.enabled !== old.enabled) this.recordChange(person, person.enabled ? "access_on" : "access_off");
     if (person.mcpEnabled !== old.mcpEnabled) this.recordChange(person, person.mcpEnabled ? "mcp_on" : "mcp_off");
     if (person.canSend !== old.canSend) this.recordChange(person, person.canSend ? "send_on" : "send_off");
+    if (person.aiCanSend !== old.aiCanSend) this.recordChange(person, person.aiCanSend ? "ai_send_on" : "ai_send_off");
     return { person };
   }
 
