@@ -29,6 +29,10 @@
   display: none !important;
 }
 
+html {
+  overflow-x: clip;
+}
+
 body {
   display: flex;
   flex-direction: column;
@@ -164,6 +168,11 @@ h2:focus {
 
 .list .preview {
   grid-column: 1;
+}
+
+.list .badge {
+  align-self: center;
+  justify-self: end;
 }
 
 .thread {

@@ -60,10 +60,12 @@ export interface ContractorDraftsViewProps {
 
 function messageText(message: CommsMessage): string {
   if (message.deleted) return "Message deleted";
-  return (
-    formatMessagePreview(message.text, message.channel, { maxLength: 600 }) ||
-    message.attachments.map((file) => file.transcript || file.name).join(", ")
-  );
+  return [
+    formatMessagePreview(message.text, message.channel, { maxLength: 600 }),
+    ...message.attachments.map((file) => (file.transcript ? `Voice note: ${file.transcript}` : `File: ${file.name}`)),
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
 function noticeFor(draft: ContractorDraft): Notice {
@@ -230,7 +232,7 @@ function DraftCard({
   return (
     <Card role="article" aria-labelledby={titleId}>
       <CardHeader>
-        <h3 id={titleId} className="min-w-0 truncate text-base leading-snug font-medium">
+        <h3 id={titleId} className="line-clamp-2 min-w-0 text-base leading-snug font-medium break-words">
           {draft.threadTitle}
         </h3>
         <CardDescription>

@@ -10,12 +10,15 @@ const DRAFT_STATES = {
 
 const $ = (id) => document.getElementById(id);
 const time = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+const clock = new Intl.DateTimeFormat(undefined, { timeStyle: "short" });
+const day = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
 
 let threads = [];
 let drafts = [];
 let messages = [];
 let hasEarlier = false;
 let openId = "";
+let savedDraftId = "";
 /** Text not saved yet, per conversation. The request id stays with it, so a retry saves it only once. */
 const unsaved = new Map();
 const rendered = new Map();
@@ -59,16 +62,18 @@ function showProblem(error) {
   $("problem").hidden = !error;
 }
 
-function when(ms) {
-  return el("time", { datetime: new Date(ms).toISOString(), class: "muted" }, time.format(ms));
+function when(ms, format = time) {
+  return el("time", { datetime: new Date(ms).toISOString(), class: "muted" }, format.format(ms));
 }
+
+const isToday = (ms) => new Date(ms).toDateString() === new Date().toDateString();
 
 function threadRow(thread) {
   const waiting = drafts.filter((draft) => draft.threadId === thread.id && draft.state === "waiting").length;
   return el("li", {},
     el("a", { href: `#${thread.id}`, "aria-current": thread.id === openId ? "page" : null },
       el("span", { class: "title" }, thread.title),
-      thread.lastMessageAt === null ? null : when(thread.lastMessageAt),
+      thread.lastMessageAt === null ? null : when(thread.lastMessageAt, isToday(thread.lastMessageAt) ? clock : day),
       el("span", { class: "preview muted" }, thread.preview ?? "No messages to show"),
       waiting ? el("span", { class: "badge" }, `${waiting} waiting`) : null));
 }
@@ -128,6 +133,10 @@ function render() {
   const own = drafts.filter((draft) => draft.threadId === openId).reverse();
   draw($("drafts"), own, draftRow);
   $("drafts-section").hidden = !own.length;
+  if (savedDraftId && !own.some((draft) => draft.id === savedDraftId && draft.state === "waiting")) {
+    savedDraftId = "";
+    $("status").textContent = "";
+  }
 }
 
 function scrollToEnd() {
@@ -163,6 +172,7 @@ async function open() {
   openId = location.hash.slice(1);
   messages = [];
   hasEarlier = false;
+  savedDraftId = "";
   $("status").textContent = "";
   $("text").value = unsaved.get(openId)?.text ?? "";
   render();
@@ -207,7 +217,7 @@ $("form").addEventListener("submit", async (event) => {
   $("save").disabled = true;
   $("status").textContent = "Saving…";
   try {
-    await api(`/api/threads/${id}/drafts`, {
+    const { draft } = await api(`/api/threads/${id}/drafts`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ text, clientRequestId: requestId }),
@@ -218,6 +228,7 @@ $("form").addEventListener("submit", async (event) => {
       $("status").textContent = "Saved. It is waiting for approval and has not been sent.";
     }
     await refresh();
+    if (id === openId) savedDraftId = draft.id;
     scrollToEnd();
   } catch (error) {
     if (id === openId) $("status").textContent = `Not saved. ${error.message}`;
