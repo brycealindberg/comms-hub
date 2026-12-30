@@ -664,6 +664,23 @@ test("gmail send enforces kill-switch, group-send guard, and populates reply thr
   assert.ok(captured.decodedRfc2822.includes("In-Reply-To: <thr_reply-1@client.io>\r\n"));
 });
 
+test("gmail answers the named email, and sends nothing when that email is gone", async () => {
+  const store = makeSampleStore("alex@primary.dev", "rt_primary", "thr_named");
+  addGroupMessage(store, "thr_named");
+  const { adapter, harness } = makeAdapter([store]);
+  const reply = (clientRequestId: string, replyToExternalId: string) => adapter.send({
+    clientRequestId, accountId: store.email, externalThreadId: "thr_named", text: "Friday works.", isGroup: false, replyToExternalId,
+  });
+
+  const gone = await reply("00000000-0000-4000-8000-000000000013", "msg_deleted");
+  assert.equal(gone.outcome, "failed_before_send");
+  assert.equal(harness.sentPayloads.length, 0);
+
+  const sent = await reply("00000000-0000-4000-8000-000000000014", "msg_thr_named_1");
+  assert.equal(sent.outcome, "sent");
+  assert.ok(harness.sentPayloads[0]!.decodedRfc2822.includes("In-Reply-To: <thr_named-1@client.io>\r\n"));
+});
+
 test("gmail manifest declares the full v1.1 capability set", () => {
   const { adapter } = makeAdapter([makeSampleStore("alex@primary.dev", "rt_primary", "thr_caps")]);
   const caps = adapter.manifest.capabilities;

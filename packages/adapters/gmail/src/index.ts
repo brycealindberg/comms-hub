@@ -1299,10 +1299,8 @@ export class GmailAdapter implements ChannelAdapter {
     const msgs = [...(thread.messages ?? [])].sort(
       (a, b) => parseMessageTimestamp(a) - parseMessageTimestamp(b),
     );
-    return (
-      (replyToExternalId ? msgs.find((m) => m.id === replyToExternalId) : undefined) ??
-      msgs[msgs.length - 1]
-    );
+    // WARNING: Never fall back to another email here. The people in it can differ from the ones the sender saw.
+    return replyToExternalId ? msgs.find((m) => m.id === replyToExternalId) : msgs[msgs.length - 1];
   }
 
   private async loadReplyContext(
