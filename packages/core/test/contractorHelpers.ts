@@ -219,7 +219,7 @@ export function receive(hub: CommsHub, room: string, message: MessageInput, over
 export function receiveMail(hub: CommsHub, message: MessageInput & {
   readonly labelIds?: readonly string[];
   readonly answers?: readonly { readonly name: string | null; readonly email: string }[] | null;
-}, room = "mail", over: { readonly title?: string; readonly isGroup?: boolean } = {}) {
+}, room = "mail", over: { readonly title?: string; readonly isGroup?: boolean; readonly handles?: readonly string[] } = {}) {
   const { labelIds = ["INBOX"], answers = [{ name: "Ana Lopez", email: "ana@example.test" }], ...rest } = message;
   return receive(hub, room, {
     subject: "Launch plan", senderId: "ana@example.test", ...rest,

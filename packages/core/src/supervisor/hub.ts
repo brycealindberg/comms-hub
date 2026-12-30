@@ -40,6 +40,7 @@ import type {
   EdgePullResponse,
   HubHealthResponse,
   InboundEvent,
+  InboundThreadUpsert,
   ListThreadsQuery,
   ListThreadsResponse,
   NewChatOption,
@@ -103,6 +104,9 @@ const FAST_FOLLOW_UP_MS = 1500;
 const MIN_POLL_GAP_MS = 250;
 const EMAILS_READ_AT_ONCE = 5;
 const EMAIL_READ_ATTEMPTS = 3;
+const SHARED_EMAIL_RETRY_MS = 60_000;
+/** An email can reach Gmail's list of changes a little after its own date. */
+const NEW_EMAIL_MS = 5 * 60_000;
 const SYNC_NOW_TIMEOUT_MS = 25_000;
 
 interface RealtimeAdapter {
@@ -356,10 +360,24 @@ export class CommsHub {
       if (adapter.manifest.hostAffinity !== "cloud") continue;
       const chCfg = this.config.channels[channel];
       if (!chCfg?.enabled) continue;
-      if (chCfg.mode === "webhook") continue;
+      if (chCfg.mode === "webhook") {
+        if (channel === "gmail") void this.keepSharedEmailRead();
+        continue;
+      }
       this.startRealtime(channel, adapter);
       void this.pollChannel(channel, Math.max(500, chCfg.pollIntervalMs ?? 5000));
     }
+  }
+
+  /** Without polls, shared email would stay hidden after a start or a failed read until someone writes. */
+  private async keepSharedEmailRead(): Promise<void> {
+    await this.readSharedEmail().catch((error: unknown) => {
+      if (this.started) console.error("comms-hub: could not look for shared email to read:", error);
+    });
+    if (!this.started) return;
+    const timer = setTimeout(() => void this.keepSharedEmailRead(), SHARED_EMAIL_RETRY_MS);
+    timer.unref();
+    this.pollTimers.set("gmail", timer);
   }
 
   private async pollChannel(channel: ChannelId, intervalMs: number): Promise<void> {
@@ -1155,25 +1173,42 @@ export class CommsHub {
       const gone = listed.filter(({ externalId }) => !present.has(externalId));
       // WARNING: What is gone is deleted for the owner too, so an answer about something else must not count.
       if (listed.length > 0 && gone.length === listed.length) throw new Error("Gmail returned none of the emails the hub holds");
-      this.store.refreshMessageExtras(thread, messages);
       const known = new Set(held.map(({ externalId }) => externalId));
-      for (const message of messages) {
-        if (known.has(message.externalId)) continue;
-        this.ingestInboundEvent({
-          kind: "message.upserted", channel, accountId, message,
-          thread: {
-            externalId: externalThreadId, accountId, title: found.title, isGroup: found.isGroup,
-            participantHandles: found.participantHandles ?? [],
-          },
-        });
-      }
-      for (const { externalId } of gone) {
-        this.ingestInboundEvent({ kind: "message.deleted", channel, accountId, externalThreadId, externalMessageId: externalId });
-      }
-      this.store.setMailCurrent(thread.id);
+      const syncedAt = this.store.listChannelHealth().find((health) => health.channel === channel)?.lastSyncAt ?? Infinity;
+      // The next sync reports a new email. Adding it here would keep the owner from being told about it.
+      const kept = messages.filter(({ externalId, ts }) => known.has(externalId) || ts <= syncedAt - NEW_EMAIL_MS);
+      this.takeOverEmail(thread, {
+        externalId: externalThreadId, accountId, title: found.title, isGroup: found.isGroup,
+        participantHandles: found.participantHandles ?? [],
+        unreadCount: kept.filter(({ extra }) => Array.isArray(extra?.labelIds) && extra.labelIds.includes("UNREAD")).length,
+      }, kept, known, gone);
       return;
     }
     throw new Error("The conversation kept changing while it was read");
+  }
+
+  /** WARNING: This is history, not news. Nobody may be told that these emails were just received or sent. */
+  private takeOverEmail(
+    thread: CommsThread, found: InboundThreadUpsert, messages: readonly CommsMessage[], known: ReadonlySet<string>,
+    gone: readonly { readonly externalId: string }[],
+  ): void {
+    const { channel, accountId } = thread;
+    const results = this.store.inTransaction(() => {
+      this.store.refreshMessageExtras(thread, messages);
+      const added = messages.filter(({ externalId }) => !known.has(externalId)).map((message) =>
+        this.store.ingestEvent({ kind: "message.upserted", channel, accountId, message, thread: found }));
+      const removed = gone.map(({ externalId }) => this.store.ingestEvent({
+        kind: "message.deleted", channel, accountId, externalThreadId: thread.externalId, externalMessageId: externalId,
+      }));
+      this.store.setMailCurrent(thread.id);
+      return [...added, ...removed];
+    });
+    if (results.length === 0) return;
+    this.retriageOvertaken(new Set([thread.id]));
+    for (const { kind, message } of results) {
+      if (kind === "deleted" && message) this.broker.publish({ kind: "message.updated", threadId: thread.id, message });
+    }
+    this.broker.publish({ kind: "thread.updated", thread: this.store.getThread(thread.id)! });
   }
 
   /** Reads each conversation again and returns those that could not be read. */
@@ -1204,7 +1239,17 @@ export class CommsHub {
     if (!this.config.channels[req.channel]?.enabled || !adapter?.handleWebhook) {
       throw new HubError(501, "webhook_unavailable", "Channel does not support webhooks");
     }
-    const events = await adapter.handleWebhook(req);
+    let events: readonly InboundEvent[];
+    try {
+      events = await adapter.handleWebhook(req);
+    } catch (error) {
+      if (req.channel === "gmail") {
+        // The push can have found that Gmail lost its history, and a failed one reports nothing.
+        this.store.forgetCurrentMail();
+        await this.readSharedEmail();
+      }
+      throw error;
+    }
     if (events.some(event => event.channel !== req.channel)) {
       throw new HubError(400, "invalid_channel", "Webhook returned events for a different channel");
     }

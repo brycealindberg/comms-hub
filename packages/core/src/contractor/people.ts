@@ -164,8 +164,9 @@ function readGrants(hub: CommsHub, id: string, body: unknown): {
     if (thread.channel === "gmail" && visibleFrom !== 0) {
       throw invalid(`Conversation ${thread.id} is email, which is shared only as a whole, so its visibleFrom must be 0`);
     }
-    if (expected !== undefined && expected !== null && !isTime(expected)) {
-      throw invalid("expected must be null or a time in milliseconds that is not in the future");
+    // Only compared with what is stored, and the config file can hold a date in the future.
+    if (expected !== undefined && expected !== null && !Number.isInteger(expected)) {
+      throw invalid("expected must be null or a time in milliseconds");
     }
     if (expected !== undefined && expected !== (stored.get(thread.id) ?? null)) isOutdated = true;
     return { threadId: thread.id, visibleFrom: visibleFrom === "now" ? now : Number(visibleFrom) };

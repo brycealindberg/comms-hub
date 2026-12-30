@@ -164,7 +164,7 @@ export type InboundEvent =
       readonly cursor?: string | null;
     }
   | {
-      /** The channel cannot say everything that changed before this moment, so a label the hub holds can be out of date. */
+      /** The channel cannot say everything that changed before this moment, so a label the hub holds can be out of date. It can come more than once in a sync. */
       readonly kind: "history.lost";
       readonly channel: ChannelId;
       readonly accountId: string;

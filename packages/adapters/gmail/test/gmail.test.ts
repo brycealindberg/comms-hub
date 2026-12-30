@@ -442,8 +442,8 @@ test("gmail multi-account sync yields isolated account events and supports incre
     initialEvents.push(ev);
   }
   assert.deepEqual(initialEvents.map((e) => [e.accountId, e.kind]), [
-    ["alex@primary.dev", "history.lost"], ["alex@primary.dev", "message.upserted"],
-    ["ops@secondary.dev", "history.lost"], ["ops@secondary.dev", "message.upserted"],
+    ["alex@primary.dev", "history.lost"], ["alex@primary.dev", "history.lost"], ["alex@primary.dev", "message.upserted"],
+    ["ops@secondary.dev", "history.lost"], ["ops@secondary.dev", "history.lost"], ["ops@secondary.dev", "message.upserted"],
   ]);
 
   const cursor = initialEvents[initialEvents.length - 1]!.cursor ?? null;
@@ -535,7 +535,7 @@ test("gmail surfaces HTTP 401 and OAuth failures in syncSince and health (never 
 
   await assert.rejects(async () => {
     for await (const ev of adapter.syncSince(null)) {
-      assert.fail(`unexpected event: ${ev.kind}`);
+      assert.equal(ev.kind, "history.lost");
     }
   }, GmailAuthError);
 
@@ -554,7 +554,7 @@ test("gmail surfaces HTTP 401 and OAuth failures in syncSince and health (never 
 
   await assert.rejects(async () => {
     for await (const ev of adapter2.syncSince(null)) {
-      assert.fail(`unexpected event: ${ev.kind}`);
+      assert.equal(ev.kind, "history.lost");
     }
   }, GmailAuthError);
 
@@ -1025,7 +1025,7 @@ test("gmail Pub/Sub push without a stored cursor falls back to an initial sync f
     body: JSON.stringify(pubSubBody("alex@primary.dev", "100")),
   });
   assert.deepEqual(events.map(({ kind, accountId }) => [kind, accountId]),
-    [["history.lost", "alex@primary.dev"], ["message.upserted", "alex@primary.dev"]]);
+    [["history.lost", "alex@primary.dev"], ["history.lost", "alex@primary.dev"], ["message.upserted", "alex@primary.dev"]]);
   assert.ok(harness.requests.every((r) => r.email === "alex@primary.dev"));
 });
 
@@ -1139,7 +1139,7 @@ test("gmail initial sync skips a thread that disappears with 404 between list an
   for await (const ev of adapter.syncSince(null)) {
     events.push(ev);
   }
-  assert.deepEqual(events.map((ev) => ev.kind === "message.upserted" ? ev.thread.externalId : ev.kind), ["history.lost", "thr_keep"]);
+  assert.deepEqual(events.map((ev) => ev.kind === "message.upserted" ? ev.thread.externalId : ev.kind), ["history.lost", "history.lost", "thr_keep"]);
   const parsed = JSON.parse(adapter.syncCursor ?? "{}") as { accounts: Record<string, string> };
   assert.equal(parsed.accounts["alex@primary.dev"], "100");
 });
@@ -1458,7 +1458,7 @@ test("gmail reports when an email becomes or stops being a draft, trash or spam,
   assert.ok(!harness.requests.some(({ path }) => path.includes("thr_elsewhere")), "a changed label must not import the conversation");
 });
 
-test("gmail says that changes were missed when the history is too old, after it knows where to go on and before the emails", async () => {
+test("gmail says that changes were missed when the history is too old, at once and again when it knows where to go on", async () => {
   const store = makeSampleStore("alex@primary.dev", "rt_primary", "thr_gap");
   const { adapter, harness } = makeAdapter([store]);
   store.oldestHistoryId = "90";
@@ -1469,13 +1469,59 @@ test("gmail says that changes were missed when the history is too old, after it 
     kinds.push(`${ev.kind} ${ev.accountId}`);
     paths.push(harness.requests.at(-1)!.path);
   }
-  assert.deepEqual(kinds, [`history.lost ${store.email}`, `message.upserted ${store.email}`]);
-  assert.equal(paths[0], "/users/me/profile");
+  assert.deepEqual(kinds, [`history.lost ${store.email}`, `history.lost ${store.email}`, `message.upserted ${store.email}`]);
+  assert.deepEqual(paths.slice(0, 2), ["/users/me/history", "/users/me/profile"]);
   assert.equal(JSON.parse(adapter.syncCursor!).accounts[store.email], "200");
 
   const later: InboundEvent[] = [];
   for await (const ev of adapter.syncSince(adapter.syncCursor!)) later.push(ev);
   assert.deepEqual(later, [], "a history that is complete reports no gap");
+});
+
+/** Gmail that no longer has the changes since 50, and does not answer the requests that `isDown` names. */
+function makeGapAdapter(isDown: (path: string) => boolean) {
+  const store = makeSampleStore("alex@primary.dev", "rt_primary", "thr_one");
+  store.threads.set("thr_two", { ...makeSampleStore(store.email, "rt_primary", "thr_two").threads.get("thr_two")! });
+  store.oldestHistoryId = "90";
+  store.historyId = "200";
+  const harness = createFakeGmailHarness([store]);
+  const adapter = new GmailAdapter({
+    accounts: [{ email: store.email, clientId: "cid", refreshToken: store.refreshToken }],
+    apiBaseUrl: "https://gmail.fake/gmail/v1",
+    tokenEndpoint: "https://oauth2.fake/token",
+    fetchImpl: async (input, init) => isDown(new URL(input instanceof Request ? input.url : input).pathname)
+      ? new Response("{}", { status: 503 }) : harness.fetchImpl(input, init),
+  });
+  return { store, adapter, harness, cursor: JSON.stringify({ v: 1, accounts: { [store.email]: "50" } }) };
+}
+
+test("gmail says that changes were missed also when it cannot find out where to go on", async () => {
+  const { adapter, cursor } = makeGapAdapter((path) => path.endsWith("/profile"));
+  const kinds: string[] = [];
+  await assert.rejects(async () => {
+    for await (const ev of adapter.syncSince(cursor)) kinds.push(ev.kind);
+  });
+  assert.deepEqual(kinds, ["history.lost"]);
+});
+
+test("a gmail push that fails halfway loses nothing, and the next one starts from the same place", async () => {
+  let isDown = true;
+  const { store, adapter, harness, cursor } = makeGapAdapter((path) => isDown && path.endsWith("/profile"));
+  // The hub gives the adapter its cursor with a sync.
+  await assert.rejects(async () => {
+    for await (const ev of adapter.syncSince(cursor)) assert.equal(ev.kind, "history.lost");
+  });
+  isDown = false;
+  const fail = store.threads.get("thr_two")!;
+  Object.defineProperty(fail, "messages", { configurable: true, get: () => { throw new Error("Gmail stopped halfway"); } });
+  const push = () => adapter.handleWebhook({ channel: "gmail", headers: {}, body: pubSubBody(store.email, "200") });
+  await assert.rejects(push());
+  Object.defineProperty(fail, "messages", { value: [] });
+  harness.requests.length = 0;
+  const events = await push();
+  assert.equal(harness.requests.find(({ path }) => path === "/users/me/history")?.search.get("startHistoryId"), "50");
+  assert.deepEqual(events.map(({ kind }) => kind), ["history.lost", "history.lost", "message.upserted"]);
+  assert.deepEqual(await push(), [], "a push that worked moves on");
 });
 
 test("gmail stores who a plain reply to each email goes to, with the name and the exact address", async () => {

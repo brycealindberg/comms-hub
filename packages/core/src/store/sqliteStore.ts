@@ -623,8 +623,8 @@ export const CONTRACTOR_DRAFT_NOT_SENT = "Not sent. The contractor's draft is st
 
 const DATED_SQL = "(m.channel <> 'imessage' OR json_extract(m.extra_json, '$.dated') = 1)";
 
-const mailLabelSql = (labels: string) => `(m.channel = 'gmail' AND EXISTS (
-  SELECT 1 FROM json_each(m.extra_json, '$.labelIds') label WHERE UPPER(label.value) IN (${labels})))`;
+const mailLabelSql = (labels: string, message = "m") => `(${message}.channel = 'gmail' AND EXISTS (
+  SELECT 1 FROM json_each(${message}.extra_json, '$.labelIds') label WHERE UPPER(label.value) IN (${labels})))`;
 const HIDDEN_MAIL_SQL = mailLabelSql("'DRAFT', 'TRASH', 'SPAM'");
 
 /**
@@ -632,6 +632,13 @@ const HIDDEN_MAIL_SQL = mailLabelSql("'DRAFT', 'TRASH', 'SPAM'");
  * or the time in between can have missed a change. The hub then reads each shared conversation again.
  */
 const CURRENT_MAIL_SQL = "CREATE TEMP TABLE current_mail (thread_id TEXT PRIMARY KEY)";
+
+/** Emails that became a draft after the hub got them. A page can still hold one, unlike an email that always was a draft. */
+const UNSENT_MAIL_SQL = `
+  CREATE TEMP TABLE unsent_mail (message_id TEXT PRIMARY KEY);
+  CREATE TEMP TRIGGER note_unsent_mail AFTER UPDATE OF extra_json ON main.messages
+  WHEN ${mailLabelSql("'DRAFT'", "NEW")} AND NOT ${mailLabelSql("'DRAFT'", "OLD")}
+  BEGIN INSERT OR IGNORE INTO unsent_mail (message_id) VALUES (NEW.id); END`;
 
 /** Every id that a message prepared at or before `visibleFrom` can be stored under. */
 const EARLIER_SENT_IDS_SQL = `(
@@ -904,6 +911,7 @@ export class SqliteStore {
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec(SCHEMA_SQL);
     this.db.exec(CURRENT_MAIL_SQL);
+    this.db.exec(UNSENT_MAIL_SQL);
     this.db.exec("INSERT OR IGNORE INTO contractor_emails (email) SELECT email FROM contractor_people");
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('outbound_webhooks') WHERE name = 'options_json'").get()) {
       this.db.exec("ALTER TABLE outbound_webhooks ADD COLUMN options_json TEXT NOT NULL DEFAULT '{}'");
@@ -2130,6 +2138,13 @@ export class SqliteStore {
     this.db.prepare("INSERT OR IGNORE INTO temp.current_mail (thread_id) VALUES (?)").run(threadId);
   }
 
+  /** Contractors cannot see this conversation, or any email conversation, until it is read from Gmail again. */
+  forgetCurrentMail(thread?: CommsThread): void {
+    if (thread) this.noteMailReport(thread.accountId, thread.externalId);
+    else this.mailHistoryLosses += 1;
+    this.db.prepare("DELETE FROM temp.current_mail WHERE thread_id = COALESCE(?, thread_id)").run(thread?.id ?? null);
+  }
+
   /** The shared email conversations that stay hidden until they are read from Gmail. */
   listSharedMailToRead(): CommsThread[] {
     const rows = this.db.prepare(`
@@ -2148,6 +2163,7 @@ export class SqliteStore {
 
   /** Takes over what the channel says now about the messages the hub holds. */
   refreshMessageExtras(thread: CommsThread, messages: readonly CommsMessage[]): void {
+    this.noteMailReport(thread.accountId, thread.externalId);
     this.withTransaction(() => {
       for (const { externalId, extra } of messages) {
         const row = this.findExternalMessage(thread.channel, thread.accountId, externalId);
@@ -3349,11 +3365,12 @@ export class SqliteStore {
     return { messages: page.map((row) => this.mapMessageRow(row, thread)), more: rows.length > opts.limit };
   }
 
-  /** Changes when a message that this person could see is deleted, hidden or comes back. An unsent email was never shown. */
+  /** Changes when a message that this person could see is deleted, hidden or comes back. A new draft was never shown. */
   visibleRevision(thread: CommsThread, visibleFrom: number): string {
     const rows = this.db.prepare(`
-      SELECT m.id FROM messages m WHERE m.thread_id = ? AND m.ts > ? AND (m.deleted = 1 OR ${mailLabelSql("'TRASH', 'SPAM'")})
-        AND NOT ${mailLabelSql("'DRAFT'")} ORDER BY m.id
+      SELECT m.id FROM messages m WHERE m.thread_id = ? AND m.ts > ? AND CASE WHEN ${mailLabelSql("'DRAFT'")}
+        THEN m.id IN (SELECT message_id FROM temp.unsent_mail)
+        ELSE m.deleted = 1 OR ${mailLabelSql("'TRASH', 'SPAM'")} END ORDER BY m.id
     `).all(thread.id, visibleFrom) as SqlRow[];
     return rows.length === 0 ? "" : createHash("sha256").update(rows.map(({ id }) => String(id)).join("\n")).digest("hex").slice(0, 16);
   }

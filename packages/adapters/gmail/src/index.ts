@@ -902,11 +902,14 @@ export class GmailAdapter implements ChannelAdapter {
     account: ResolvedGmailAccount,
     cursorAccounts: Record<string, string>,
   ): AsyncGenerator<InboundEvent> {
-    const profile = await this.requestJson<GmailProfileResponse>(account, "/users/me/profile");
+    // The listing does not have every conversation, and nothing reports what changed in the others before the new cursor.
+    const lost: InboundEvent = { kind: "history.lost", channel: "gmail", accountId: account.accountId };
+    // Now, because the request below can fail.
+    yield lost;
     // WARNING: The cursor is the history from before the listing, as in the incremental sync.
-    const { historyId } = profile;
-    // The listing does not have every conversation, and nothing reports what changed in the others before this cursor.
-    yield { kind: "history.lost", channel: "gmail", accountId: account.accountId };
+    const { historyId } = await this.requestJson<GmailProfileResponse>(account, "/users/me/profile");
+    // And again, because an email that was read in the meantime can have changed before the cursor.
+    yield lost;
 
     const queryParams = new URLSearchParams({
       maxResults: String(this.maxThreadsPerSync),
@@ -937,10 +940,8 @@ export class GmailAdapter implements ChannelAdapter {
       }
       this.threadToAccount.set(thread.id, account.accountId);
       const { threadUpsert, messages } = buildThreadAndMessages(account, thread);
-      if (historyId) {
-        this.recordCursor(cursorAccounts, account.accountId, historyId);
-      }
-      const serialized = serializeCursor(cursorAccounts);
+      // WARNING: Recorded only after the last conversation. A push that fails in between must start here again.
+      const serialized = serializeCursor(historyId ? { ...cursorAccounts, [account.accountId]: historyId } : cursorAccounts);
 
       for (const msg of messages) {
         yield {

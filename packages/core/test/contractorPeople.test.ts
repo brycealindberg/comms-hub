@@ -262,6 +262,13 @@ test("a start of now is the hub's own time, and a change made on an outdated lis
     set: [{ threadId: ben, visibleFrom: 5, expected: null }, { threadId: ana, visibleFrom: 0, expected: 5 }],
   }), refusedWith(409, "grant_changed"));
   assert.deepEqual(await stored(), []);
+
+  // The config file can hold a start in the future, and it must be possible to change that one too.
+  hub.store.updateContractorGrants(id, [{ threadId: ben, visibleFrom: NOW + 1000 }], [], NOW);
+  await assert.rejects(client.updateContractorGrants(id, { set: [{ threadId: ben, visibleFrom: 5, expected: NOW + 999 }] }),
+    refusedWith(409, "grant_changed"));
+  await client.updateContractorGrants(id, { set: [{ threadId: ben, visibleFrom: 5, expected: NOW + 1000 }] });
+  assert.deepEqual(await stored(), [{ threadId: ben, visibleFrom: 5 }]);
 });
 
 test("the history says who, what and when, with the names of that time", async (t) => {

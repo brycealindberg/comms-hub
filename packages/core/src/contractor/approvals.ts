@@ -180,6 +180,8 @@ export async function approveContractorDraft(
   const thread = answered && hub.store.getThread(threadId);
   if (thread && hub.store.getOutboxByDraftId(prepared.draftId)?.state === "failed_before_send") {
     // Gmail can know something about the answered email that the hub does not, and the owner must see who is next.
+    // WARNING: Hidden first, because the read can fail and the email can be in the trash.
+    hub.store.forgetCurrentMail(thread);
     for (const { error } of await hub.refreshEmails([thread])) {
       console.error("comms-hub: could not read an email conversation again after a reply was not sent:", error);
     }

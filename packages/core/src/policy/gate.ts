@@ -1,7 +1,6 @@
 import { lintDraft, type VoiceProfile } from "@comms-hub/style";
 import { createHash, timingSafeEqual } from "node:crypto";
 import type {
-  CommsContact,
   CommsMessage,
   CommsThread,
   GateApprovals,
@@ -152,6 +151,11 @@ export interface PolicyEvaluationInput {
   readonly phase: "prepare" | "send";
   readonly source?: string | null;
   readonly nowMs?: number;
+}
+
+/** Empty when the message goes to everyone in the conversation. */
+function recipientHandle({ recipient, thread }: PolicyEvaluationInput): string {
+  return recipient === undefined ? "" : normalizeHandleForMatch(recipient, thread.channel);
 }
 
 export type ExtraPolicyCheck = (
@@ -455,83 +459,67 @@ export class PolicyGate {
     }
   }
 
+  /** The first do-not-contact rule that matches this conversation. */
+  private findDoNotContact(
+    thread: Pick<CommsThread, "channel" | "externalId" | "participantHandles" | "title" | "isGroup">,
+  ): GateFinding | null {
+    const contact = this.store.findContactsForThread(thread).find((c) => c.doNotContact);
+    if (contact) {
+      return {
+        stage: "dnc_and_holds",
+        severity: thread.isGroup ? "advisory" : "hard_block",
+        code: thread.isGroup ? "dnc_group_logged" : "dnc_blocked",
+        message: `${contact.displayName} is on the do-not-contact list${thread.isGroup ? " (group send logged only)" : ""}`,
+        details: { contactId: contact.id },
+      };
+    }
+    const threadHandles = new Set<string>(
+      [thread.externalId, ...thread.participantHandles]
+        .map((h) => normalizeHandleForMatch(h, thread.channel))
+        .filter(Boolean),
+    );
+    for (const rawEntry of this.config.policy.doNotContact) {
+      const entry: DncEntryConfig =
+        typeof rawEntry === "string"
+          ? { name: rawEntry, handles: [rawEntry], mode: "block" }
+          : rawEntry;
+      const terms = [entry.name, ...(entry.aliases ?? [])].filter(Boolean);
+      const nameMatch = terms.some((term) => hasWholeWord(term, thread.title));
+      const handleMatch = (entry.handles ?? []).some((h) => {
+        const norm = normalizeHandleForMatch(h, thread.channel);
+        return Boolean(norm && threadHandles.has(norm));
+      });
+      if (!nameMatch && !handleMatch) continue;
+
+      const isLogged = thread.isGroup || entry.mode === "log";
+      return {
+        stage: "dnc_and_holds",
+        severity: isLogged ? "advisory" : "hard_block",
+        code: isLogged ? "dnc_logged" : "dnc_blocked",
+        message: `${entry.name} is on the do-not-contact list${entry.reason ? ` (${entry.reason})` : ""}`,
+      };
+    }
+    return null;
+  }
+
   private checkDncAndHolds(
     input: PolicyEvaluationInput,
     approvals: GateApprovals,
     findings: GateFinding[],
     nowMs: number,
   ): void {
-    const { channel } = input.thread;
-    const recipient = input.recipient === undefined ? "" : normalizeHandleForMatch(input.recipient, channel);
-    // First, because the first hit decides, and a message to one person does not count as a group message for them.
-    const recipientContacts: readonly CommsContact[] = recipient
-      ? this.store.findContactsForThread({ channel, externalId: recipient, participantHandles: [] }) : [];
-    const contacts: readonly CommsContact[] = [...recipientContacts, ...this.store.findContactsForThread(input.thread)];
-    const threadHandles = new Set<string>(
-      [input.thread.externalId, ...input.thread.participantHandles, recipient]
-        .map((h) => normalizeHandleForMatch(h, channel))
-        .filter(Boolean),
-    );
+    const { thread } = input;
+    const recipient = recipientHandle(input);
+    // A message to one person is not a group message for them, whatever the conversation is.
+    const person = recipient === "" ? null
+      : { channel: thread.channel, externalId: recipient, participantHandles: [], title: "", isGroup: false };
+    const recipientHit = person && this.findDoNotContact(person);
+    if (recipientHit) findings.push(recipientHit);
+    // WARNING: Only a block makes the other check unnecessary. A note must never stand in for a block.
+    const threadHit = recipientHit?.severity === "hard_block" ? null : this.findDoNotContact(thread);
+    if (threadHit && threadHit.message !== recipientHit?.message) findings.push(threadHit);
 
-    let dncHit = false;
-    for (const c of contacts) {
-      if (c.doNotContact) {
-        dncHit = true;
-        if (input.thread.isGroup && !recipientContacts.includes(c)) {
-          findings.push({
-            stage: "dnc_and_holds",
-            severity: "advisory",
-            code: "dnc_group_logged",
-            message: `${c.displayName} is on the do-not-contact list (group send logged only)`,
-            details: { contactId: c.id },
-          });
-        } else {
-          findings.push({
-            stage: "dnc_and_holds",
-            severity: "hard_block",
-            code: "dnc_blocked",
-            message: `${c.displayName} is on the do-not-contact list`,
-            details: { contactId: c.id },
-          });
-        }
-        break;
-      }
-    }
-
-    if (!dncHit) {
-      const entries = this.config.policy.doNotContact.map((rawEntry): DncEntryConfig =>
-        typeof rawEntry === "string" ? { name: rawEntry, handles: [rawEntry], mode: "block" } : rawEntry);
-      const isRecipient = (entry: DncEntryConfig) => recipient !== "" &&
-        (entry.handles ?? []).some((h) => normalizeHandleForMatch(h, channel) === recipient);
-      for (const entry of [...entries.filter(isRecipient), ...entries.filter((e) => !isRecipient(e))]) {
-        const terms = [entry.name, ...(entry.aliases ?? [])].filter(Boolean);
-        const nameMatch = terms.some((term) => hasWholeWord(term, input.thread.title));
-        const handleMatch = (entry.handles ?? []).some((h) => {
-          const norm = normalizeHandleForMatch(h, input.thread.channel);
-          return Boolean(norm && threadHandles.has(norm));
-        });
-        if (!nameMatch && !handleMatch) continue;
-
-        const reason = entry.reason ? ` (${entry.reason})` : "";
-        if ((input.thread.isGroup && !isRecipient(entry)) || entry.mode === "log") {
-          findings.push({
-            stage: "dnc_and_holds",
-            severity: "advisory",
-            code: "dnc_logged",
-            message: `${entry.name} is on the do-not-contact list${reason}`,
-          });
-        } else {
-          findings.push({
-            stage: "dnc_and_holds",
-            severity: "hard_block",
-            code: "dnc_blocked",
-            message: `${entry.name} is on the do-not-contact list${reason}`,
-          });
-        }
-        break;
-      }
-    }
-
+    const contacts = [...person ? this.store.findContactsForThread(person) : [], ...this.store.findContactsForThread(thread)];
     const vipContact = contacts.find((c) => c.vipHold);
     if (vipContact) {
       if (isTypedYesValid(approvals.typedYes, input.thread.title)) {
@@ -620,7 +608,7 @@ export class PolicyGate {
   ): void {
     const corpus = [input.text, input.subject ?? "", ...(input.attachmentTexts ?? [])].join("\n");
     const threadHandles = new Set<string>(
-      [input.thread.externalId, ...input.thread.participantHandles]
+      [input.thread.externalId, ...input.thread.participantHandles, recipientHandle(input)]
         .map((h) => normalizeHandleForMatch(h, input.thread.channel))
         .filter(Boolean),
     );
