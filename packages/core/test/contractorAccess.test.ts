@@ -225,18 +225,36 @@ test("a message the hub sent counts only if it was also prepared after visibleFr
       assert.equal(row.ts, reportedAt);
       return String(row.id);
     };
+    // The Mac lists a sent message under a row number, with its exact date, before or after its report arrives.
+    const syncFromMac = (text: string, sentId: string, row: string) => hub.ingestInboundEvent({
+      kind: "message.upserted", channel, accountId: "default",
+      thread: { externalId: "ana", accountId: "default", title: "Ana", isGroup: false, participantHandles: [] },
+      message: {
+        externalId: row, channel, sender: "Me", senderId: "me", isFromMe: true, ts: reportedAt, text, edits: [], deleted: false,
+        reactions: [], attachments: [], truncated: false, extra: { dated: true },
+      },
+      sentExternalId: sentId,
+    });
+    if (channel === "imessage") {
+      syncFromMac(`${MARKER} listed first`, "listed-first", "7001");
+      await sendMine(`${MARKER} listed first`, FLOOR, "listed-first");
+      await sendMine(`${MARKER} listed later`, FLOOR, "listed-later");
+      syncFromMac(`${MARKER} listed later`, "listed-later", "7002");
+      syncFromMac("From the phone", "phone", "7003");
+    }
     const old = await sendMine(`${MARKER} with an id`, FLOOR, "old");
     await sendMine(`${MARKER} without an id`, FLOOR, null);
     database(hub).prepare("UPDATE messages SET attachments_json = ? WHERE id = ?").run(JSON.stringify([file("old-file")]), old);
-    assert.equal((await get("/api/threads")).body.threads[0].preview, null);
+    const others = channel === "imessage" ? ["From the phone"] : [];
+    assert.equal((await get("/api/threads")).body.threads[0].preview, others[0] ?? null);
     assert.equal((await raw("GET", `/api/attachments/${old}.0`, SAM)).text, NOT_FOUND);
 
     await sendMine("Prepared after it", FLOOR + 1, "new");
+    if (channel === "imessage") syncFromMac("Prepared after it", "new", "7004");
     receive(hub, "ana", { text: "Answer", replyTo: { id: "old", text: MARKER } }, { channel });
     const page = await get(`/api/threads/${threadId}/messages`);
-    assert.deepEqual(page.body.messages.map((message: Json) => [message.text, message.quote]), [
-      ["Prepared after it", null], ["Answer", { sender: null, text: null }],
-    ]);
+    assert.deepEqual(page.body.messages.map((message: Json) => message.text).sort(), ["Answer", ...others, "Prepared after it"]);
+    assert.deepEqual(page.body.messages.at(-1).quote, { sender: null, text: null });
     assert.deepEqual((await get(`/api/threads/${threadId}/messages?before=${old}`)).body, { messages: [], more: false });
   }
 });

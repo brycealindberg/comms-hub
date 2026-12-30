@@ -567,7 +567,7 @@ export const CONTRACTOR_DRAFT_NOT_SENT = "Not sent. The contractor's draft is st
  */
 const VISIBLE_MESSAGE_SQL = `thread_id = :threadId AND ts > :visibleFrom
   AND (channel <> 'imessage' OR json_extract(extra_json, '$.dated') = 1)
-  AND external_id NOT IN (
+  AND COALESCE(sent_external_id, external_id) NOT IN (
     SELECT sent.value FROM outbox o,
       json_each(json_array(o.external_message_id, 'local_' || o.client_request_id, 'local_' || o.draft_id)) sent
     WHERE o.thread_id = :threadId AND o.created_at <= :visibleFrom AND sent.value IS NOT NULL)`;

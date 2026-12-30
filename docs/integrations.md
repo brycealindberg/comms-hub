@@ -138,7 +138,7 @@ With Docker, set `host` to `0.0.0.0` and also publish the port: `"127.0.0.1:4742
 
 Drafts wait under **Drafts to approve** in the web app. You can edit the text, then approve or reject it. Approving runs every normal send check, and a message that arrived after the draft was written needs your confirmation. Over REST, use `GET /api/contractor-drafts?state=pending` and `POST /api/contractor-drafts/{id}/approve` or `/reject`. An approval must name the `threadId` you saw, and it is refused if the draft has moved to another conversation. Anyone who holds your hub login, your agents included, can approve a draft.
 
-To turn it off, set `enabled` to `false` and restart. Saved drafts stay in the database.
+To turn it off, set `enabled` to `false` and restart. Saved drafts stay in the database. You can still read them at `/?view=drafts` or over REST, but not approve or reject them.
 
 ## Webhooks
 
