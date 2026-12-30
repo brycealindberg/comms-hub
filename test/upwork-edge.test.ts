@@ -263,3 +263,38 @@ test("UpworkEdgeWorker drains outbox via HTTP and persists crash-safe ledger wit
   assert.equal(sentRequests.length, 2, "restarted worker flushes pending ack without resending");
   assert.equal(hub.store.getOutboxByDraftId(q2.outbox.draftId)?.state, "sent");
 });
+
+test("UpworkEdgeWorker sends nothing new while an earlier report is not saved", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "upwork-edge-report-"));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const waiting = ["one"];
+  const sent: string[] = [];
+  let hubDown = true;
+  const worker = new UpworkEdgeWorker({
+    hubUrl: "http://hub.example.test", edgeToken: "edge-tok", stateDir, allowSends: true,
+    adapter: {
+      async *syncSince() {},
+      health: async () => createHealthSnapshot(UPWORK_MANIFEST, { allowSends: true, status: "connected" }),
+      send: async (req) => {
+        sent.push(req.text);
+        return { outcome: "sent", externalMessageId: `story_${req.text}`, ts: 1 };
+      },
+    },
+    logger: { info: () => {}, warn: () => {}, error: () => {} },
+    fetchImpl: async (input) => {
+      if (String(input).endsWith("/api/edge/ack")) return Response.json({}, { status: hubDown ? 503 : 200 });
+      const items = waiting.splice(0).map((text) => ({
+        draftId: `dr_${text}`, clientRequestId: `req-${text}`, channel: "upwork", accountId: "upwork:default",
+        externalThreadId: "room", isGroup: false, text,
+      }));
+      return Response.json({ items });
+    },
+  });
+  assert.deepEqual(await worker.drainOutboxOnce(), { processed: 1, acked: 0 });
+  waiting.push("two");
+  assert.deepEqual(await worker.drainOutboxOnce(), { processed: 0, acked: 0 });
+  assert.deepEqual([sent, waiting], [["one"], ["two"]], "the second message must stay with the hub");
+  hubDown = false;
+  assert.deepEqual(await worker.drainOutboxOnce(), { processed: 1, acked: 2 });
+  assert.deepEqual(sent, ["one", "two"]);
+});

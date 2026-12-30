@@ -11,6 +11,10 @@ export {
   type CloudflareAccessConfig,
   type CommsHubConfig,
   type CommsHubConfigInput,
+  type ContractorAccessConfig,
+  type ContractorAccessConfigInput,
+  type ContractorPersonConfig,
+  type ContractorThreadConfig,
   type DecisionConfig,
   type DeveloperEntryConfig,
   type DncEntryConfig,
@@ -63,6 +67,7 @@ export {
   type PolicyEvaluationInput,
   type PolicyGateOptions,
 } from "./policy/gate.ts";
+export { createContractorServer, type ContractorServerOptions } from "./server/contractorHttp.ts";
 export {
   createHubServer,
   type CloudflareJwtVerifier,

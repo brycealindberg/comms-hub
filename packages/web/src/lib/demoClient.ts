@@ -2,6 +2,8 @@ import {
   CommsHubApiError,
   type AdapterCapabilities,
   type AdapterHealth,
+  type ApproveContractorDraftRequest,
+  type ApproveContractorDraftResponse,
   type AttachmentUploadResponse,
   type ClientRoute,
   type CommsAttachment,
@@ -12,6 +14,8 @@ import {
   type CommsReaction,
   type CommsThread,
   type ContactsResponse,
+  type ContractorDraft,
+  type ContractorDraftState,
   type CreateWebhookRequest,
   type CreateWebhookResponse,
   type DecisionFeedbackRequest,
@@ -31,6 +35,7 @@ import {
   type GateFinding,
   type GateVerdict,
   type HubHealthResponse,
+  type ListContractorDraftsResponse,
   type ListProfilesResponse,
   type ListThreadsQuery,
   type ListThreadsResponse,
@@ -49,6 +54,8 @@ import {
   type ReactMessageResponse,
   type RecomputeDecisionsRequest,
   type RecomputeDecisionsResponse,
+  type RejectContractorDraftRequest,
+  type RejectContractorDraftResponse,
   type RequiredConfirmation,
   type RewriteMessageRequest,
   type RewriteMessageResponse,
@@ -456,6 +463,25 @@ const CONTACTS: readonly CommsContact[] = [
   },
 ];
 
+const CONTRACTOR_DRAFTS = [
+  {
+    id: "cdr_harbor_cutoff",
+    personId: "robin",
+    personName: "Robin Hale",
+    threadId: "thr_harbor_ops",
+    ago: 12 * MINUTE,
+    text: "Hi Luis, the old cut-off time was a depot setting and it's fixed. Tomorrow's run will show 6:00 from tonight.",
+  },
+  {
+    id: "cdr_northstar_walkthrough",
+    personId: "ines",
+    personName: "Ines Duarte",
+    threadId: "thr_northstar_jonas",
+    ago: 55 * MINUTE,
+    text: "Hi Jonas, yes, 3 still works. I'll start with the new portal pages and leave time for questions.",
+  },
+];
+
 const PROFILES: ListProfilesResponse["profiles"] = [
   {
     id: "concise-pro",
@@ -579,6 +605,7 @@ export class DemoCommsHubClient implements CommsHubClientLike {
   private readonly messages = new Map<string, CommsMessage[]>();
   private readonly contacts = new Map<string, CommsContact>();
   private readonly drafts = new Map<string, DraftRecord>();
+  private readonly contractorDrafts = new Map<string, ContractorDraft>();
   private readonly outbox = new Map<string, OutboxRecord>();
   private readonly outboxByRequest = new Map<string, string>();
   private readonly subscribers = new Set<Subscriber>();
@@ -595,6 +622,13 @@ export class DemoCommsHubClient implements CommsHubClientLike {
     for (const seed of SEED) this.seedThread(seed, now);
     for (const contact of CONTACTS) this.contacts.set(contact.id, { ...contact, updatedAt: now });
     this.seedPendingOutbox(now);
+    for (const { ago, ...draft } of CONTRACTOR_DRAFTS) {
+      const { title, channel } = this.requireThread(draft.threadId);
+      this.contractorDrafts.set(draft.id, {
+        ...draft, threadTitle: title, channel, state: "pending", sentText: null, delivery: null, reason: null,
+        createdAt: now - ago, decidedAt: null,
+      });
+    }
   }
 
   private seedThread(seed: SeedThread, now: number): void {
@@ -1188,6 +1222,56 @@ export class DemoCommsHubClient implements CommsHubClientLike {
     return { outbox: record, deduplicated: false };
   }
 
+  async listContractorDrafts(
+    query: { readonly state?: ContractorDraftState } = {}, signal?: AbortSignal,
+  ): Promise<ListContractorDraftsResponse> {
+    checkAbort(signal);
+    const drafts = [...this.contractorDrafts.values()].filter((d) => !query.state || d.state === query.state);
+    return { enabled: true, drafts };
+  }
+
+  private requirePendingContractorDraft(id: string): ContractorDraft {
+    const draft = this.contractorDrafts.get(id);
+    if (!draft) throw new CommsHubApiError(404, "draft_not_found", "Contractor draft not found");
+    if (draft.state !== "pending") {
+      throw new CommsHubApiError(409, "draft_already_decided", `This draft was already ${draft.state}`);
+    }
+    return draft;
+  }
+
+  async approveContractorDraft(
+    draftId: string, req: ApproveContractorDraftRequest, signal?: AbortSignal,
+  ): Promise<ApproveContractorDraftResponse> {
+    const draft = this.requirePendingContractorDraft(draftId);
+    if (draft.threadId !== req.threadId) {
+      throw new CommsHubApiError(409, "draft_thread_changed", "This draft now belongs to another conversation. Check it again");
+    }
+    const prepared = await this.prepareMessage({ threadId: draft.threadId, text: req.text }, signal);
+    const { hardBlocked, requiredConfirmations } = prepared.verdict;
+    if (hardBlocked || requiredConfirmations.some((kind) => !confirmed(kind, req))) return { draft, prepared };
+    const { outbox } = await this.sendMessage(
+      { ...req, draftId: prepared.draftId, textHash: prepared.textHash }, signal,
+    );
+    const approved: ContractorDraft = {
+      ...draft, state: "approved", sentText: req.text, delivery: { state: outbox.state, error: outbox.error },
+      decidedAt: Date.now(),
+    };
+    this.contractorDrafts.set(draftId, approved);
+    return { draft: approved, prepared: null };
+  }
+
+  async rejectContractorDraft(
+    draftId: string, req: RejectContractorDraftRequest = {}, signal?: AbortSignal,
+  ): Promise<RejectContractorDraftResponse> {
+    checkAbort(signal);
+    const rejected: ContractorDraft = {
+      ...this.requirePendingContractorDraft(draftId), state: "rejected", reason: req.reason ?? null,
+      decidedAt: Date.now(),
+    };
+    this.contractorDrafts.set(draftId, rejected);
+    return { draft: rejected };
+  }
+
   async search(query: SearchQuery, signal?: AbortSignal): Promise<SearchResponse> {
     checkAbort(signal);
     const needle = query.q.trim().toLowerCase();
@@ -1676,7 +1760,7 @@ function verdictFrom(findings: readonly GateFinding[]): GateVerdict {
   };
 }
 
-function confirmed(kind: RequiredConfirmation, req: SendMessageRequest): boolean {
+function confirmed(kind: RequiredConfirmation, req: Pick<SendMessageRequest, "confirmations">): boolean {
   const c = req.confirmations ?? {};
   switch (kind) {
     case "moneyOk":

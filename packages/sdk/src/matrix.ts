@@ -5,7 +5,7 @@ import type {
   AdapterDisplayMeta, AdapterHealth, AdapterManifest, AttachmentDownloadResult, BackfillOptions, ChannelId, AdapterSendRequest,
   AdapterReactionResult, AdapterSendResult, ChannelAdapter, CommsAttachment, CommsMessage, CommsReaction, FullReadEnvelope, HistoryOptions, InboundEvent, InboundThreadUpsert,
 } from "@comms-hub/contracts";
-import { MSGSCHEMA_VERSION } from "@comms-hub/contracts";
+import { MSGSCHEMA_VERSION, stripReplyFallback } from "@comms-hub/contracts";
 import { createHealthSnapshot } from "./helpers.ts";
 
 export interface MatrixOptions {
@@ -410,6 +410,12 @@ export class MatrixAdapter implements ChannelAdapter {
     };
   }
 
+  /** What the sender wrote or, for a file without a name of its own, its name. */
+  private bodyOf({ content }: MatrixEvent): string {
+    const body = content.body ?? "";
+    return content["m.relates_to"]?.["m.in_reply_to"] ? stripReplyFallback(body) : body;
+  }
+
   private mapAttachments(e: MatrixEvent): CommsAttachment[] {
     const c = e.content;
     if (!isMedia(c)) return [];
@@ -418,7 +424,7 @@ export class MatrixAdapter implements ChannelAdapter {
     const mime = typeof mimetype === "string" && mimetype ? mimetype : audio ? "audio/ogg" : null;
     return [{
       id: `${this.manifest.id}:${e.event_id}:media`, externalId: c.url,
-      name: c.filename || c.body || null, mime, size: Number.isFinite(size) ? size! : null,
+      name: c.filename || this.bodyOf(e) || null, mime, size: Number.isFinite(size) ? size! : null,
       transcriptStatus: audio || mime?.startsWith("audio/") ? "pending" : "none",
       ...(c["org.matrix.msc3245.voice"] && { isVoiceNote: true }),
     }];
@@ -427,13 +433,12 @@ export class MatrixAdapter implements ChannelAdapter {
   private mapMessage(e: MatrixEvent, room: Portal, thread: InboundThreadUpsert): CommsMessage {
     const mine = this.isSelf(e.sender);
     const reply = e.content["m.relates_to"]?.["m.in_reply_to"]?.event_id;
-    const body = e.content.body ?? "";
     return {
       id: this.manifest.id + ":" + e.event_id, externalId: e.event_id,
       channel: this.manifest.id, threadId: thread.externalId,
       sender: mine ? "Me" : room.members.get(e.sender) || (thread.isGroup ? e.sender : thread.title),
       senderId: e.sender, isFromMe: mine, ts: e.origin_server_ts,
-      text: reply ? body.replace(/^(?:>[^\n]*\n)+\n/, "") : body,
+      text: this.bodyOf(e),
       replyTo: reply ? { id: reply } : null,
       edits: [], deleted: false, reactions: [], attachments: this.mapAttachments(e), truncated: false,
       extra: {

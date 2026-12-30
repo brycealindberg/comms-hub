@@ -5,6 +5,7 @@ import {
   InboxIcon,
   MoonIcon,
   NewspaperIcon,
+  PencilLineIcon,
   RadioTowerIcon,
   RefreshCwIcon,
   SearchIcon,
@@ -22,7 +23,7 @@ import { cn } from "@/lib/utils";
 
 import { formatChannelLabel, formatChannelShort, getStatusTone, toneDotClass } from "./channelMeta";
 
-export type NavView = "needs-you" | "all" | "clients" | "noise" | "digest" | "channels";
+export type NavView = "needs-you" | "drafts" | "all" | "clients" | "noise" | "digest" | "channels";
 
 export type SidebarConnectionState =
   | "connecting"
@@ -37,6 +38,8 @@ export interface CommsSidebarProps {
   onSelectView: (view: NavView) => void;
   clientCount: number;
   needsYouCount: number;
+  /** Contractor drafts waiting for approval, or null to leave the view out. */
+  draftCount?: number | null;
   totalUnread: number;
   noiseCount: number;
   channels: readonly AdapterHealth[];
@@ -133,6 +136,7 @@ export function CommsSidebar({
   onSelectView,
   clientCount,
   needsYouCount,
+  draftCount = null,
   totalUnread,
   noiseCount,
   channels,
@@ -229,6 +233,16 @@ export function CommsSidebar({
             active={isView("needs-you")}
             onClick={() => onSelectView("needs-you")}
           />
+          {draftCount !== null && (
+            <NavItem
+              icon={<PencilLineIcon />}
+              label="Drafts to approve"
+              count={draftCount}
+              emphasis
+              active={isView("drafts")}
+              onClick={() => onSelectView("drafts")}
+            />
+          )}
           <NavItem
             icon={<InboxIcon />}
             label="All Inbox"

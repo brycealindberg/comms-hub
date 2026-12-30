@@ -89,6 +89,7 @@ Badges and alerts also have `success`, `warning` and `danger` variants, which us
 - **Channels:** Gmail (official API), WhatsApp (Matrix bridge), Telegram (custom HTTP bridge), Linear (webhook), iMessage (Mac Edge) and Upwork (remote edge, shown as degraded).
 - **Noise threads:** a newsletter and an OTP.
 - **Voice note:** includes a Whisper transcript.
+- **Contractor drafts:** two replies wait under "Drafts to approve".
 - **Outbox:** one item already sits in `queued (Mac Edge)`.
 - **Also seeded:** style profiles, contacts (one do-not-contact, one VIP hold), a digest and an SSE-style event stream.
 
