@@ -74,6 +74,7 @@ export {
   type HubServerHandle,
   type HubServerOptions,
 } from "./server/http.ts";
+export { shutDown } from "./server/shutdown.ts";
 export {
   classifyThread,
   type ThreadClassificationInput,
