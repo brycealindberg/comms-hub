@@ -197,7 +197,7 @@ export interface SendMessageResponse {
   readonly deduplicated: boolean;
 }
 
-export type ContractorDraftState = "pending" | "approved" | "rejected";
+export type ContractorDraftState = "pending" | "approved" | "rejected" | "withdrawn";
 
 /** A reply written by a contractor. Nothing is sent until the owner approves it. */
 export interface ContractorDraft {

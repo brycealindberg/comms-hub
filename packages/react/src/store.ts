@@ -46,6 +46,12 @@ export interface CommsHubClientLike extends Pick<
     | "listContractorDrafts"
     | "approveContractorDraft"
     | "rejectContractorDraft"
+    | "listContractors"
+    | "listContractorThreadOptions"
+    | "createContractor"
+    | "updateContractor"
+    | "removeContractor"
+    | "updateContractorGrants"
   >
 > {
   subscribeEvents: CommsHubClient["subscribeEvents"];

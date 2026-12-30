@@ -35,6 +35,10 @@ Every channel is off until you enable it in `comms.config.json`, and sending sta
 
 Use **Channels & Bridges → Webhooks** to [subscribe to incoming messages](docs/integrations.md#notify-an-agent-or-app) across all channels or filter by channel, account, client, thread, sender, conversation type, attachment or keyword. Test a paused subscription with sample data. Agents without a public URL can [poll individual message receipts](docs/integrations.md#catch-up-without-a-public-endpoint) through MCP or REST and resume after downtime.
 
+### Work with contractors
+
+Give a contractor their own page, and tools for their AI app, with only the conversations you choose. They write drafts, and nothing is sent until you approve it. See [Contractor access](docs/integrations.md#contractor-access) for the setup, including [MCP with Cloudflare Access](docs/integrations.md#connect-a-contractors-ai-app).
+
 ### Build a custom dashboard or frontend
 
 Run the built-in Base UI + shadcn web app or build your own UI on `@comms-hub/react` and `@comms-hub/contracts`:

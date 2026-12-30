@@ -24,7 +24,7 @@
     "start": "node src/main.ts",
     "dashboard": "node packages/dashboard/src/main.ts",
     "web:dev": "npm --prefix packages/web run dev",
-    "web:build": "npm --prefix packages/web run build",
+    "web:build": "npm --prefix packages/web run build && npm --prefix packages/web run build:contractor",
     "web:typecheck": "npm --prefix packages/web run typecheck",
     "web:serve": "node packages/dashboard/src/main.ts --public-dir packages/web/dist --spa",
     "edge:mac": "node packages/edge-mac/src/main.ts",

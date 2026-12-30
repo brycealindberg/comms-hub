@@ -3,7 +3,7 @@ import {
   verify as cryptoVerify,
   type JsonWebKey as CryptoJsonWebKey,
 } from "node:crypto";
-import type { CloudflareAccessConfig, ContractorPersonConfig } from "../config.ts";
+import type { CloudflareAccessConfig } from "../config.ts";
 
 export interface CloudflareJwtClaims {
   readonly iss?: string;
@@ -100,10 +100,7 @@ export async function verifyCloudflareJwtClaims(
   return null;
 }
 
-/** The contractor a login belongs to, if any. */
-export function contractorOf(
-  claims: CloudflareJwtClaims | null, people: readonly ContractorPersonConfig[],
-): ContractorPersonConfig | undefined {
-  const email = typeof claims?.email === "string" ? claims.email.trim().toLowerCase() : "";
-  return email ? people.find((person) => person.email === email) : undefined;
+/** The email of a login in lower case, or null when it has none, such as a service token. */
+export function loginEmail(claims: CloudflareJwtClaims | null): string | null {
+  return (typeof claims?.email === "string" && claims.email.trim().toLowerCase()) || null;
 }

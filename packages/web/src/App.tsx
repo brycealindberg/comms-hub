@@ -19,6 +19,7 @@ import {
   ContractorDraftsView,
   ConversationView,
   DigestView,
+  PeopleView,
   ThreadList,
   type NavView,
 } from "@/components/comms";
@@ -26,6 +27,7 @@ import { compareThreadsByDecisionPriority } from "@/components/comms/decisionMet
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { useContractorDrafts } from "@/hooks/use-contractor-drafts";
+import { usePeopleAccess } from "@/hooks/use-people-access";
 import { useTheme } from "@/hooks/use-theme";
 import { DemoCommsHubClient } from "@/lib/demoClient";
 import { createHubClient } from "@/lib/hubClient";
@@ -34,6 +36,7 @@ import { cn } from "@/lib/utils";
 const VIEW_TITLES: Record<NavView, string> = {
   "needs-you": "Needs You",
   drafts: "Drafts to approve",
+  people: "People & access",
   all: "All Inbox",
   clients: "Clients",
   noise: "Noise & Alerts",
@@ -48,6 +51,7 @@ function initialNavView(): NavView {
   if (
     param === "needs-you" ||
     param === "drafts" ||
+    param === "people" ||
     param === "all" ||
     param === "clients" ||
     param === "noise" ||
@@ -75,10 +79,12 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
   const { health, channels, features, loading: healthLoading, refresh: refreshHealth } = useHubHealth();
   const { profiles } = useProfiles();
   const contractorDrafts = useContractorDrafts();
+  const people = usePeopleAccess();
   const { theme, toggle: toggleTheme } = useTheme();
 
   const [activeView, setActiveView] = useState<NavView>(initialNavView);
   const [selectedClientId, setSelectedClientId] = useState<string | null>(initialClientId);
+  const [selectedPersonId, setSelectedPersonId] = useState<string | null>(null);
   const [selectedChannel, setSelectedChannel] = useState<string | null>(null);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(initialThreadId);
   const [mobilePane, setMobilePane] = useState<"list" | "thread">(() =>
@@ -209,6 +215,7 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
   const handleSelectView = useCallback((view: NavView) => {
     setActiveView(view);
     setSelectedClientId(null);
+    setSelectedPersonId(null);
     setSelectedChannel(null);
     setMobileNavOpen(false);
     setMobilePane("list");
@@ -229,7 +236,7 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
     setHighlightMessageId(messageId ?? null);
     setMobilePane("thread");
     setActiveView((curr) =>
-      curr === "drafts" || curr === "digest" || curr === "channels" || (curr === "clients" && selectedClientId === null)
+      curr === "drafts" || curr === "people" || curr === "digest" || curr === "channels" || (curr === "clients" && selectedClientId === null)
         ? "all"
         : curr,
     );
@@ -281,6 +288,8 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
     [clients],
   );
 
+  const channelIds = useMemo(() => channels.map(({ channel }) => channel), [channels]);
+
   const isInboxView =
     activeView === "needs-you" ||
     activeView === "all" ||
@@ -294,6 +303,7 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
       clientCount={namedClientCount}
       needsYouCount={needsYouClean.length}
       draftCount={contractorDrafts.enabled ? contractorDrafts.drafts.length : null}
+      showPeople={people.state.enabled}
       totalUnread={unreadSummary.totalUnread}
       noiseCount={noiseThreads.length}
       channels={channels}
@@ -499,6 +509,17 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
               onSelectThread={(id) => handleSelectThread(id)}
             />
           </div>
+        ) : activeView === "people" ? (
+          <div className="min-h-0 min-w-0">
+            <PeopleView
+              {...people}
+              drafts={contractorDrafts.drafts}
+              clients={clients}
+              channels={channelIds}
+              selectedPersonId={selectedPersonId}
+              onSelectPerson={setSelectedPersonId}
+            />
+          </div>
         ) : activeView === "digest" ? (
           <div className="min-h-0 min-w-0 overflow-y-auto">
             <DigestView channels={channels} onSelectThread={(id) => handleSelectThread(id)} />
@@ -524,6 +545,7 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
         channels={channels}
         onSelectThread={handleSelectThread}
         onSelectView={(view) => handleSelectView(view)}
+        showPeople={people.state.enabled}
       />
     </div>
   );

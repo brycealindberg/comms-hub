@@ -13,7 +13,7 @@ import { HubError } from "../errors.ts";
 import { CONTRACTOR_DRAFT_NOT_SENT, type ContractorDraftRecord } from "../store/sqliteStore.ts";
 import { UUID_RE, type CommsHub } from "../supervisor/hub.ts";
 
-const STATES: readonly string[] = ["pending", "approved", "rejected"] satisfies ContractorDraftState[];
+const STATES: readonly string[] = ["pending", "approved", "rejected", "withdrawn"] satisfies ContractorDraftState[];
 const MAX_REASON_CHARS = 1000;
 /** Matches no message id, so the race check asks when the thread has any message. */
 const SAW_NO_MESSAGE = "none";
@@ -24,14 +24,14 @@ function requireDraft(hub: CommsHub, id: string): ContractorDraftRecord {
   return draft;
 }
 
-function requireEnabled(hub: CommsHub): void {
+export function requireEnabled(hub: CommsHub): void {
   if (!hub.config.contractorAccess.enabled) {
     throw new HubError(409, "contractor_access_off", "Contractor access is turned off");
   }
 }
 
-function requireObject<T>(body: unknown): Partial<Record<keyof T, unknown>> {
-  if (!body || typeof body !== "object") throw new HubError(400, "invalid_request", "Expected a JSON object");
+export function requireObject<T>(body: unknown): Partial<Record<keyof T, unknown>> {
+  if (!body || typeof body !== "object" || Array.isArray(body)) throw new HubError(400, "invalid_request", "Expected a JSON object");
   return body as Partial<Record<keyof T, unknown>>;
 }
 

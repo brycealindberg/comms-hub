@@ -47,6 +47,15 @@ import type {
   WebhookOptions,
   WebhookResponse,
 } from "./api.ts";
+import type {
+  ContractorPersonResponse,
+  CreateContractorRequest,
+  ListContractorsResponse,
+  ListContractorThreadOptionsQuery,
+  ListContractorThreadOptionsResponse,
+  UpdateContractorGrantsRequest,
+  UpdateContractorRequest,
+} from "./contractor.ts";
 import type { CommsThread } from "./msgschema.ts";
 import type {
   ApproveContractorDraftRequest,
@@ -308,6 +317,36 @@ export class CommsHubClient {
     draftId: string, req: RejectContractorDraftRequest = {}, signal?: AbortSignal,
   ): Promise<RejectContractorDraftResponse> {
     return this.requestJson("POST", `/contractor-drafts/${encodeURIComponent(draftId)}/reject`, { body: req, signal });
+  }
+
+  listContractors(signal?: AbortSignal): Promise<ListContractorsResponse> {
+    return this.requestJson("GET", "/contractors", { signal });
+  }
+
+  listContractorThreadOptions(
+    query: ListContractorThreadOptionsQuery = {}, signal?: AbortSignal,
+  ): Promise<ListContractorThreadOptionsResponse> {
+    return this.requestJson("GET", "/contractor-threads", { query: { ...query }, signal });
+  }
+
+  createContractor(req: CreateContractorRequest, signal?: AbortSignal): Promise<ContractorPersonResponse> {
+    return this.requestJson("POST", "/contractors", { body: req, signal });
+  }
+
+  updateContractor(
+    personId: string, req: UpdateContractorRequest, signal?: AbortSignal,
+  ): Promise<ContractorPersonResponse> {
+    return this.requestJson("PATCH", `/contractors/${encodeURIComponent(personId)}`, { body: req, signal });
+  }
+
+  removeContractor(personId: string, signal?: AbortSignal): Promise<{ readonly ok: true }> {
+    return this.requestJson("DELETE", `/contractors/${encodeURIComponent(personId)}`, { signal });
+  }
+
+  updateContractorGrants(
+    personId: string, req: UpdateContractorGrantsRequest, signal?: AbortSignal,
+  ): Promise<ContractorPersonResponse> {
+    return this.requestJson("PUT", `/contractors/${encodeURIComponent(personId)}/grants`, { body: req, signal });
   }
 
   search(query: SearchQuery, signal?: AbortSignal): Promise<SearchResponse> {

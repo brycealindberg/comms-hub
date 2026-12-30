@@ -244,6 +244,11 @@ export class CommsHub {
       this.store.setMutedHandles(opts.config.mutedHandles);
     }
     this.store.syncClientsFromConfig(opts.config.clients);
+    this.store.seedContractorPeople(opts.config.contractorAccess.people, this.nowFn());
+    const both = this.store.listContractorPeople().find(({ email }) => opts.config.auth.tailscaleAllowedLogins.includes(email));
+    if (both && opts.config.contractorAccess.enabled) {
+      throw new Error(`Invalid config: ${both.email} is a contractor's email, and auth.tailscaleAllowedLogins would give it full access`);
+    }
     this.broker = opts.broker ?? new EventBroker();
     this.actions = new ActionService({
       store: this.store,
