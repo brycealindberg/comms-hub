@@ -19,7 +19,6 @@ import { requireEnabled, requireObject } from "./approvals.ts";
 
 const MAX_CHANGES = 100;
 const MAX_GRANTS_PER_CALL = 500;
-const EMAILS_READ_AT_ONCE = 5;
 const EMAIL_RE = /^[^\s@<>()[\]\\,;:"]+@[^\s@<>()[\]\\,;:"]+\.[^\s@<>()[\]\\,;:".]+$/;
 
 const invalid = (message: string) => new HubError(400, "invalid_request", message);
@@ -186,12 +185,9 @@ async function refreshNewEmail(hub: CommsHub, id: string, grants: readonly Contr
     const thread = hub.store.getThread(threadId);
     return thread?.channel === "gmail" && hub.store.contractorVisibleFrom(id, threadId) === null ? [thread] : [];
   });
-  try {
-    for (let i = 0; i < mails.length; i += EMAILS_READ_AT_ONCE) {
-      await Promise.all(mails.slice(i, i + EMAILS_READ_AT_ONCE).map((thread) => hub.refreshEmail(thread)));
-    }
-  } catch (err) {
-    console.error("comms-hub: could not read an email conversation again before sharing it:", err);
+  const [failure] = await hub.refreshEmails(mails);
+  if (failure) {
+    console.error("comms-hub: could not read an email conversation again before sharing it:", failure.error);
     throw new HubError(503, "email_unavailable", "The email could not be read again, so nothing was changed. Try again later");
   }
 }

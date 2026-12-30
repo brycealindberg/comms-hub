@@ -162,6 +162,13 @@ export type InboundEvent =
       readonly externalThreadId: string;
       readonly unreadCount: number;
       readonly cursor?: string | null;
+    }
+  | {
+      /** The channel cannot say everything that changed before this moment, so a label the hub holds can be out of date. */
+      readonly kind: "history.lost";
+      readonly channel: ChannelId;
+      readonly accountId: string;
+      readonly cursor?: string | null;
     };
 
 export interface HistoryOptions {

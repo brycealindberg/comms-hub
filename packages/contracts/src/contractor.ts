@@ -191,6 +191,8 @@ export interface ContractorMessagesResponse {
   readonly more: string | null;
   /** The start of what this person can see. Pages with different starts do not belong together. */
   readonly visibleFrom: number;
+  /** Changes when a message is taken away or comes back. Pages with different ones do not belong together either. */
+  readonly revision: string;
 }
 
 /** Marks everything up to this message as read. */

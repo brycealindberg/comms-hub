@@ -258,6 +258,8 @@ interface ReplyContext {
   readonly subject: string | null;
   readonly inReplyTo: string | null;
   readonly references: string | null;
+  /** The answered email is a draft or in the trash or spam now. */
+  readonly isHidden: boolean;
 }
 
 const REPLY_METADATA_QUERY =
@@ -903,6 +905,8 @@ export class GmailAdapter implements ChannelAdapter {
     const profile = await this.requestJson<GmailProfileResponse>(account, "/users/me/profile");
     // WARNING: The cursor is the history from before the listing, as in the incremental sync.
     const { historyId } = profile;
+    // The listing does not have every conversation, and nothing reports what changed in the others before this cursor.
+    yield { kind: "history.lost", channel: "gmail", accountId: account.accountId };
 
     const queryParams = new URLSearchParams({
       maxResults: String(this.maxThreadsPerSync),
@@ -1363,6 +1367,7 @@ export class GmailAdapter implements ChannelAdapter {
       subject: subjHeader ? ensureReplySubject(subjHeader) : null,
       inReplyTo: getHeader(headers, "Message-ID"),
       references: getHeader(headers, "References"),
+      isHidden: (target.labelIds ?? []).some((label) => HIDING_LABELS.includes(label)),
     };
   }
 
@@ -1599,6 +1604,12 @@ export class GmailAdapter implements ChannelAdapter {
       threadIdForSend = target.threadId;
       try {
         const ctx = await this.loadReplyContext(account, target.threadId, req.replyToExternalId);
+        if (expectedRecipient !== undefined && ctx?.isHidden) {
+          return {
+            outcome: "failed_before_send",
+            error: "Not sent. The email this answers is a draft or in the trash or spam now",
+          };
+        }
         if (ctx) {
           if (mode === "reply_all") {
             const assembled = assembleReplyAllRecipients({

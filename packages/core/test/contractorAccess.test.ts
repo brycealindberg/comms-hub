@@ -106,7 +106,7 @@ test("each person sees only their own threads, whichever way they ask", async (t
     // A cursor from another thread gives the same answer as one that does not exist.
     const [foreign, unknown] = await Promise.all([other.messageId, "msg_none"].map((before) =>
       get(`/api/threads/${own.threadId}/messages?before=${before}`, who)));
-    assert.deepEqual(foreign!.body, { messages: [], more: null, visibleFrom: FLOOR });
+    assert.deepEqual(foreign!.body, { messages: [], more: null, visibleFrom: FLOOR, revision: "" });
     assert.deepEqual(unknown!.body, foreign!.body);
   }
 });
@@ -199,7 +199,7 @@ test("a message at or before visibleFrom does not exist, and one a millisecond a
 
   const empty = (await get("/api/threads")).body.threads[0];
   assert.deepEqual([empty.title, empty.lastMessagePreview, empty.lastMessageAt], ["Talk with ana", null, null]);
-  assert.deepEqual((await get(`/api/threads/${threadId}/messages`)).body, { messages: [], more: null, visibleFrom: FLOOR });
+  assert.deepEqual((await get(`/api/threads/${threadId}/messages`)).body, { messages: [], more: null, visibleFrom: FLOOR, revision: "" });
   await saveDraft(threadId, { text: "First", clientRequestId: crypto.randomUUID() });
   assert.equal(hub.store.listContractorDrafts()[0]!.sinceMessageId, null);
 
@@ -215,10 +215,13 @@ test("a message at or before visibleFrom does not exist, and one a millisecond a
   assert.equal(page.body.more, null);
   assert.equal((await get(`/api/threads/${threadId}/messages?limit=1`)).body.more, page.body.messages[1].id);
   for (const before of [first.messageId, old.messageId]) {
-    assert.deepEqual((await get(`/api/threads/${threadId}/messages?before=${before}`)).body, { messages: [], more: null, visibleFrom: FLOOR });
+    assert.deepEqual((await get(`/api/threads/${threadId}/messages?before=${before}`)).body, { messages: [], more: null, visibleFrom: FLOOR, revision: "" });
   }
   assert.equal((await raw("GET", `/api/attachments/${old.messageId}.0`, SAM)).text, NOT_FOUND);
   assert.equal((await raw("GET", `/api/attachments/${first.messageId}.0`, SAM)).status, 200);
+
+  hub.store.markMessageDeletedById(old.messageId);
+  assert.equal((await get(`/api/threads/${threadId}/messages`)).body.revision, "", "deleting an older message must not show");
 
   // A deleted newest message must not bring an older one back as the preview.
   database(hub).prepare("UPDATE messages SET ts = ? WHERE thread_id = ? AND ts > ?").run(FLOOR - 1, threadId, FLOOR + 1);
@@ -285,7 +288,7 @@ test("a message the hub sent counts only if it was also prepared after visibleFr
     const page = await get(`/api/threads/${threadId}/messages`);
     assert.deepEqual(page.body.messages.map((message: Json) => message.text).sort(), ["Answer", ...others, "Prepared after it"]);
     assert.deepEqual(page.body.messages.at(-1).quote, { id: null, sender: null, text: null });
-    assert.deepEqual((await get(`/api/threads/${threadId}/messages?before=${old}`)).body, { messages: [], more: null, visibleFrom: FLOOR });
+    assert.deepEqual((await get(`/api/threads/${threadId}/messages?before=${old}`)).body, { messages: [], more: null, visibleFrom: FLOOR, revision: "" });
     const found = async (q: string) => (await get(`/api/search?channel=${channel}&q=${q}`)).body.hits.map((hit: Json) => hit.snippet);
     assert.deepEqual([await found("prepared"), await found(MARKER)], [["Prepared after it"], []]);
   }
@@ -358,7 +361,7 @@ test("responses hold exactly the allowed fields and none of the owner's private 
   assert.deepEqual(new Set(keyPaths({ ...messages.body, messages: plain })), new Set([
     ...["id", "threadId", "sender", "fromOwner", "sentAt", "text", "deleted", "edited", "quote", "quote.id", "quote.sender", "quote.text",
       "attachments[].id", "attachments[].name", "attachments[].isImage", "attachments[].size", "attachments[].transcript",
-      "reactions[].emoji", "reactions[].count"].map((name) => `messages[].${name}`), "more", "visibleFrom",
+      "reactions[].emoji", "reactions[].count"].map((name) => `messages[].${name}`), "more", "visibleFrom", "revision",
   ]));
   const draftKeys = ["id", "threadId", "text", "state", "changed", "reason", "createdAt"];
   assert.deepEqual(keyPaths(drafts.body), draftKeys.map((name) => `drafts[].${name}`));

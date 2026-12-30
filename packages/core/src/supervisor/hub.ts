@@ -101,6 +101,8 @@ const yieldToEventLoop = (): Promise<void> => new Promise<void>(resolve => setIm
 const CUSTOM_EDGE_PREFIX = "edge:";
 const FAST_FOLLOW_UP_MS = 1500;
 const MIN_POLL_GAP_MS = 250;
+const EMAILS_READ_AT_ONCE = 5;
+const EMAIL_READ_ATTEMPTS = 3;
 const SYNC_NOW_TIMEOUT_MS = 25_000;
 
 interface RealtimeAdapter {
@@ -209,6 +211,7 @@ export class CommsHub {
   private readonly realtimeStops: (() => void)[] = [];
   private readonly syncTimeoutMs: number;
   private readonly syncingChannels = new Set<ChannelId>();
+  private unreadableEmail: ReadonlySet<string> = new Set();
   readonly nowFn: () => number;
   private macEdgeLastSeenAt: number | null = null;
   private readonly macFiles = new EdgeFileRequests();
@@ -468,6 +471,8 @@ export class CommsHub {
       this.broker.publish({ kind: "channel.health", health: degraded });
       return { ingested, created };
     } finally {
+      // Also after a failure, because one Gmail account can fail while another works.
+      if (channel === "gmail") await this.readSharedEmail();
       this.syncingChannels.delete(channel);
     }
   }
@@ -1121,19 +1126,77 @@ export class CommsHub {
     const label = req.action === "trash" ? "TRASH" : req.action === "add_label" ? req.label!.trim().toUpperCase() : null;
     if (result.ok && thread.channel === "gmail" && (label === "TRASH" || label === "SPAM")) {
       // The next sync reports it too, but a contractor must not see these emails until then.
-      for (const message of this.store.labelThread(thread.id, label)) {
+      for (const message of this.store.labelThread(thread, label)) {
         this.broker.publish({ kind: "message.updated", threadId: thread.id, message });
       }
     }
     return { ...result, threadId, action: req.action };
   }
 
-  /** Reads the labels and senders of an email conversation again. An older version stored them once and never updated them. */
-  async refreshEmail(thread: CommsThread): Promise<void> {
+  /**
+   * Makes the hub hold what Gmail holds of an email conversation now: labels, senders, new emails, and which ones are gone.
+   * Contractors who have it can see it from then on.
+   */
+  private async refreshEmail(thread: CommsThread): Promise<void> {
     const adapter = this.adapters.get(thread.channel);
-    if (!adapter) return;
-    const { messages } = await adapter.fetchThreadHistory(thread.externalId, { accountId: thread.accountId });
-    this.store.refreshMessageExtras(thread, messages);
+    if (!adapter) throw new Error(`This hub has no ${thread.channel} adapter`);
+    const { channel, accountId, externalId: externalThreadId } = thread;
+    for (let attempt = 0; attempt < EMAIL_READ_ATTEMPTS; attempt += 1) {
+      const held = this.store.listExternalMessages(thread.id);
+      const revision = this.store.mailRevision(thread);
+      const { messages, complete, thread: found } = await adapter.fetchThreadHistory(externalThreadId, { accountId });
+      // Everything that is missing counts as deleted, so half an answer must not be used.
+      if (!complete || messages.length === 0) throw new Error("Gmail did not return the whole conversation");
+      // The hub heard about a change while it waited. This answer can be from before it.
+      if (this.store.mailRevision(thread) !== revision) continue;
+      const present = new Set(messages.map(({ externalId }) => externalId));
+      // A sent email has a local id until Gmail reports it.
+      const listed = held.filter(({ externalId, deleted }) => !deleted && !externalId.startsWith("local_"));
+      const gone = listed.filter(({ externalId }) => !present.has(externalId));
+      // WARNING: What is gone is deleted for the owner too, so an answer about something else must not count.
+      if (listed.length > 0 && gone.length === listed.length) throw new Error("Gmail returned none of the emails the hub holds");
+      this.store.refreshMessageExtras(thread, messages);
+      const known = new Set(held.map(({ externalId }) => externalId));
+      for (const message of messages) {
+        if (known.has(message.externalId)) continue;
+        this.ingestInboundEvent({
+          kind: "message.upserted", channel, accountId, message,
+          thread: {
+            externalId: externalThreadId, accountId, title: found.title, isGroup: found.isGroup,
+            participantHandles: found.participantHandles ?? [],
+          },
+        });
+      }
+      for (const { externalId } of gone) {
+        this.ingestInboundEvent({ kind: "message.deleted", channel, accountId, externalThreadId, externalMessageId: externalId });
+      }
+      this.store.setMailCurrent(thread.id);
+      return;
+    }
+    throw new Error("The conversation kept changing while it was read");
+  }
+
+  /** Reads each conversation again and returns those that could not be read. */
+  async refreshEmails(threads: readonly CommsThread[]): Promise<{ readonly thread: CommsThread; readonly error: unknown }[]> {
+    const failures: { readonly thread: CommsThread; readonly error: unknown }[] = [];
+    for (let i = 0; i < threads.length; i += EMAILS_READ_AT_ONCE) {
+      await Promise.all(threads.slice(i, i + EMAILS_READ_AT_ONCE).map((thread) =>
+        this.refreshEmail(thread).catch((error: unknown) => void failures.push({ thread, error }))));
+    }
+    return failures;
+  }
+
+  /** Shared email stays hidden after a start and after Gmail lost its history, until this has read it. */
+  private async readSharedEmail(): Promise<void> {
+    if (!this.config.contractorAccess.enabled) return;
+    const failures = await this.refreshEmails(this.store.listSharedMailToRead());
+    for (const { thread, error } of failures) {
+      if (!this.unreadableEmail.has(thread.id)) {
+        console.error(`comms-hub: shared email ${thread.id} stays hidden, because it could not be read again:`, error);
+      }
+    }
+    // Each sync tries again, and one line per conversation is enough.
+    this.unreadableEmail = new Set(failures.map(({ thread }) => thread.id));
   }
 
   async handleWebhook(req: AdapterWebhookRequest): Promise<number> {
@@ -1146,6 +1209,7 @@ export class CommsHub {
       throw new HubError(400, "invalid_channel", "Webhook returned events for a different channel");
     }
     for (const event of events) await this.ingestInboundEvent(event).transcription;
+    if (req.channel === "gmail") await this.readSharedEmail();
     if (this.config.channels[req.channel]?.mode === "webhook") await this.recordPushHealth(req.channel, adapter);
     return events.length;
   }
@@ -1403,6 +1467,7 @@ export class CommsHub {
       attachmentTexts,
       sinceMessageId: req.sinceMessageId,
       newChatTo,
+      recipient: expectedRecipient,
       profile,
       phase: "prepare",
       source: req.source ?? "api",
@@ -1564,6 +1629,7 @@ export class CommsHub {
       attachmentTexts,
       sinceMessageId: draft.sinceMessageId,
       newChatTo: draft.newChatTo,
+      recipient: expectedRecipient,
       profile: this.resolveProfile(profileId),
       overrideStyleReason: req.overrideStyleReason ?? req.confirmations?.overrideReason,
       approvals: req.confirmations,

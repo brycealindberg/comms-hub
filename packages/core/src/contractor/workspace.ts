@@ -226,6 +226,7 @@ export function createContractorWorkspace(hub: CommsHub) {
       return {
         messages: messages.map((message) => messageView(allowed, message, names)), more: more ? messages[0]!.id : null,
         visibleFrom: allowed.visibleFrom,
+        revision: store.visibleRevision(allowed.thread, allowed.visibleFrom),
       };
     },
 
@@ -248,7 +249,8 @@ export function createContractorWorkspace(hub: CommsHub) {
       }
       const allowed = requireThread(person, threadId);
       const { thread, visibleFrom } = allowed;
-      if (thread.channel === "gmail" && !mailRecipient(store, thread)) {
+      // A repeat of a request that was saved gets the same draft back, also when there is no one to answer any more.
+      if (thread.channel === "gmail" && !store.hasContractorDraft(person.id, clientRequestId) && !mailRecipient(store, thread)) {
         throw new Refusal(409, "no_recipient",
           "This email conversation has no email from one other person that a reply could go to");
       }

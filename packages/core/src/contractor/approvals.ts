@@ -177,6 +177,13 @@ export async function approveContractorDraft(
     }
     if (state !== "failed_before_send") throw err;
   }
+  const thread = answered && hub.store.getThread(threadId);
+  if (thread && hub.store.getOutboxByDraftId(prepared.draftId)?.state === "failed_before_send") {
+    // Gmail can know something about the answered email that the hub does not, and the owner must see who is next.
+    for (const { error } of await hub.refreshEmails([thread])) {
+      console.error("comms-hub: could not read an email conversation again after a reply was not sent:", error);
+    }
+  }
   hub.store.releaseFailedContractorDrafts();
   return { draft: toPublic(hub, requireDraft(hub, id)), prepared: null };
 }

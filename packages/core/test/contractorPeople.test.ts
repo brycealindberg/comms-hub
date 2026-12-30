@@ -154,7 +154,7 @@ test("a change to a person or their list applies on the next request, on both li
   await client.updateContractorGrants(sam.id, { remove: [ana] });
   assert.deepEqual(await now(), [200, 404, 401]);
   await client.updateContractorGrants(sam.id, { set: [{ threadId: ana, visibleFrom: NOW }] });
-  assert.deepEqual((await get(messages)).body, { messages: [], more: null, visibleFrom: NOW });
+  assert.deepEqual((await get(messages)).body, { messages: [], more: null, visibleFrom: NOW, revision: "" });
 
   await client.updateContractor(sam.id, { enabled: false });
   assert.deepEqual(await now(), [401, 401, 401]);

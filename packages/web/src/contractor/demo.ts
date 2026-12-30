@@ -243,7 +243,7 @@ export class DemoContractorClient implements ContractorClient {
     const all = this.messagesOf(this.find(threadId));
     const end = before ? Number(before) : all.length;
     const start = Math.max(0, end - PAGE);
-    return { messages: all.slice(start, end), more: start > 0 ? String(start) : null, visibleFrom: 0 };
+    return { messages: all.slice(start, end), more: start > 0 ? String(start) : null, visibleFrom: 0, revision: "" };
   }
 
   async markRead(threadId: string) {

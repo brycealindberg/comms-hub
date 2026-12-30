@@ -169,8 +169,9 @@ export function PersonPage({
   const clientIds = groups.map(({ id }) => id).filter((id) => id !== UNSORTED);
   const { suggestions, failed, refresh, ignore } = useClientSuggestions(person.id, clientIds);
   const shared = new Set(person.grants.map(({ threadId }) => threadId));
-  // Taken away from another window while its start date is being changed.
-  if (dialog !== null && typeof dialog === "object" && !isSharedWhole(dialog.option) && !shared.has(dialog.grant.threadId)) {
+  // Taken away from another window while its start date is being changed. A new email conversation is not in the list yet.
+  if (dialog !== null && typeof dialog === "object" && !shared.has(dialog.grant.threadId) &&
+      !(isSharedWhole(dialog.option) && dialog.grant.visibleFrom === 0)) {
     setDialog(null);
   }
   const fresh = suggestions
@@ -180,8 +181,8 @@ export function PersonPage({
   const save = (work: Promise<void>, saved?: Parameters<Notify>[0]) =>
     void work.then(() => saved && notify(saved), (err: unknown) => notify(notSaved(err)));
 
-  const share = (option: ContractorThreadOption) =>
-    save(store.updateGrants(person.id, { set: [{ ...grantFor(option, "now"), expected: null }] }, [option]), {
+  const share = (option: ContractorThreadOption, expected: number | null = null) =>
+    save(store.updateGrants(person.id, { set: [{ ...grantFor(option, "now"), expected }] }, [option]), {
       tone: "success",
       text: isSharedWhole(option)
         ? `${person.name} can see the whole conversation ${option.title}.`
@@ -474,7 +475,7 @@ export function PersonPage({
           onClose={() => setDialog(null)}
           onSave={() => {
             setDialog(null);
-            share(dialog.option);
+            share(dialog.option, dialog.grant.visibleFrom || null);
           }}
         />
       )}

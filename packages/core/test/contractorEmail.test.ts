@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
 import { CommsHubApiError, type ChannelAdapter, type CommsMessage } from "@comms-hub/contracts";
-import { createContractorServer } from "../src/index.ts";
+import { createContractorServer, type CommsHub } from "../src/index.ts";
 import {
   KIM, NOW, SAM, database, fetchImpl, file, person, receive, receiveMail, setup, snapshot,
 } from "./contractorHelpers.ts";
@@ -20,6 +20,16 @@ const refusedWith = (status: number, code: string) => (err: unknown) => {
   assert.deepEqual([err.status, err.code], [status, code]);
   return true;
 };
+
+const stored = (hub: CommsHub, threadId: string) => hub.store.getThreadMessages(threadId, { limit: 100 })!.messages;
+
+const relabeled = (message: CommsMessage, ...labelIds: readonly string[]): CommsMessage =>
+  ({ ...message, extra: { ...message.extra, labelIds } });
+
+const reportLabels = (hub: CommsHub, externalMessageId: string, change: { readonly added?: readonly string[]; readonly removed?: readonly string[] }) =>
+  hub.ingestInboundEvent({
+    kind: "message.labels", channel: "gmail", accountId: "default", externalThreadId: "mail", externalMessageId, ...change,
+  });
 
 /** One email conversation that Sam sees whole, with one email from Ana. */
 async function withMail(t: TestContext, opts: Options = {}) {
@@ -207,11 +217,169 @@ test("sharing reads the email again first, so what was deleted or trashed before
   assert.deepEqual((await get("/api/threads")).body.threads[0].replyTo, { name: "Ana Lopez" });
 });
 
+test("sharing takes over what Gmail has: what is gone there goes, and a new email counts for the reply", async (t) => {
+  let answer: readonly CommsMessage[] = [];
+  const { hub, client, share, get, raw, saveDraft } = await setup(t, { onHistory: () => answer });
+  const { threadId } = receiveMail(hub, { externalId: "m1", text: "Still here", ts: NOW - 5 });
+  const gone = receiveMail(hub, { externalId: "m2", text: "Removed words", ts: NOW - 4, attachments: [file("removed")] });
+  receiveMail(hub, { externalId: "local_1", text: "Just sent", ts: NOW - 3, isFromMe: true, labelIds: ["SENT"] });
+  receiveMail(hub, { externalId: "m3", text: "Arrives now", ts: NOW - 2, answers: [BEN] }, "elsewhere");
+  const { threadId: elsewhere } = receiveMail(hub, { externalId: "m4", text: "Elsewhere", ts: NOW - 2 }, "elsewhere");
+  const [kept] = stored(hub, threadId);
+  answer = [kept!, { ...kept!, externalId: "m5", text: "The newest", ts: NOW - 1, extra: { labelIds: ["INBOX"], replyTo: [BEN] } }];
+  share(person("sam", []));
+  await client.updateContractorGrants("sam", { set: [{ threadId, visibleFrom: 0 }] });
+
+  const { messages } = (await get(`/api/threads/${threadId}/messages`)).body;
+  assert.deepEqual(messages.filter((message: Json) => !message.deleted).map((message: Json) => message.text),
+    ["Still here", "Just sent", "The newest"]);
+  assert.doesNotMatch(JSON.stringify(messages), /Removed words|removed\.pdf/);
+  assert.equal((await raw("GET", `/api/attachments/${gone.messageId}.0`, SAM)).status, 404);
+  assert.deepEqual((await get("/api/search?q=removed")).body.hits, []);
+  assert.deepEqual((await get("/api/threads")).body.threads[0].replyTo, { name: "Ben Ortiz" });
+  await saveDraft(threadId, { text: "Hi", clientRequestId: randomUUID() });
+  assert.equal((await client.listContractorDrafts()).drafts[0]!.recipient!.address, "ben@example.test");
+  assert.equal(stored(hub, elsewhere).some(({ deleted }) => deleted), false);
+});
+
+test("an email that cannot be read whole is not shared, and nothing changes", async (t) => {
+  const { hub, client, share } = await setup(t);
+  const { threadId } = receiveMail(hub, { externalId: "m1", text: "Hello" });
+  share(person("sam", []));
+  const before = snapshot(hub);
+  const adapters = (hub as unknown as { adapters: Map<string, Writable<ChannelAdapter>> }).adapters;
+  const gmail = adapters.get("gmail")!;
+  const read = gmail.fetchThreadHistory;
+  const refused = async (why: string) => {
+    await assert.rejects(client.updateContractorGrants("sam", { set: [{ threadId, visibleFrom: 0 }] }), refusedWith(503, "email_unavailable"), why);
+    assert.equal(snapshot(hub), before, why);
+  };
+  gmail.fetchThreadHistory = async (...args) => ({ ...await read(...args), complete: false });
+  await refused("half an answer");
+  gmail.fetchThreadHistory = async (...args) => ({ ...await read(...args), messages: [] });
+  await refused("an empty answer");
+  gmail.fetchThreadHistory = async (...args) => {
+    const answer = await read(...args);
+    return { ...answer, messages: answer.messages.map((message) => ({ ...message, externalId: `other-${message.externalId}` })) };
+  };
+  await refused("an answer without any email the hub holds");
+  adapters.delete("gmail");
+  await refused("no one here reads Gmail");
+});
+
+test("an answer from before a change does not undo it", async (t) => {
+  let reads = 0;
+  let keepsChanging = false;
+  const { hub, client, share, get } = await setup(t, {
+    onHistory: () => {
+      reads += 1;
+      const answer = stored(hub, threadId);
+      if (reads === 1 || keepsChanging) reportLabels(hub, "m1", reads % 2 ? { added: ["TRASH"] } : { removed: ["TRASH"] });
+      return answer;
+    },
+  });
+  const { threadId } = receiveMail(hub, { externalId: "m1", text: "Moved to the trash", ts: NOW - 2 });
+  receiveMail(hub, { externalId: "m2", text: "Hello", ts: NOW - 1 });
+  share(person("sam", []));
+  const set = [{ threadId, visibleFrom: 0 }];
+  await client.updateContractorGrants("sam", { set });
+  assert.equal(reads, 2);
+  assert.deepEqual((await get(`/api/threads/${threadId}/messages`)).body.messages.map((message: Json) => message.text), ["Hello"]);
+
+  await client.updateContractorGrants("sam", { remove: [threadId] });
+  keepsChanging = true;
+  await assert.rejects(client.updateContractorGrants("sam", { set }), refusedWith(503, "email_unavailable"));
+});
+
+test("shared email that was not read from Gmail stays hidden until a sync has read it", async (t) => {
+  let answer: readonly CommsMessage[] | null = null;
+  const { hub, get, raw, callTool } = await setup(t, {
+    onHistory: () => {
+      if (!answer) throw new Error("Gmail is down");
+      return answer;
+    },
+  });
+  const { threadId } = receiveMail(hub, { externalId: "m1", text: "Still here", ts: NOW - 2 });
+  receiveMail(hub, { externalId: "m2", text: "Trashed since", ts: NOW - 1 });
+  // As the config list does it, so without the check that the app makes.
+  hub.store.addContractorPerson(person("sam", []), NOW);
+  hub.store.updateContractorGrants("sam", [{ threadId, visibleFrom: 0 }], [], NOW);
+  const isHidden = async (why: string) => {
+    assert.deepEqual((await get("/api/threads")).body.threads, [], why);
+    assert.equal((await raw("GET", `/api/threads/${threadId}/messages`, SAM)).status, 404, why);
+    assert.deepEqual((await callTool("comms_search", { query: "still" })).value.hits, [], why);
+  };
+  const errors = t.mock.method(console, "error", () => {});
+  await isHidden("before the first sync");
+  await hub.syncChannel("gmail");
+  await hub.syncChannel("gmail");
+  await isHidden("Gmail did not answer");
+  assert.equal(errors.mock.callCount(), 1, "one line for the conversation, not one for each sync");
+
+  const [first, second] = stored(hub, threadId);
+  answer = [first!, relabeled(second!, "TRASH")];
+  await hub.syncChannel("gmail");
+  const texts = async () => (await get(`/api/threads/${threadId}/messages`)).body.messages.map((message: Json) => message.text);
+  assert.deepEqual(await texts(), ["Still here"]);
+
+  // Gmail no longer has every change since the last sync, so what the hub holds proves nothing.
+  answer = null;
+  hub.ingestInboundEvent({ kind: "history.lost", channel: "gmail", accountId: "someone-else" });
+  assert.deepEqual(await texts(), ["Still here"]);
+  hub.ingestInboundEvent({ kind: "history.lost", channel: "gmail", accountId: "default" });
+  await isHidden("after the history was lost");
+  answer = [relabeled(first!, "SPAM"), relabeled(second!, "INBOX")];
+  await hub.syncChannel("gmail");
+  assert.deepEqual(await texts(), ["Trashed since"]);
+});
+
+test("an answer from before Gmail lost its history does not count", async (t) => {
+  let reads = 0;
+  const { hub, client, share, get } = await setup(t, {
+    onHistory: () => {
+      reads += 1;
+      const answer = stored(hub, threadId).map((message) => reads === 1 ? message : relabeled(message, "SPAM"));
+      if (reads === 1) hub.ingestInboundEvent({ kind: "history.lost", channel: "gmail", accountId: "default" });
+      return answer;
+    },
+  });
+  const { threadId } = receiveMail(hub, { externalId: "m1", text: "Hello" });
+  share(person("sam", []));
+  await client.updateContractorGrants("sam", { set: [{ threadId, visibleFrom: 0 }] });
+  assert.deepEqual([reads, (await get(`/api/threads/${threadId}/messages`)).body.messages], [2, []]);
+});
+
+test("the page can tell that a message it loaded earlier was taken away", async (t) => {
+  const { hub, get, threadId } = await withMail(t);
+  const revision = async () => (await get(`/api/threads/${threadId}/messages`)).body.revision as string;
+  const first = await revision();
+  receiveMail(hub, { externalId: "m2", text: "One more", ts: NOW });
+  receiveMail(hub, { externalId: "m3", text: "The owner is writing", ts: NOW, isFromMe: true, labelIds: ["DRAFT"] });
+  assert.equal(await revision(), first, "a new email or an unsent one takes nothing away");
+  reportLabels(hub, "m1", { added: ["TRASH"] });
+  const second = await revision();
+  assert.notEqual(second, first);
+  reportLabels(hub, "m1", { removed: ["TRASH"] });
+  assert.equal(await revision(), first);
+  reportLabels(hub, "m2", { added: ["SPAM"] });
+  assert.ok(![first, second].includes(await revision()), "another email than before");
+  reportLabels(hub, "m2", { removed: ["SPAM"] });
+  hub.ingestInboundEvent({ kind: "message.deleted", channel: "gmail", accountId: "default", externalThreadId: "mail", externalMessageId: "m1" });
+  assert.notEqual(await revision(), first);
+});
+
+test("hidden emails do not use up the matches that a search checks", async (t) => {
+  const { hub, threadId } = await withMail(t);
+  receiveMail(hub, { externalId: "m2", text: "The plan in the trash", ts: NOW, labelIds: ["TRASH"] });
+  const hits = [...hub.store.searchVisibleMessages("sam", "plan", null, 1)];
+  assert.deepEqual(hits.map(({ thread, message }) => [thread.id, message.externalId]), [[threadId, "m1"]]);
+});
+
 test("what changed while the email was read again counts when it is shared", async (t) => {
   const context = await setup(t, {
     onHistory: () => {
       context.hub.store.removeContractorPerson(context.hub.store.listContractorPeople().find(({ id }) => id === "sam")!, NOW);
-      return [];
+      return stored(context.hub, threadId);
     },
   });
   const { threadId } = receiveMail(context.hub, { text: "Hello" });
@@ -294,6 +462,57 @@ test("when the email it answers is gone, the approval is refused and the draft s
   await assert.rejects(approve("ana@example.test"), refusedWith(409, "draft_recipient_changed"));
   const { state, recipient } = await listed();
   assert.deepEqual([state, recipient, sent], ["pending", null, []]);
+});
+
+test("a repeat of a saved request gets the same draft, also when there is no one to answer any more", async (t) => {
+  const { hub, threadId, saveDraft } = await withMail(t);
+  const request = { text: "Thanks", clientRequestId: randomUUID() };
+  const first = await saveDraft(threadId, request);
+  reportLabels(hub, "m1", { added: ["TRASH"] });
+  const again = await saveDraft(threadId, request);
+  assert.deepEqual([first.status, again.status, again.body], [201, 200, first.body]);
+  const other = await saveDraft(threadId, { ...request, text: "Something else" });
+  assert.deepEqual([other.status, other.body.error?.code ?? other.body.code], [409, "client_request_id_conflict"]);
+  const fresh = await saveDraft(threadId, { ...request, clientRequestId: randomUUID() });
+  assert.deepEqual([fresh.status, fresh.body.error?.code ?? fresh.body.code], [409, "no_recipient"]);
+});
+
+test("the contact rules count for the address a reply goes to, also when only Reply-To names it", async (t) => {
+  const HELD = { name: "Ana Lopez", email: "Ana.Private@example.test" };
+  const answersHeld = { externalId: "m2", text: "Answer me here", ts: NOW, answers: [{ ...HELD, email: "ana.private@example.test" }] };
+  const blocked = [{ name: "Private Ana", handles: [HELD.email] }];
+  const byConfig = { config: { channels: { gmail: { enabled: true, allowSends: true, allowGroupSends: true } }, policy: { doNotContact: blocked } } };
+  for (const isGroup of [false, true]) {
+    const { hub, approve, sent, listed } = await withMailDraft(t, byConfig);
+    receiveMail(hub, answersHeld, "mail", { isGroup });
+    const { prepared } = await approve("ana.private@example.test", { confirmations: { raceOk: true } });
+    assert.deepEqual([prepared?.verdict.hardBlocked, prepared?.verdict.findings.some(({ code }) => code === "dnc_blocked")], [true, true]);
+    assert.deepEqual([sent, (await listed()).state], [[], "pending"]);
+  }
+
+  const { hub, approve, sent } = await withMailDraft(t);
+  receiveMail(hub, answersHeld);
+  const contact = { id: "ct_ana", displayName: "Private Ana", identities: [{ channel: "gmail", handle: HELD.email }] };
+  hub.store.upsertContact({ ...contact, vipHold: true });
+  const held = await approve("ana.private@example.test", { confirmations: { raceOk: true } });
+  assert.deepEqual([held.prepared?.verdict.requiredConfirmations, sent.length], [["typedYes"], 0]);
+  hub.store.upsertContact({ ...contact, vipHold: true, doNotContact: true });
+  const stopped = await approve("ana.private@example.test", { confirmations: { raceOk: true, typedYes: "YES" } });
+  assert.deepEqual([stopped.prepared?.verdict.hardBlocked, sent.length], [true, 0]);
+  hub.store.upsertContact({ ...contact, vipHold: true, doNotContact: false });
+  const yes = await approve("ana.private@example.test", { confirmations: { raceOk: true, typedYes: "YES" } });
+  assert.deepEqual([yes.draft.delivery?.state, sent.length], ["sent", 1]);
+});
+
+test("when Gmail refuses because the answered email is gone, the owner sees who is next", async (t) => {
+  const { hub, approve, listed, threadId } = await withMailDraft(t, {
+    onSend: () => ({ outcome: "failed_before_send", error: "The email this answers is in the trash now" }),
+    onHistory: () => stored(hub, threadId).map((message) => message.externalId === "m1" ? relabeled(message, "TRASH") : message),
+  });
+  receiveMail(hub, { externalId: "m0", text: "Earlier", ts: NOW - 20, answers: [BEN] });
+  const { draft } = await approve("ana@example.test", { confirmations: { raceOk: true } });
+  assert.deepEqual([draft.state, draft.delivery?.state, draft.recipient?.address, (await listed()).recipient?.address],
+    ["pending", "failed_before_send", "ben@example.test", "ben@example.test"]);
 });
 
 test("when Gmail would send it to someone else, nothing goes out and the draft can be approved again", async (t) => {

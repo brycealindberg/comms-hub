@@ -144,6 +144,8 @@ export interface PolicyEvaluationInput {
   readonly sinceMessageId?: string | null;
   /** Set when the draft was prepared as the first message to this address. */
   readonly newChatTo?: string;
+  /** The one address this message goes to. A `Reply-To` address need not be in the conversation. */
+  readonly recipient?: string;
   readonly approvals?: GateApprovals;
   readonly profile?: VoiceProfile;
   readonly overrideStyleReason?: string;
@@ -459,10 +461,15 @@ export class PolicyGate {
     findings: GateFinding[],
     nowMs: number,
   ): void {
-    const contacts: CommsContact[] = this.store.findContactsForThread(input.thread);
+    const { channel } = input.thread;
+    const recipient = input.recipient === undefined ? "" : normalizeHandleForMatch(input.recipient, channel);
+    // First, because the first hit decides, and a message to one person does not count as a group message for them.
+    const recipientContacts: readonly CommsContact[] = recipient
+      ? this.store.findContactsForThread({ channel, externalId: recipient, participantHandles: [] }) : [];
+    const contacts: readonly CommsContact[] = [...recipientContacts, ...this.store.findContactsForThread(input.thread)];
     const threadHandles = new Set<string>(
-      [input.thread.externalId, ...input.thread.participantHandles]
-        .map((h) => normalizeHandleForMatch(h, input.thread.channel))
+      [input.thread.externalId, ...input.thread.participantHandles, recipient]
+        .map((h) => normalizeHandleForMatch(h, channel))
         .filter(Boolean),
     );
 
@@ -470,7 +477,7 @@ export class PolicyGate {
     for (const c of contacts) {
       if (c.doNotContact) {
         dncHit = true;
-        if (input.thread.isGroup) {
+        if (input.thread.isGroup && !recipientContacts.includes(c)) {
           findings.push({
             stage: "dnc_and_holds",
             severity: "advisory",
@@ -492,11 +499,11 @@ export class PolicyGate {
     }
 
     if (!dncHit) {
-      for (const rawEntry of this.config.policy.doNotContact) {
-        const entry: DncEntryConfig =
-          typeof rawEntry === "string"
-            ? { name: rawEntry, handles: [rawEntry], mode: "block" }
-            : rawEntry;
+      const entries = this.config.policy.doNotContact.map((rawEntry): DncEntryConfig =>
+        typeof rawEntry === "string" ? { name: rawEntry, handles: [rawEntry], mode: "block" } : rawEntry);
+      const isRecipient = (entry: DncEntryConfig) => recipient !== "" &&
+        (entry.handles ?? []).some((h) => normalizeHandleForMatch(h, channel) === recipient);
+      for (const entry of [...entries.filter(isRecipient), ...entries.filter((e) => !isRecipient(e))]) {
         const terms = [entry.name, ...(entry.aliases ?? [])].filter(Boolean);
         const nameMatch = terms.some((term) => hasWholeWord(term, input.thread.title));
         const handleMatch = (entry.handles ?? []).some((h) => {
@@ -506,7 +513,7 @@ export class PolicyGate {
         if (!nameMatch && !handleMatch) continue;
 
         const reason = entry.reason ? ` (${entry.reason})` : "";
-        if (input.thread.isGroup || entry.mode === "log") {
+        if ((input.thread.isGroup && !isRecipient(entry)) || entry.mode === "log") {
           findings.push({
             stage: "dnc_and_holds",
             severity: "advisory",
