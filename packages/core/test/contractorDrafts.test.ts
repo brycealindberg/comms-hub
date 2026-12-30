@@ -9,7 +9,8 @@ import test, { type TestContext } from "node:test";
 import { CommsHubApiError, type AdapterSendResult } from "@comms-hub/contracts";
 import { approveContractorDraft } from "../src/contractor/approvals.ts";
 import { computeTextHash, SqliteStore } from "../src/index.ts";
-import { MAX_CONTRACTOR_BODY_BYTES, MAX_CONTRACTOR_DRAFT_CHARS } from "../src/server/contractorHttp.ts";
+import { MAX_CONTRACTOR_DRAFT_CHARS } from "../src/contractor/workspace.ts";
+import { MAX_CONTRACTOR_BODY_BYTES } from "../src/server/contractorHttp.ts";
 import { FLOOR, KIM, NOW, SAM, database, person, receive, setup, snapshot } from "./contractorHelpers.ts";
 
 type Options = Parameters<typeof setup>[1];
@@ -17,9 +18,9 @@ type Options = Parameters<typeof setup>[1];
 /** One conversation that Sam may read, and one draft Sam saved in it. */
 async function withDraft(t: TestContext, opts: Options = {}, text = "Thanks Ana, the plan is ready.") {
   const context = await setup(t, opts);
-  const { hub, people, saveDraft } = context;
+  const { hub, share, saveDraft } = context;
   const { threadId, messageId } = receive(hub, "ana", { text: "Is the plan ready?", ts: NOW - 5 }, { title: "Ana Lopez" });
-  people.push(person("sam", [threadId]));
+  share(person("sam", [threadId]));
   const saved = await saveDraft(threadId, { text, clientRequestId: randomUUID() });
   assert.equal(saved.status, 201);
   const draftId = String(saved.body.draft.id);
@@ -37,9 +38,9 @@ const outboxRows = (hub: Parameters<typeof database>[0]) =>
   database(hub).prepare("SELECT state FROM outbox ORDER BY created_at, draft_id").all().map((row) => row.state);
 
 test("saving a draft sends nothing, creates no outbox row, and a repeat saves it once", async (t) => {
-  const { hub, sent, get, saveDraft, people, threadId, messageId } = await withDraft(t);
+  const { hub, sent, get, saveDraft, share, threadId, messageId } = await withDraft(t);
   const other = receive(hub, "ben", { text: "Hello" });
-  people.splice(0, 1, person("sam", [threadId, other.threadId]));
+  share(person("sam", [threadId, other.threadId]));
   const request = { text: "One more thing", clientRequestId: randomUUID() };
   const first = await saveDraft(threadId, request);
   const again = await saveDraft(threadId, request);
@@ -57,8 +58,8 @@ test("saving a draft sends nothing, creates no outbox row, and a repeat saves it
 });
 
 test("the same request id from another person is another draft, and people see only their own", async (t) => {
-  const { hub, people, get, saveDraft, threadId } = await withDraft(t);
-  people.push(person("kim", [threadId]));
+  const { hub, share, get, saveDraft, threadId } = await withDraft(t);
+  share(person("kim", [threadId]));
   const clientRequestId = randomUUID();
   await saveDraft(threadId, { text: "From Sam", clientRequestId });
   const kim = await saveDraft(threadId, { text: "From Kim", clientRequestId }, KIM);
@@ -174,9 +175,9 @@ test("a newer message makes the race check ask, also in report mode, and the con
 
 test("a message that arrives late asks too, although its date is older than the newest one or equal to it", async (t) => {
   for (const ts of [NOW - 86_400_000, NOW - 5]) {
-    const { hub, client, saveDraft, sent, people } = await setup(t);
+    const { hub, client, saveDraft, sent, share } = await setup(t);
     const { threadId } = receive(hub, "ana", { text: "Is it ready?", ts: NOW - 5 });
-    people.push(person("sam", [threadId]));
+    share(person("sam", [threadId]));
     const { body } = await saveDraft(threadId, { text: "Hello Ana", clientRequestId: randomUUID() });
     const late = receive(hub, "ana", { text: "Wait", ts });
     // Ids are random and decide the order of equal dates. This one sorts before every other id.
@@ -188,9 +189,9 @@ test("a message that arrives late asks too, although its date is older than the 
 });
 
 test("a draft from someone who could see no message always asks about the ones there are", async (t) => {
-  const { hub, client, people, saveDraft, sent } = await setup(t);
+  const { hub, client, share, saveDraft, sent } = await setup(t);
   const { threadId } = receive(hub, "ana", { text: "Before their time", ts: NOW - 5 });
-  people.push(person("sam", [threadId], new Date(NOW).toISOString()));
+  share(person("sam", [threadId], new Date(NOW).toISOString()));
   const { body } = await saveDraft(threadId, { text: "Hello Ana", clientRequestId: randomUUID() });
   const asked = await client.approveContractorDraft(body.draft.id, { threadId, text: "Hello Ana", clientRequestId: randomUUID() });
   assert.deepEqual(asked.prepared?.verdict.requiredConfirmations, ["raceOk"]);
@@ -265,11 +266,11 @@ test("a channel with no connection puts the draft back and says why", async (t) 
 });
 
 test("a send that waits for the Mac stays approved, and goes back to pending when the Mac could not send it", async (t) => {
-  const { hub, client, people, saveDraft, get } = await setup(t, {
+  const { hub, client, share, saveDraft, get } = await setup(t, {
     config: { channels: { imessage: { enabled: true, allowSends: true } } },
   });
   const { threadId } = receive(hub, "ana", { text: "Hi", ts: NOW - 5 }, { channel: "imessage" });
-  people.push(person("sam", [threadId]));
+  share(person("sam", [threadId]));
   const { body } = await saveDraft(threadId, { text: "Hello Ana", clientRequestId: randomUUID() });
   const approved = await client.approveContractorDraft(body.draft.id, { threadId, text: "Hello Ana", clientRequestId: randomUUID() });
   assert.deepEqual([approved.draft.state, approved.draft.delivery?.state], ["approved", "queued"]);
@@ -283,11 +284,11 @@ test("a send that waits for the Mac stays approved, and goes back to pending whe
 });
 
 test("an iMessage reply that was approved shows in the contractor's chat, and a repeated report does not change it", async (t) => {
-  const { hub, client, people, saveDraft, get } = await setup(t, {
+  const { hub, client, share, saveDraft, get } = await setup(t, {
     config: { channels: { imessage: { enabled: true, allowSends: true } } },
   });
   const { threadId } = receive(hub, "ana", { text: "Hi", ts: NOW - 5 }, { channel: "imessage" });
-  people.push(person("sam", [threadId]));
+  share(person("sam", [threadId]));
   const { body } = await saveDraft(threadId, { text: "Hello Ana", clientRequestId: randomUUID() });
   await client.approveContractorDraft(body.draft.id, { threadId, text: "Hello Ana", clientRequestId: randomUUID() });
   const [item] = hub.pullEdgeOutbox({ edgeId: "mac-edge", channels: ["imessage"] }).items;
@@ -300,11 +301,11 @@ test("an iMessage reply that was approved shows in the contractor's chat, and a 
 });
 
 test("a send that may have gone out is never sent again, whatever is reported later", async (t) => {
-  const { hub, client, people, saveDraft, get } = await setup(t, {
+  const { hub, client, share, saveDraft, get } = await setup(t, {
     config: { channels: { imessage: { enabled: true, allowSends: true } } },
   });
   const { threadId } = receive(hub, "ana", { text: "Hi", ts: NOW - 5 }, { channel: "imessage" });
-  people.push(person("sam", [threadId]));
+  share(person("sam", [threadId]));
   for (const reports of [["uncertain", "failed_before_send"], ["sent", "failed_before_send"], ["failed_before_send", "uncertain"]] as const) {
     const name = reports.join(", then ");
     const { body } = await saveDraft(threadId, { text: name, clientRequestId: randomUUID() });
@@ -331,11 +332,11 @@ test("a send that may have gone out is never sent again, whatever is reported la
 });
 
 test("a late report about an earlier attempt stops the newer one", async (t) => {
-  const { hub, client, people, saveDraft, get } = await setup(t, {
+  const { hub, client, share, saveDraft, get } = await setup(t, {
     config: { channels: { imessage: { enabled: true, allowSends: true } } },
   });
   const { threadId } = receive(hub, "ana", { text: "Hi", ts: NOW - 5 }, { channel: "imessage" });
-  people.push(person("sam", [threadId]));
+  share(person("sam", [threadId]));
   const pull = () => hub.pullEdgeOutbox({ edgeId: "mac-edge", channels: ["imessage"] }).items.map((item) => item.draftId);
   const report = (draftId: string, outcome: "sent" | "uncertain" | "failed_before_send") =>
     hub.ackEdgeOutbox({ edgeId: "mac-edge", draftId, outcome });
@@ -403,11 +404,11 @@ test("a late report about an earlier attempt stops the newer one", async (t) => 
 });
 
 test("a report that could not be stored in full is not stored at all, so it can be reported again", async (t) => {
-  const { hub, client, people, saveDraft } = await setup(t, {
+  const { hub, client, share, saveDraft } = await setup(t, {
     config: { channels: { imessage: { enabled: true, allowSends: true } } },
   });
   const { threadId } = receive(hub, "ana", { text: "Hi", ts: NOW - 5 }, { channel: "imessage" });
-  people.push(person("sam", [threadId]));
+  share(person("sam", [threadId]));
   const { body } = await saveDraft(threadId, { text: "Hello", clientRequestId: randomUUID() });
   const id = body.draft.id as string;
   await client.approveContractorDraft(id, { threadId, text: "Hello", clientRequestId: randomUUID() });

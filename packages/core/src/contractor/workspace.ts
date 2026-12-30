@@ -1,0 +1,341 @@
+import {
+  truncatePreview,
+  type CommsMessage,
+  type CommsThread,
+  type ContractorDraftsResponse,
+  type ContractorDraftView,
+  type ContractorDraftViewResponse,
+  type ContractorMe,
+  type ContractorMessagesResponse,
+  type ContractorMessageView,
+  type ContractorSearchHit,
+  type ContractorSearchResponse,
+  type ContractorThreadsResponse,
+  type ContractorThreadView,
+} from "@comms-hub/contracts";
+import { computeTextHash } from "../policy/gate.ts";
+import {
+  CONTRACTOR_CHANNELS, type ContractorDraftRecord, type ContractorGrantRecord, type ContractorPersonRecord,
+} from "../store/sqliteStore.ts";
+import { UUID_RE, type CommsHub } from "../supervisor/hub.ts";
+import { fileName, messageBody, safeName, type Names } from "./redact.ts";
+
+export const MAX_CONTRACTOR_DRAFT_CHARS = 8_000;
+export const MAX_WAITING_DRAFTS = 100;
+const MAX_PAGE_SIZE = 100;
+const DEFAULT_PAGE_SIZE = 50;
+const MAX_QUERY_CHARS = 200;
+/** Checking a match means formatting the message, so a very common word stops here. */
+const MAX_CHECKED_MATCHES = 1_000;
+const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/** The only errors a contractor sees. Any other error becomes a plain 500. */
+export class Refusal extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export const notFound = () => new Refusal(404, "not_found", "Not found");
+export const draftTooLong = () => new Refusal(413, "too_large", "This draft is too long");
+
+interface AllowedThread {
+  readonly thread: CommsThread;
+  readonly visibleFrom: number;
+}
+
+export interface ContractorFile {
+  readonly bytes: Uint8Array;
+  readonly mime: string;
+  readonly name: string;
+}
+
+const oneLine = (text: string) => truncatePreview(text.replace(/\s+/g, " ").trim());
+
+function pageSize(raw: unknown): number {
+  return Math.min(MAX_PAGE_SIZE, Math.max(1, Number.parseInt(String(raw), 10) || DEFAULT_PAGE_SIZE));
+}
+
+/** The words of a text the way the search index splits them, with a space around each. */
+function searchable(text: string): string {
+  const words = text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").normalize("NFC").toLowerCase()
+    .match(/[\p{L}\p{N}\p{Co}]+/gu);
+  return words ? ` ${words.join(" ")} ` : "";
+}
+
+function snippetAround(text: string, word: string): string {
+  const line = text.replace(/\s+/g, " ").trim();
+  const at = line.toLowerCase().indexOf(word.toLowerCase());
+  const start = at > 60 ? line.lastIndexOf(" ", at - 40) + 1 : 0;
+  return (start > 0 ? "…" : "") + truncatePreview(line.slice(start));
+}
+
+/**
+ * Everything a contractor can do, for the page and for MCP. The rules live only here: each call checks access against
+ * the current rows, and every result is built field by field.
+ */
+export function createContractorWorkspace(hub: CommsHub) {
+  const { store } = hub;
+  const { publicUrl } = hub.config.contractorAccess;
+  const ownerName = hub.config.ownerNames?.[0] ?? "Owner";
+
+  /** WARNING: A merged thread answers to its old id, so the check must use the id the store returns. */
+  const findThread = (person: ContractorPersonRecord, requestedId: string): AllowedThread | null => {
+    const thread = store.getThread(requestedId);
+    const visibleFrom = thread && CONTRACTOR_CHANNELS.includes(thread.channel)
+      ? store.contractorVisibleFrom(person.id, thread.id) : null;
+    return thread && visibleFrom !== null ? { thread, visibleFrom } : null;
+  };
+  const requireThread = (person: ContractorPersonRecord, requestedId: unknown): AllowedThread => {
+    const allowed = typeof requestedId === "string" ? findThread(person, requestedId) : null;
+    if (!allowed) throw notFound();
+    return allowed;
+  };
+  const latestMessage = ({ thread, visibleFrom }: AllowedThread) =>
+    store.listVisibleMessages(thread, visibleFrom, { limit: 1 }).messages[0];
+
+  const threadTitle = (thread: CommsThread) =>
+    safeName(thread.title, "Unnamed conversation", thread.channel, [thread.externalId], true);
+  // Upwork repeats the name as the id when it gives none.
+  const senderName = (thread: CommsThread, message: CommsMessage) => message.isFromMe ? ownerName
+    : safeName(message.sender, "Contact", thread.channel, [thread.channel === "upwork" ? null : message.senderId, thread.externalId]);
+
+  const quoteView = ({ thread, visibleFrom }: AllowedThread, message: CommsMessage, names: Names) => {
+    if (message.deleted || !message.replyTo) return null;
+    const quoted = message.replyTo.id ? store.getVisibleMessage(thread, visibleFrom, message.replyTo.id) : null;
+    return quoted && !quoted.deleted
+      ? { id: quoted.id, sender: senderName(thread, quoted), text: oneLine(messageBody(quoted, names).text) }
+      : { id: null, sender: null, text: null };
+  };
+
+  const messageView = (allowed: AllowedThread, message: CommsMessage, names: Names): ContractorMessageView => {
+    const reactions = new Map<string, number>();
+    for (const reaction of message.deleted ? [] : message.reactions) {
+      const emoji = reaction.emoji ?? reaction.key;
+      reactions.set(emoji, (reactions.get(emoji) ?? 0) + 1);
+    }
+    return {
+      id: message.id,
+      threadId: allowed.thread.id,
+      sender: senderName(allowed.thread, message),
+      fromOwner: message.isFromMe,
+      sentAt: message.ts,
+      ...messageBody(message, names),
+      deleted: message.deleted,
+      edited: !message.deleted && message.edits.length > 0,
+      quote: quoteView(allowed, message, names),
+      attachments: (message.deleted ? [] : message.attachments).map((file, index) => ({
+        // The hub's own file ids contain the channel's message ids.
+        id: `${message.id}.${index}`,
+        name: fileName(file),
+        isImage: IMAGE_TYPES.includes(file.mime ?? ""),
+        size: file.size ?? null,
+        transcript: file.transcript ?? null,
+      })),
+      reactions: [...reactions].map(([emoji, count]) => ({ emoji, count })),
+    };
+  };
+
+  const threadView = (
+    person: ContractorPersonRecord, allowed: AllowedThread, grant: ContractorGrantRecord, waitingDraftCount: number,
+  ): ContractorThreadView => {
+    const { thread, visibleFrom } = allowed;
+    const latest = latestMessage(allowed);
+    const clientName = thread.clientId === "unsorted" ? null
+      : safeName(thread.clientName ?? "", "", thread.channel, [thread.externalId]) || null;
+    const { decision } = thread;
+    const isDecisionVisible = decision && (decision.evaluatedMessageId === latest?.id ||
+      store.getVisibleMessage(thread, visibleFrom, decision.evaluatedMessageId) !== null);
+    return {
+      id: thread.id,
+      title: threadTitle(thread),
+      channel: thread.channel,
+      clientId: clientName && thread.clientId,
+      clientName,
+      isGroup: thread.isGroup,
+      lastMessageAt: latest?.ts ?? null,
+      lastMessagePreview: !latest ? null : latest.deleted ? "Deleted message"
+        : oneLine(messageBody(latest).text) || (latest.attachments.length ? "File" : ""),
+      lastMessageSender: latest ? senderName(thread, latest) : null,
+      lastMessageFromOwner: latest?.isFromMe ?? false,
+      needsReply: latest !== undefined && !latest.isFromMe && thread.needsReply,
+      decision: isDecisionVisible ? { action: decision.action, priority: decision.priority } : null,
+      unreadCount: store.countUnreadForContractor(person.id, grant),
+      waitingDraftCount,
+    };
+  };
+
+  const draftView = (draft: ContractorDraftRecord): ContractorDraftView => {
+    const failed = !draft.reported && draft.outboxDraftId !== null &&
+      store.getOutboxByDraftId(draft.outboxDraftId)?.state === "failed_before_send";
+    return {
+      id: draft.id,
+      threadId: draft.threadId,
+      text: draft.text,
+      state: draft.state === "rejected" ? "not_approved"
+        : draft.state === "withdrawn" ? "withdrawn"
+        : draft.state === "pending" || failed ? "waiting"
+        : draft.reported === "sent" ? "sent" : "approved",
+      changed: draft.sentText !== null && draft.sentText !== draft.text,
+      reason: draft.state === "rejected" ? draft.reason : null,
+      createdAt: draft.createdAt,
+    };
+  };
+
+  return {
+    me: (person: ContractorPersonRecord): ContractorMe =>
+      ({ name: person.name, ownerName, mcpUrl: publicUrl && person.mcpEnabled ? `${publicUrl}/mcp` : null }),
+
+    listThreads(person: ContractorPersonRecord): ContractorThreadsResponse {
+      const waiting = store.countWaitingContractorDrafts(person.id);
+      const threads = store.listContractorGrants(person.id).flatMap((grant) => {
+        const allowed = findThread(person, grant.threadId);
+        return allowed?.thread.id === grant.threadId
+          ? [threadView(person, allowed, grant, waiting.get(grant.threadId) ?? 0)] : [];
+      }).sort((a, b) => (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0));
+      const statuses = new Map(store.listChannelHealth().map(({ channel, status }) => [channel, status]));
+      const channels = [...new Set(threads.map(({ channel }) => channel))].sort();
+      return {
+        threads, channels: channels.map((channel) => ({ channel, status: statuses.get(channel) ?? "unconfigured" })),
+      };
+    },
+
+    readThread(
+      person: ContractorPersonRecord, threadId: unknown, opts: { readonly limit?: unknown; readonly before?: unknown },
+    ): ContractorMessagesResponse {
+      const allowed = requireThread(person, threadId);
+      const { messages, more } = store.listVisibleMessages(allowed.thread, allowed.visibleFrom, {
+        limit: pageSize(opts.limit), before: opts.before === undefined ? undefined : String(opts.before),
+      });
+      const names = Object.fromEntries(messages.flatMap(({ isFromMe, sender, senderId }) =>
+        senderId ? [[senderId, isFromMe ? ownerName : sender]] : []));
+      return {
+        messages: messages.map((message) => messageView(allowed, message, names)), more: more ? messages[0]!.id : null,
+      };
+    },
+
+    markRead(person: ContractorPersonRecord, threadId: string): void {
+      const allowed = requireThread(person, threadId);
+      const latest = latestMessage(allowed);
+      if (latest) store.markReadByContractor(person.id, allowed.thread.id, latest.ts);
+    },
+
+    saveDraft(
+      person: ContractorPersonRecord, threadId: unknown,
+      { text, clientRequestId }: { readonly text?: unknown; readonly clientRequestId?: unknown },
+    ): ContractorDraftViewResponse & { readonly created: boolean } {
+      if (typeof text !== "string" || !text.trim()) throw new Refusal(400, "invalid_text", "Write a reply first");
+      if (text.length > MAX_CONTRACTOR_DRAFT_CHARS) throw draftTooLong();
+      if (typeof clientRequestId !== "string" || !UUID_RE.test(clientRequestId)) {
+        throw new Refusal(400, "invalid_client_request_id", "clientRequestId must be a valid UUID");
+      }
+      const allowed = requireThread(person, threadId);
+      const { thread, visibleFrom } = allowed;
+      const saved = store.addContractorDraft({
+        personId: person.id,
+        personName: person.name,
+        threadId: thread.id,
+        text,
+        textHash: computeTextHash(text),
+        sinceMessageId: latestMessage(allowed)?.id ?? null,
+        threadHead: store.threadHeadSeq(thread.id),
+        clientRequestId,
+        createdAt: hub.nowFn(),
+      }, MAX_WAITING_DRAFTS);
+      if (!saved) {
+        throw new Refusal(409, "too_many_drafts",
+          `You already have ${MAX_WAITING_DRAFTS} drafts waiting for approval. Withdraw one first`);
+      }
+      const { draft, created } = saved;
+      if (draft.text !== text || draft.threadId !== thread.id || (!created && draft.createdAt < visibleFrom)) {
+        throw new Refusal(409, "client_request_id_conflict", "This request id was already used for another draft");
+      }
+      return { draft: draftView(draft), created };
+    },
+
+    listDrafts(person: ContractorPersonRecord): ContractorDraftsResponse {
+      const floors = new Map<string, number>();
+      const floorOf = (threadId: string) => {
+        const floor = floors.get(threadId) ?? findThread(person, threadId)?.visibleFrom ?? Infinity;
+        floors.set(threadId, floor);
+        return floor;
+      };
+      return {
+        drafts: store.listContractorDrafts({ personId: person.id })
+          .filter((draft) => draft.createdAt >= floorOf(draft.threadId)).map(draftView),
+      };
+    },
+
+    withdrawDraft(person: ContractorPersonRecord, draftId: unknown): ContractorDraftViewResponse {
+      const id = String(draftId);
+      const draft = store.getContractorDraft(id);
+      if (draft?.personId !== person.id || draft.createdAt < (findThread(person, draft.threadId)?.visibleFrom ?? Infinity)) {
+        throw notFound();
+      }
+      if (!store.withdrawContractorDraft(id, person.id, hub.nowFn())) {
+        throw new Refusal(409, "draft_already_decided", "Only a draft that still waits for approval can be withdrawn");
+      }
+      return { draft: draftView(store.getContractorDraft(id)!) };
+    },
+
+    /**
+     * WARNING: The index holds the stored text, with phone numbers and ids the page hides. A match counts only when the
+     * shown text has every word too, or a search would confirm a hidden number.
+     */
+    search(
+      person: ContractorPersonRecord, query: { readonly q?: unknown; readonly channel?: unknown; readonly limit?: unknown },
+    ): ContractorSearchResponse {
+      const q = typeof query.q === "string" ? query.q : "";
+      if (q.length > MAX_QUERY_CHARS) {
+        throw new Refusal(400, "invalid_query", `Search for at most ${MAX_QUERY_CHARS} characters`);
+      }
+      const words = q.replace(/["\p{Cc}]/gu, " ").split(/\s+/).filter(searchable);
+      if (words.length === 0) return { hits: [] };
+      const phrases = words.map(searchable);
+      const limit = pageSize(query.limit);
+      const hits: ContractorSearchHit[] = [];
+      let checked = 0;
+      const channel = typeof query.channel === "string" && query.channel ? query.channel : null;
+      for (const { thread, message } of store.searchVisibleMessages(person.id, words.join(" "), channel)) {
+        if (hits.length === limit || checked === MAX_CHECKED_MATCHES) break;
+        checked++;
+        const parts = [messageBody(message).text, ...message.attachments.flatMap(({ transcript }) => transcript ?? [])];
+        const shown = parts.map(searchable);
+        if (!phrases.every((phrase) => shown.some((part) => part.includes(phrase)))) continue;
+        hits.push({
+          threadId: thread.id,
+          threadTitle: threadTitle(thread),
+          channel: thread.channel,
+          messageId: message.id,
+          sender: senderName(thread, message),
+          sentAt: message.ts,
+          snippet: snippetAround(parts[shown.findIndex((part) => part.includes(phrases[0]!))]!, words[0]!),
+        });
+      }
+      return { hits };
+    },
+
+    async loadFile(person: ContractorPersonRecord, messageId: string, index: number): Promise<ContractorFile> {
+      const threadId = store.getMessageById(messageId)?.threadId;
+      const allowed = threadId ? findThread(person, threadId) : null;
+      const message = allowed && store.getVisibleMessage(allowed.thread, allowed.visibleFrom, messageId);
+      const file = message && !message.deleted ? message.attachments[index] : undefined;
+      if (!message || !file || store.getAttachment(file.id)?.messageId !== message.id) throw notFound();
+      const loaded = await hub.readAttachment(file.id).catch(() => null);
+      if (!loaded) throw new Refusal(503, "file_unavailable", "This file could not be loaded. Try again later");
+      const isImage = IMAGE_TYPES.includes(loaded.mime);
+      return {
+        bytes: loaded.bytes,
+        mime: isImage ? loaded.mime : "application/octet-stream",
+        name: fileName(file) ?? (isImage ? loaded.mime.replace("/", ".") : "file"),
+      };
+    },
+  };
+}
+
+export type ContractorWorkspace = ReturnType<typeof createContractorWorkspace>;

@@ -244,6 +244,7 @@ export class CommsHub {
       this.store.setMutedHandles(opts.config.mutedHandles);
     }
     this.store.syncClientsFromConfig(opts.config.clients);
+    this.store.seedContractorPeople(opts.config.contractorAccess.people, this.nowFn());
     this.broker = opts.broker ?? new EventBroker();
     this.actions = new ActionService({
       store: this.store,
