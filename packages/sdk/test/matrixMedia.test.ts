@@ -215,7 +215,55 @@ test("Matrix reports uncertain until every event of a multi-part send is confirm
     ? Response.json({ chunk: [sendStatus("$sent0")] }) : undefined);
   await collect(adapter.syncSince(null));
   recordDelays(t);
-  assert.equal((await adapter.send(request({ attachments: [image, image] }))).outcome, "uncertain");
+  assert.deepEqual(await adapter.send(request({ attachments: [image, image] })), {
+    outcome: "uncertain", error: "Bridge did not confirm delivery",
+    pendingDelivery: { unconfirmedIds: ["$sent1"], externalMessageId: "$sent1" },
+  });
+});
+
+test("Matrix sync reports a late bridge confirmation, but not an echo, a failure or someone else's status", async t => {
+  const { adapter, state } = fixture();
+  await collect(adapter.syncSince(null));
+  recordDelays(t);
+  state.confirmAfter = Infinity;
+  const result = await adapter.send(request({ text: "Hi" }));
+  assert.equal(result.externalMessageId, undefined);
+  assert.deepEqual(result.pendingDelivery, { unconfirmedIds: ["$sent0"], externalMessageId: "$sent0" });
+
+  const delivered = async (...timeline: object[]) => {
+    state.timeline = timeline;
+    return (await collect(adapter.syncSince(null))).filter(e => e.kind === "message.delivered");
+  };
+  const echo = { type: "m.room.message", event_id: "$sent0", sender: "@me:example", origin_server_ts: 1_700_000_000_000,
+    content: { msgtype: "m.text", body: "Hi" } };
+  assert.deepEqual(await delivered(echo), []);
+  assert.deepEqual(await delivered(sendStatus("$sent0", "FAIL_RETRIABLE"), sendStatus("$sent0", "PENDING")), []);
+  assert.deepEqual(await delivered({ ...sendStatus("$sent0"), sender: "@peer:example" }), []);
+  assert.deepEqual(await delivered(sendStatus("$sent0")), [{
+    kind: "message.delivered", channel: "whatsapp", accountId: "default", externalThreadId: room, externalMessageId: "$sent0",
+  }]);
+});
+
+test("Matrix names no ids to wait for when a part of the send has no receipt", async t => {
+  let writes = 0;
+  const { adapter } = fixture("whatsapp", {}, call => call.path.includes("/send/") && ++writes === 2
+    ? new Response("", { status: 502 }) : undefined);
+  await collect(adapter.syncSince(null));
+  recordDelays(t);
+  assert.deepEqual(await adapter.send(request({ attachments: [image, image] })),
+    { outcome: "uncertain", error: "Bridge did not confirm delivery" });
+  assert.equal(writes, 2);
+});
+
+test("Matrix still names the ids to wait for when reading the confirmation fails", async t => {
+  let offline = false;
+  const { adapter } = fixture("whatsapp", {}, call => offline && call.path.endsWith("/messages")
+    ? new Response("", { status: 502 }) : undefined);
+  await collect(adapter.syncSince(null));
+  recordDelays(t);
+  offline = true;
+  assert.deepEqual((await adapter.send(request({ text: "Hi" }))).pendingDelivery,
+    { unconfirmedIds: ["$sent0"], externalMessageId: "$sent0" });
 });
 
 test("Matrix maps inbound images, files and voice notes to attachments", async () => {

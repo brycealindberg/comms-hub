@@ -288,6 +288,22 @@ test("a chat the hub already had under another id takes over the prepared one, a
   assert.deepEqual([next.newChat, next.threadId], [false, known.id]);
 });
 
+test("a first message that the channel confirms late joins the chat it opened", async (t) => {
+  const { hub, confirm } = await setup(t, {
+    onSend: () => ({ outcome: "uncertain", error: "no answer", pendingDelivery: {
+      unconfirmedIds: ["$first"], externalMessageId: "$first", externalThreadId: "!hidden", recipientIds: ["1@lid"],
+    } }),
+  });
+  const known = hub.ingestInboundEvent(message("whatsapp", "1@lid", { room: "!hidden", text: "Old" })).thread!;
+  const draft = await hub.prepareNewChat({ channel: "whatsapp", address: ADA, text: "Hi Ada" });
+  assert.equal((await confirm(draft)).outbox.state, "uncertain");
+  const { thread } = hub.ingestInboundEvent({
+    kind: "message.delivered", channel: "whatsapp", accountId: "default", externalThreadId: "!hidden", externalMessageId: "$first",
+  });
+  assert.deepEqual([thread?.id, thread?.pendingOutboxCount], [known.id, 0]);
+  assert.deepEqual(hub.getThreadMessages(draft.threadId).messages.map((m) => m.text), ["Hi Ada", "Old"]);
+});
+
 test("a first message never joins a group or a chat that holds someone else's address", async (t) => {
   const bea = message("whatsapp", BEA, { room: "!bea", text: "Bea's chat" });
   const inGroup = (event: InboundEvent): InboundEvent =>

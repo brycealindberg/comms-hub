@@ -43,6 +43,7 @@ import type {
   OutboxRecord,
   OutboxState,
   OutboxTargetHost,
+  PendingDelivery,
   ReplyMode,
   SearchHit,
   SearchQuery,
@@ -145,6 +146,12 @@ export interface InternalOutboxRecord extends OutboxRecord {
   readonly source: string | null;
   readonly verdict: GateVerdict;
   readonly expiresAt: number;
+}
+
+export interface ConfirmedSend {
+  readonly draft: InternalOutboxRecord;
+  readonly outbox: OutboxRecord;
+  readonly receipt: PendingDelivery;
 }
 
 export interface InsertOutboxInput {
@@ -919,6 +926,12 @@ export class SqliteStore {
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('outbox') WHERE name = 'options_json'").get()) {
       this.db.exec("ALTER TABLE outbox ADD COLUMN options_json TEXT NOT NULL DEFAULT '{}'");
     }
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('outbox') WHERE name = 'pending_delivery_json'").get()) {
+      this.db.exec("ALTER TABLE outbox ADD COLUMN pending_delivery_json TEXT");
+    }
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_outbox_unconfirmed ON outbox(channel) WHERE pending_delivery_json IS NOT NULL",
+    );
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('contractor_people') WHERE name = 'can_send'").get()) {
       this.db.exec("ALTER TABLE contractor_people ADD COLUMN can_send INTEGER NOT NULL DEFAULT 0");
     }
@@ -4316,6 +4329,8 @@ export class SqliteStore {
       readonly error?: string | null;
       readonly verdict?: GateVerdict;
       readonly targetHost?: OutboxTargetHost;
+      /** Never part of an outbox record. Any later update forgets it. */
+      readonly pendingDelivery?: PendingDelivery;
       readonly now?: number;
     },
   ): OutboxRecord | null {
@@ -4333,6 +4348,7 @@ export class SqliteStore {
              error = ?,
              verdict_json = ?,
              target_host = ?,
+             pending_delivery_json = ?,
              updated_at = ?
            WHERE draft_id = ?`,
         )
@@ -4343,6 +4359,7 @@ export class SqliteStore {
           patch.error !== undefined ? patch.error : existing.error,
           patch.verdict ? JSON.stringify(patch.verdict) : JSON.stringify(existing.verdict),
           patch.targetHost ?? existing.targetHost,
+          patch.pendingDelivery ? JSON.stringify(patch.pendingDelivery) : null,
           now,
           draftId,
         );
@@ -4352,6 +4369,32 @@ export class SqliteStore {
       .prepare("SELECT * FROM outbox WHERE draft_id = ?")
       .get(draftId) as SqlRow | undefined;
     return updated ? this.mapPublicOutbox(updated) : null;
+  }
+
+  /** Notes that one message was delivered. Returns the uncertain send that this completes, now stored as sent, if any. */
+  confirmDelivery(channel: ChannelId, externalMessageId: string, now: number): ConfirmedSend | null {
+    return this.withTransaction(() => {
+      const rows = this.db.prepare(`
+        SELECT draft_id, pending_delivery_json FROM outbox
+        WHERE channel = ? AND state = 'uncertain' AND pending_delivery_json IS NOT NULL
+      `).all(channel) as SqlRow[];
+      for (const row of rows) {
+        const draftId = String(row.draft_id);
+        const receipt = JSON.parse(String(row.pending_delivery_json)) as PendingDelivery;
+        if (!receipt.unconfirmedIds.includes(externalMessageId)) continue;
+        const unconfirmedIds = receipt.unconfirmedIds.filter((id) => id !== externalMessageId);
+        if (unconfirmedIds.length > 0) {
+          this.db.prepare("UPDATE outbox SET pending_delivery_json = ? WHERE draft_id = ?")
+            .run(JSON.stringify({ ...receipt, unconfirmedIds }), draftId);
+          return null;
+        }
+        const outbox = this.updateOutbox(draftId, {
+          state: "sent", externalMessageId: receipt.externalMessageId, error: null, now,
+        })!;
+        return { draft: this.getOutboxByDraftId(draftId)!, outbox, receipt };
+      }
+      return null;
+    });
   }
 
   claimEdgeOutbox(
