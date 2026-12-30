@@ -1,0 +1,219 @@
+import type { AdapterStatus } from "./adapter.ts";
+import type { FormattedMessage } from "./messageFormat/index.ts";
+import type { ChannelId, DecisionAction } from "./msgschema.ts";
+
+/** One conversation a contractor may open. Messages dated at or before `visibleFrom` do not exist for them. */
+export interface ContractorGrant {
+  readonly threadId: string;
+  readonly visibleFrom: number;
+}
+
+export interface ContractorPerson {
+  readonly id: string;
+  readonly name: string;
+  /** The email they sign in with. */
+  readonly email: string;
+  /** While this is false the person can sign in but sees nothing. */
+  readonly enabled: boolean;
+  /** Lets the person connect their own AI tools over MCP. It has the same limits as the page. */
+  readonly mcpEnabled: boolean;
+  readonly createdAt: number;
+  readonly lastSeenAt: number | null;
+  readonly grants: readonly ContractorGrant[];
+}
+
+/** Why a conversation cannot be shared. `missing` also covers one that was merged into another conversation. */
+export type ContractorThreadBlock = "email" | "unsupported_channel" | "missing";
+
+/** A conversation as the owner sees it when choosing what to share. */
+export interface ContractorThreadOption {
+  readonly id: string;
+  readonly title: string;
+  readonly channel: ChannelId;
+  readonly clientId: string;
+  readonly clientName: string | null;
+  readonly isGroup: boolean;
+  readonly lastMessageAt: number;
+  readonly lastMessagePreview: string;
+  readonly lastMessageSender: string;
+  readonly blocked: ContractorThreadBlock | null;
+}
+
+export type ContractorChangeKind =
+  | "person_added"
+  | "person_updated"
+  | "person_removed"
+  | "access_on"
+  | "access_off"
+  | "mcp_on"
+  | "mcp_off"
+  | "thread_added"
+  | "thread_removed"
+  | "thread_date_changed";
+
+/** One line in the access history. Names are stored as they were at the time. */
+export interface ContractorChange {
+  readonly id: string;
+  readonly at: number;
+  readonly personId: string;
+  readonly personName: string;
+  readonly kind: ContractorChangeKind;
+  readonly threadId: string | null;
+  readonly threadTitle: string | null;
+  /** The new start date of a conversation that was added or changed. */
+  readonly visibleFrom: number | null;
+}
+
+export interface ListContractorsResponse {
+  /** False when the hub has no contractor access configured. */
+  readonly enabled: boolean;
+  /** Where contractors sign in, or null when `contractorAccess.publicUrl` is not set. */
+  readonly pageUrl: string | null;
+  readonly people: readonly ContractorPerson[];
+  /** Every conversation that is shared with anyone. */
+  readonly threads: readonly ContractorThreadOption[];
+  /** The newest changes first, at most 100. */
+  readonly changes: readonly ContractorChange[];
+}
+
+export interface CreateContractorRequest {
+  readonly name: string;
+  readonly email: string;
+}
+
+export interface UpdateContractorRequest {
+  readonly name?: string;
+  readonly email?: string;
+  readonly enabled?: boolean;
+  readonly mcpEnabled?: boolean;
+}
+
+/** Adds or changes the conversations in `set` and takes away the ones in `remove`, all or nothing. */
+export interface UpdateContractorGrantsRequest {
+  readonly set?: readonly ContractorGrant[];
+  readonly remove?: readonly string[];
+}
+
+export interface ContractorPersonResponse {
+  readonly person: ContractorPerson;
+}
+
+export interface ListContractorThreadOptionsQuery {
+  /** Matches the title, the client name and the people in the conversation. */
+  readonly q?: string;
+  readonly clientId?: string;
+  readonly channel?: ChannelId;
+  readonly cursor?: string;
+  readonly limit?: number;
+}
+
+export interface ListContractorThreadOptionsResponse {
+  readonly threads: readonly ContractorThreadOption[];
+  readonly nextCursor: string | null;
+}
+
+/* What a contractor's own page and tools receive. No field may hold a channel id, address or owner note. */
+
+export interface ContractorMe {
+  readonly name: string;
+  readonly ownerName: string;
+  /** The address for MCP clients, or null when this person may not use it. */
+  readonly mcpUrl: string | null;
+}
+
+export interface ContractorThreadView {
+  readonly id: string;
+  readonly title: string;
+  readonly channel: ChannelId;
+  readonly clientId: string | null;
+  readonly clientName: string | null;
+  readonly isGroup: boolean;
+  readonly lastMessageAt: number | null;
+  readonly lastMessagePreview: string | null;
+  readonly lastMessageSender: string | null;
+  readonly lastMessageFromOwner: boolean;
+  readonly needsReply: boolean;
+  /** The hub's own triage. It is null when it was based on a message this person cannot see. */
+  readonly decision: { readonly action: DecisionAction; readonly priority: number } | null;
+  /** Unread by this person, not by the owner. */
+  readonly unreadCount: number;
+  readonly waitingDraftCount: number;
+}
+
+export interface ContractorThreadsResponse {
+  readonly threads: readonly ContractorThreadView[];
+  /** Only the channels of `threads`. */
+  readonly channels: readonly { readonly channel: ChannelId; readonly status: AdapterStatus }[];
+}
+
+export interface ContractorAttachmentView {
+  readonly id: string;
+  readonly name: string | null;
+  readonly isImage: boolean;
+  readonly size: number | null;
+  readonly transcript: string | null;
+}
+
+export interface ContractorMessageView {
+  readonly id: string;
+  readonly threadId: string;
+  readonly sender: string;
+  readonly fromOwner: boolean;
+  readonly sentAt: number;
+  readonly text: string;
+  /** The same text with its formatting and web links. */
+  readonly formatted: FormattedMessage | null;
+  readonly deleted: boolean;
+  readonly edited: boolean;
+  /** The message this one answers. All fields are null when this person cannot see it. */
+  readonly quote: { readonly id: string | null; readonly sender: string | null; readonly text: string | null } | null;
+  readonly attachments: readonly ContractorAttachmentView[];
+  readonly reactions: readonly { readonly emoji: string; readonly count: number }[];
+}
+
+export interface ContractorMessagesResponse {
+  readonly messages: readonly ContractorMessageView[];
+  readonly more: string | null;
+}
+
+export type ContractorDraftViewState = "waiting" | "approved" | "sent" | "not_approved" | "withdrawn";
+
+export interface ContractorDraftView {
+  readonly id: string;
+  readonly threadId: string;
+  /** The contractor's own words. The chat shows what was sent. */
+  readonly text: string;
+  readonly state: ContractorDraftViewState;
+  /** The owner approved other wording. */
+  readonly changed: boolean;
+  readonly reason: string | null;
+  readonly createdAt: number;
+}
+
+export interface ContractorDraftsResponse {
+  readonly drafts: readonly ContractorDraftView[];
+}
+
+export interface SaveContractorDraftRequest {
+  readonly text: string;
+  readonly clientRequestId: string;
+}
+
+export interface ContractorDraftViewResponse {
+  readonly draft: ContractorDraftView;
+}
+
+export interface ContractorSearchHit {
+  readonly threadId: string;
+  readonly threadTitle: string;
+  readonly channel: ChannelId;
+  readonly messageId: string;
+  readonly sender: string;
+  readonly sentAt: number;
+  /** Plain text around the match. */
+  readonly snippet: string;
+}
+
+export interface ContractorSearchResponse {
+  readonly hits: readonly ContractorSearchHit[];
+}
