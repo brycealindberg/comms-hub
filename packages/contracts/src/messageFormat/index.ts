@@ -72,3 +72,11 @@ export function formatMessagePlainText(
     (opts.includeQuoted ?? !parsed) ? formatted.quoted : null,
   );
 }
+
+/**
+ * A Matrix reply repeats the message it answers above its own text: `> ` lines, then a blank line. A quote that names its
+ * sender (`> <@ana:example.test> …`) also goes when that blank line is missing.
+ */
+export function stripReplyFallback(body: string): string {
+  return body.replace(/\r\n?/g, "\n").replace(/^(?:>[^\n]*\n)+\n|^> (?:\* )?<@[^\n]*(?:\n>[^\n]*)*\n*/, "");
+}

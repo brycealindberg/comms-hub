@@ -246,6 +246,24 @@ test("Matrix maps inbound images, files and voice notes to attachments", async (
   ]);
 });
 
+test("Matrix leaves the quoted message out of a reply's text and file name, whatever the line ends", async () => {
+  const { adapter, state } = fixture();
+  const quote = "> <@ana:example> Private";
+  const reply = (body: string, extra: object = {}) => ({
+    type: "m.room.message", event_id: "$" + state.timeline.length, sender: "@peer:example", origin_server_ts: 1_700_000_000_000,
+    content: { msgtype: "m.text", body, ...extra, "m.relates_to": { "m.in_reply_to": { event_id: "$old" } } },
+  });
+  const media = { msgtype: "m.image", url: "mxc://example/img" };
+  for (const [body, extra] of [
+    [`${quote}\n> more\n\nYes`], [`${quote}\r\n> more\r\n\r\nYes\r\nand no`], [`${quote}\nYes`], [quote], ["> typed\nYes"],
+    [`${quote}\r\n\r\nplan.png`, media], [`${quote}\n\n`, media], [`${quote}\n\nLook`, { ...media, filename: "a.png" }],
+  ] as [string, object?][]) state.timeline.push(reply(body, extra));
+  const messages = (await collect(adapter.syncSince(null))).flatMap(e => e.kind === "message.upserted" ? [e.message] : []);
+  assert.deepEqual(messages.map(m => [m.text, ...m.attachments.map(a => a.name)]), [
+    ["Yes"], ["Yes\nand no"], ["Yes"], [""], ["> typed\nYes"], ["plan.png", "plan.png"], ["", null], ["Look", "a.png"],
+  ]);
+});
+
 test("Matrix downloads media from v1, falls back to v3 only on 404, and rejects unsafe URIs", async () => {
   let v1 = 200;
   const { adapter, calls } = fixture("whatsapp", {}, call => {

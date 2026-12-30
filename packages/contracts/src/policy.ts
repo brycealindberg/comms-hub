@@ -196,3 +196,55 @@ export interface SendMessageResponse {
   readonly outbox: OutboxRecord;
   readonly deduplicated: boolean;
 }
+
+export type ContractorDraftState = "pending" | "approved" | "rejected";
+
+/** A reply written by a contractor. Nothing is sent until the owner approves it. */
+export interface ContractorDraft {
+  readonly id: string;
+  readonly personId: string;
+  readonly personName: string;
+  readonly threadId: string;
+  readonly threadTitle: string;
+  readonly channel: ChannelId;
+  readonly text: string;
+  readonly state: ContractorDraftState;
+  /** The text the owner approved, which can differ from `text`. */
+  readonly sentText: string | null;
+  /** The latest attempt to send it, if there was one. */
+  readonly delivery: { readonly state: OutboxState; readonly error: string | null } | null;
+  readonly reason: string | null;
+  readonly createdAt: number;
+  readonly decidedAt: number | null;
+}
+
+export interface ListContractorDraftsResponse {
+  /** False when the hub has no contractor access configured. */
+  readonly enabled: boolean;
+  readonly drafts: readonly ContractorDraft[];
+}
+
+export interface ApproveContractorDraftRequest {
+  /** The conversation the owner saw. A draft that has moved to another one is not sent. */
+  readonly threadId: string;
+  /** The exact text the owner saw or edited. */
+  readonly text: string;
+  readonly clientRequestId: string;
+  readonly confirmations?: GateApprovals;
+  readonly overrideStyleReason?: string;
+}
+
+export interface ApproveContractorDraftResponse {
+  readonly draft: ContractorDraft;
+  /** Set when the policy stopped the send. Its verdict says why, and the draft is still pending. */
+  readonly prepared: PrepareMessageResponse | null;
+}
+
+export interface RejectContractorDraftRequest {
+  /** Shown to the contractor. */
+  readonly reason?: string;
+}
+
+export interface RejectContractorDraftResponse {
+  readonly draft: ContractorDraft;
+}

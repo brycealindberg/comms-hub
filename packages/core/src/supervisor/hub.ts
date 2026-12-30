@@ -93,7 +93,7 @@ import type { DigestQuery } from "@comms-hub/contracts";
 /** Where a person's new reaction replaces the one they had on that message. */
 const ONE_REACTION_CHANNELS: ReadonlySet<string> = new Set(["whatsapp", "imessage"]);
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MAC_EDGE_TTL_MS = 60_000;
 const EDGE_BACKFILL_CHUNK = 25;
 const yieldToEventLoop = (): Promise<void> => new Promise<void>(resolve => setImmediate(resolve));
@@ -209,7 +209,7 @@ export class CommsHub {
   private readonly realtimeStops: (() => void)[] = [];
   private readonly syncTimeoutMs: number;
   private readonly syncingChannels = new Set<ChannelId>();
-  private readonly nowFn: () => number;
+  readonly nowFn: () => number;
   private macEdgeLastSeenAt: number | null = null;
   private readonly macFiles = new EdgeFileRequests();
   private started = false;
@@ -343,6 +343,7 @@ export class CommsHub {
   async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
+    this.store.recoverInterruptedContractorDrafts(this.nowFn());
     for (const [channel, adapter] of this.adapters.entries()) {
       if (adapter.manifest.hostAffinity !== "cloud") continue;
       const chCfg = this.config.channels[channel];
@@ -1322,7 +1323,8 @@ export class CommsHub {
     return { thread: this.store.latestThreadForContact(contactId, channel) };
   }
 
-  async prepareMessage(req: PrepareMessageRequest): Promise<PrepareMessageResponse> {
+  /** `contractorDraftId` is not part of the request, so no caller of the API can set it. */
+  async prepareMessage(req: PrepareMessageRequest, contractorDraftId?: string): Promise<PrepareMessageResponse> {
     if (!req || typeof req.threadId !== "string" || !req.threadId) {
       throw new HubError(400, "invalid_request", "threadId is required");
     }
@@ -1413,6 +1415,7 @@ export class CommsHub {
       voiceNote: voice,
       options: { audio, profileId: profile.id, replyMode: req.replyMode, excludeRecipients: req.excludeRecipients, newChatTo },
       source: req.source ?? "api",
+      contractorDraftId,
       verdict,
       expiresAt,
       now,
@@ -1686,28 +1689,39 @@ export class CommsHub {
       error: result.error ?? null,
       now: this.nowFn(),
     })!;
-    this.broker.publish({ kind: "outbox.updated", outbox: finalOutbox });
+    this.publishSendResult(finalOutbox);
 
     if (result.outcome === "sent" && replyMode !== "forward_draft") {
       if (result.externalThreadId || result.recipientIds) this.store.adoptNewChat(draft.threadId, result);
       // WARNING: A sync during the send may have joined this chat to the channel's own. Read it again.
       const current = this.store.getThread(draft.threadId) ?? thread;
-      this.recordSentOutboundMessage(draft, current, result.externalMessageId ?? null, result.ts, preview?.attachment);
+      this.recordSentOutboundMessage(draft, current, { ...result, startedAt: now }, preview?.attachment);
     }
 
     return { outbox: finalOutbox, deduplicated: false };
   }
 
+  private publishSendResult(outbox: OutboxRecord): void {
+    this.broker.publish({ kind: "outbox.updated", outbox });
+    for (const stopped of this.store.listAttemptsStoppedBy(outbox)) {
+      this.broker.publish({ kind: "outbox.updated", outbox: stopped });
+    }
+  }
+
+  /** `startedAt` is the date to use when the channel reports none. It must not be later than the real send. */
   private recordSentOutboundMessage(
     draft: InternalOutboxRecord,
     thread: CommsThread,
-    externalMessageId: string | null,
-    ts?: number,
+    { externalMessageId, ts, startedAt }: Pick<AdapterSendResult, "ts"> & {
+      readonly externalMessageId?: string | null; readonly startedAt: number;
+    },
     audio?: CommsAttachment,
   ): void {
     const files = draft.attachmentIds.filter((id) => id !== audio?.id)
       .flatMap((id) => this.store.getAttachment(id) ?? []).map(toAttachment);
     const extId = externalMessageId ?? `local_${draft.clientRequestId ?? draft.draftId}`;
+    // A sync can store the channel's own copy first. That one has the exact date, and any edits and reactions since.
+    if (this.store.findExternalMessage(draft.channel, draft.accountId, extId)) return;
     this.ingestInboundEvent({
       kind: "message.upserted",
       channel: draft.channel,
@@ -1726,7 +1740,7 @@ export class CommsHub {
         sender: "Me",
         senderId: "me",
         isFromMe: true,
-        ts: ts ?? this.nowFn(),
+        ts: ts ?? startedAt,
         text: draft.text,
         subject: draft.subject,
         replyTo: draft.replyToExternalId ? { id: draft.replyToExternalId } : null,
@@ -1736,6 +1750,7 @@ export class CommsHub {
         attachments: audio ? [audio, ...files] : files,
         truncated: false,
         more: null,
+        ...(ts && { extra: { dated: true } }),
       },
     });
   }
@@ -1953,19 +1968,24 @@ export class CommsHub {
       );
     }
 
-    const updated = this.store.updateOutbox(req.draftId, {
+    // Workers repeat a report when they miss the answer, sometimes much later. Once a message counts as sent, that stands.
+    const isKnown = existing.state === "sent";
+    const updated = isKnown ? toPublicOutbox(existing) : this.store.updateOutbox(req.draftId, {
       state: req.outcome,
       externalMessageId: req.externalMessageId ?? null,
       error: req.error ?? null,
       now: this.nowFn(),
     })!;
-    this.broker.publish({ kind: "outbox.updated", outbox: updated });
+    if (!isKnown) this.publishSendResult(updated);
 
-    if (req.outcome === "sent") {
-      const thread = this.store.getThread(existing.threadId);
-      if (thread) {
-        this.recordSentOutboundMessage(existing, thread, req.externalMessageId ?? null, req.ts);
-      }
+    // Also for a repeated report, because storing the message can have failed the first time.
+    const thread = req.outcome === "sent" ? this.store.getThread(existing.threadId) : null;
+    if (thread) {
+      this.recordSentOutboundMessage(existing, thread, {
+        externalMessageId: updated.externalMessageId,
+        ts: req.ts,
+        startedAt: existing.state === "dispatching" ? existing.updatedAt : existing.createdAt,
+      });
     }
 
     return { outbox: updated };

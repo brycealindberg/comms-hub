@@ -1,0 +1,174 @@
+import type {
+  ApproveContractorDraftRequest,
+  ApproveContractorDraftResponse,
+  ContractorDraft,
+  ContractorDraftState,
+  GateApprovals,
+  GateVerdict,
+  ListContractorDraftsResponse,
+  RejectContractorDraftRequest,
+  RejectContractorDraftResponse,
+} from "@comms-hub/contracts";
+import { HubError } from "../errors.ts";
+import { CONTRACTOR_DRAFT_NOT_SENT, type ContractorDraftRecord } from "../store/sqliteStore.ts";
+import { UUID_RE, type CommsHub } from "../supervisor/hub.ts";
+
+const STATES: readonly string[] = ["pending", "approved", "rejected"] satisfies ContractorDraftState[];
+const MAX_REASON_CHARS = 1000;
+/** Matches no message id, so the race check asks when the thread has any message. */
+const SAW_NO_MESSAGE = "none";
+
+function requireDraft(hub: CommsHub, id: string): ContractorDraftRecord {
+  const draft = hub.store.getContractorDraft(id);
+  if (!draft) throw new HubError(404, "draft_not_found", "Contractor draft not found");
+  return draft;
+}
+
+function requireEnabled(hub: CommsHub): void {
+  if (!hub.config.contractorAccess.enabled) {
+    throw new HubError(409, "contractor_access_off", "Contractor access is turned off");
+  }
+}
+
+function requireObject<T>(body: unknown): Partial<Record<keyof T, unknown>> {
+  if (!body || typeof body !== "object") throw new HubError(400, "invalid_request", "Expected a JSON object");
+  return body as Partial<Record<keyof T, unknown>>;
+}
+
+function alreadyDecided(draft: ContractorDraftRecord): HubError {
+  return new HubError(409, "draft_already_decided", `This draft was already ${draft.state}`);
+}
+
+function threadChanged(): HubError {
+  return new HubError(409, "draft_thread_changed", "This draft now belongs to another conversation. Check it again");
+}
+
+function toPublic(hub: CommsHub, draft: ContractorDraftRecord): ContractorDraft {
+  const thread = hub.store.getThread(draft.threadId);
+  const attempt = draft.outboxDraftId ? hub.store.getOutboxByDraftId(draft.outboxDraftId) : null;
+  const delivered = draft.reported ?? attempt?.state;
+  return {
+    id: draft.id,
+    personId: draft.personId,
+    personName: draft.personName,
+    threadId: draft.threadId,
+    threadTitle: thread?.title ?? "",
+    channel: thread?.channel ?? "",
+    text: draft.text,
+    state: draft.state,
+    sentText: draft.sentText,
+    delivery: attempt && (draft.state === "approved" || attempt.state === "failed_before_send")
+      ? { state: delivered!, error: attempt.state === delivered ? attempt.error : null } : null,
+    reason: draft.reason,
+    createdAt: draft.createdAt,
+    decidedAt: draft.decidedAt,
+  };
+}
+
+export function listContractorDrafts(hub: CommsHub, state: string | null): ListContractorDraftsResponse {
+  if (state !== null && !STATES.includes(state)) {
+    throw new HubError(400, "invalid_request", `state must be one of ${STATES.join(", ")}`);
+  }
+  hub.store.releaseFailedContractorDrafts();
+  const drafts = hub.store.listContractorDrafts({ state: (state ?? undefined) as ContractorDraftState | undefined });
+  return { enabled: hub.config.contractorAccess.enabled, drafts: drafts.map((draft) => toPublic(hub, draft)) };
+}
+
+/** The outcome of an earlier approval with the same request id and text. */
+function firstResult(
+  hub: CommsHub, draft: ContractorDraftRecord, clientRequestId: string, text: string,
+): ApproveContractorDraftResponse | null {
+  const attempt = draft.outboxDraftId ? hub.store.getOutboxByDraftId(draft.outboxDraftId) : null;
+  return attempt?.clientRequestId === clientRequestId && attempt.text === text
+    ? { draft: toPublic(hub, draft), prepared: null } : null;
+}
+
+/** Each approval prepares its own message. Without this, one that was not sent could still be sent on its own. */
+function retirePrepared(hub: CommsHub, outboxDraftId: string): void {
+  if (hub.store.getOutboxByDraftId(outboxDraftId)?.state !== "prepared") return;
+  const outbox = hub.store.updateOutbox(outboxDraftId, {
+    state: "denied", error: CONTRACTOR_DRAFT_NOT_SENT, now: hub.nowFn(),
+  });
+  if (outbox) hub.broker.publish({ kind: "outbox.updated", outbox });
+}
+
+export async function approveContractorDraft(
+  hub: CommsHub, id: string, body: unknown,
+): Promise<ApproveContractorDraftResponse> {
+  requireEnabled(hub);
+  const { threadId, text, clientRequestId, confirmations, overrideStyleReason } =
+    requireObject<ApproveContractorDraftRequest>(body);
+  if (typeof threadId !== "string" || !threadId) throw new HubError(400, "invalid_request", "threadId is required");
+  if (typeof text !== "string" || !text.trim()) throw new HubError(400, "invalid_request", "text is required");
+  if (typeof clientRequestId !== "string" || !UUID_RE.test(clientRequestId)) {
+    throw new HubError(400, "invalid_client_request_id", "clientRequestId must be a valid UUID");
+  }
+
+  hub.store.releaseFailedContractorDrafts();
+  const draft = requireDraft(hub, id);
+  const repeated = firstResult(hub, draft, clientRequestId, text);
+  if (repeated) return repeated;
+  if (draft.state !== "pending") throw alreadyDecided(draft);
+  // The owner approved what was on the screen. After a merge the draft would go to a conversation they did not see.
+  if (draft.threadId !== threadId) throw threadChanged();
+
+  const isUnchanged = hub.store.threadHeadSeq(draft.threadId) === draft.threadHead;
+  const prepared = await hub.prepareMessage({
+    threadId: draft.threadId, text, sinceMessageId: (isUnchanged && draft.sinceMessageId) || SAW_NO_MESSAGE, source: "contractor",
+  }, id);
+  if (prepared.verdict.hardBlocked) return { draft: toPublic(hub, draft), prepared };
+  // In report mode the policy sends without asking. A message the contractor had not seen needs the owner's yes there too.
+  const isRaceConfirmed = (confirmations as GateApprovals | undefined)?.raceOk === true;
+  if (prepared.verdict.requiredConfirmations.includes("raceOk") && !isRaceConfirmed) {
+    retirePrepared(hub, prepared.draftId);
+    return { draft: toPublic(hub, draft), prepared };
+  }
+
+  let claimed = false;
+  try {
+    claimed = hub.store.claimContractorDraft(id, threadId, text, prepared.draftId, hub.nowFn());
+  } finally {
+    if (!claimed) retirePrepared(hub, prepared.draftId);
+  }
+  if (!claimed) {
+    const current = requireDraft(hub, id);
+    const first = firstResult(hub, current, clientRequestId, text);
+    if (first) return first;
+    throw current.state === "pending" ? threadChanged() : alreadyDecided(current);
+  }
+  try {
+    await hub.sendMessage({
+      draftId: prepared.draftId,
+      textHash: prepared.textHash,
+      clientRequestId,
+      confirmations: confirmations as ApproveContractorDraftRequest["confirmations"],
+      overrideStyleReason: overrideStyleReason as string | undefined,
+    });
+  } catch (err) {
+    const state = hub.store.getOutboxByDraftId(prepared.draftId)?.state;
+    if (state === "prepared" || state === "denied") {
+      hub.store.releaseContractorDraft(id, prepared.draftId);
+      retirePrepared(hub, prepared.draftId);
+      if (err instanceof HubError && err.code === "gate_denied") {
+        const verdict = (err.details as { readonly verdict: GateVerdict }).verdict;
+        return { draft: toPublic(hub, requireDraft(hub, id)), prepared: { ...prepared, verdict } };
+      }
+    }
+    if (state !== "failed_before_send") throw err;
+  }
+  hub.store.releaseFailedContractorDrafts();
+  return { draft: toPublic(hub, requireDraft(hub, id)), prepared: null };
+}
+
+export function rejectContractorDraft(hub: CommsHub, id: string, body: unknown): RejectContractorDraftResponse {
+  requireEnabled(hub);
+  const { reason } = requireObject<RejectContractorDraftRequest>(body);
+  if (reason !== undefined && (typeof reason !== "string" || reason.length > MAX_REASON_CHARS)) {
+    throw new HubError(400, "invalid_request", `reason must be text of at most ${MAX_REASON_CHARS} characters`);
+  }
+  hub.store.releaseFailedContractorDrafts();
+  if (!hub.store.rejectContractorDraft(id, reason?.trim() || null, hub.nowFn())) {
+    throw alreadyDecided(requireDraft(hub, id));
+  }
+  return { draft: toPublic(hub, requireDraft(hub, id)) };
+}

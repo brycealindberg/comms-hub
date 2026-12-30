@@ -49,12 +49,18 @@ import type {
 } from "./api.ts";
 import type { CommsThread } from "./msgschema.ts";
 import type {
+  ApproveContractorDraftRequest,
+  ApproveContractorDraftResponse,
+  ContractorDraftState,
+  ListContractorDraftsResponse,
   NewChatOptionsResponse,
   NewChatTarget,
   PrepareMessageRequest,
   PrepareMessageResponse,
   PrepareNewChatRequest,
   PrepareNewChatResponse,
+  RejectContractorDraftRequest,
+  RejectContractorDraftResponse,
   SendMessageRequest,
   SendMessageResponse,
 } from "./policy.ts";
@@ -284,6 +290,24 @@ export class CommsHubClient {
 
   sendMessage(req: SendMessageRequest, signal?: AbortSignal): Promise<SendMessageResponse> {
     return this.requestJson("POST", "/messages/send", { body: req, signal });
+  }
+
+  listContractorDrafts(
+    query: { readonly state?: ContractorDraftState } = {}, signal?: AbortSignal,
+  ): Promise<ListContractorDraftsResponse> {
+    return this.requestJson("GET", "/contractor-drafts", { query: { ...query }, signal });
+  }
+
+  approveContractorDraft(
+    draftId: string, req: ApproveContractorDraftRequest, signal?: AbortSignal,
+  ): Promise<ApproveContractorDraftResponse> {
+    return this.requestJson("POST", `/contractor-drafts/${encodeURIComponent(draftId)}/approve`, { body: req, signal });
+  }
+
+  rejectContractorDraft(
+    draftId: string, req: RejectContractorDraftRequest = {}, signal?: AbortSignal,
+  ): Promise<RejectContractorDraftResponse> {
+    return this.requestJson("POST", `/contractor-drafts/${encodeURIComponent(draftId)}/reject`, { body: req, signal });
   }
 
   search(query: SearchQuery, signal?: AbortSignal): Promise<SearchResponse> {

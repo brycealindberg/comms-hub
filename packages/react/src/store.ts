@@ -43,6 +43,9 @@ export interface CommsHubClientLike extends Pick<
     | "submitDecisionFeedback"
     | "recomputeDecisions"
     | "getDecisionStats"
+    | "listContractorDrafts"
+    | "approveContractorDraft"
+    | "rejectContractorDraft"
   >
 > {
   subscribeEvents: CommsHubClient["subscribeEvents"];
