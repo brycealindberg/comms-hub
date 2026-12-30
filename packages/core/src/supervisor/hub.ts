@@ -187,7 +187,9 @@ export interface CommsHubOptions {
   readonly syncTimeoutMs?: number;
 }
 
-const confirmationKey = (channel: ChannelId, externalMessageId: string): string => `${channel}\n${externalMessageId}`;
+const confirmationKey = (
+  channel: ChannelId, accountId: string, externalThreadId: string, externalMessageId: string,
+): string => `${channel}\n${accountId}\n${externalThreadId}\n${externalMessageId}`;
 
 function toAttachment(rec: StoredAttachmentRecord): CommsAttachment {
   const { id, externalId, name, mime, size, transcript, transcriptStatus } = rec;
@@ -1848,7 +1850,7 @@ export class CommsHub {
         error: err instanceof Error ? err.message : String(err),
       };
     }
-    result = this.applyEarlyConfirmations(draft.channel, result);
+    result = this.applyEarlyConfirmations(draft, result);
 
     const finalOutbox = this.store.updateOutbox(draft.draftId, {
       state: result.outcome,
@@ -1869,23 +1871,27 @@ export class CommsHub {
     return { outbox: finalOutbox, deduplicated: false };
   }
 
-  private applyEarlyConfirmations(channel: ChannelId, result: AdapterSendResult): AdapterSendResult {
+  private applyEarlyConfirmations(
+    draft: InternalOutboxRecord, result: AdapterSendResult,
+  ): AdapterSendResult {
     if (result.outcome !== "uncertain" || !result.pendingDelivery) return result;
     const { unconfirmedIds: ids, ...receipt } = result.pendingDelivery;
-    const unconfirmedIds = ids.filter((id) => !this.earlyConfirmations.has(confirmationKey(channel, id)));
+    const room = receipt.externalThreadId ?? draft.externalThreadId;
+    const unconfirmedIds = ids.filter((id) =>
+      !this.earlyConfirmations.has(confirmationKey(draft.channel, draft.accountId, room, id)));
     return unconfirmedIds.length === 0 ? { outcome: "sent", ...receipt }
       : { ...result, pendingDelivery: { ...receipt, unconfirmedIds } };
   }
 
   private confirmDelivery(
-    { channel, externalMessageId }: Extract<InboundEvent, { kind: "message.delivered" }>,
+    { channel, accountId, externalThreadId, externalMessageId }: Extract<InboundEvent, { kind: "message.delivered" }>,
   ): { thread: CommsThread | null; ingested: boolean } {
     if (this.pendingSends.size > 0) {
       const [oldest] = this.earlyConfirmations;
       if (oldest && this.earlyConfirmations.size >= MAX_EARLY_CONFIRMATIONS) this.earlyConfirmations.delete(oldest);
-      this.earlyConfirmations.add(confirmationKey(channel, externalMessageId));
+      this.earlyConfirmations.add(confirmationKey(channel, accountId, externalThreadId, externalMessageId));
     }
-    const confirmed = this.store.confirmDelivery(channel, externalMessageId, this.nowFn());
+    const confirmed = this.store.confirmDelivery(channel, accountId, externalThreadId, externalMessageId, this.nowFn());
     if (!confirmed) return { thread: null, ingested: false };
     const { draft, outbox, receipt } = confirmed;
     this.publishSendResult(outbox);
@@ -1932,7 +1938,6 @@ export class CommsHub {
         title: thread.title,
         isGroup: thread.isGroup,
         participantHandles: thread.participantHandles,
-        unreadCount: 0,
       },
       message: {
         externalId: extId,

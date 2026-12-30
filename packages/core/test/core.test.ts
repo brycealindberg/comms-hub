@@ -708,8 +708,38 @@ test("a send left uncertain before a hub restart is still confirmed after it", a
   await hub.stop();
   const store = new SqliteStore(dbPath);
   t.after(() => store.close());
-  assert.equal(store.confirmDelivery("whatsapp", "$two", Date.now())?.outbox.state, "sent");
+  assert.equal(store.confirmDelivery("whatsapp", "default", "!room1:wa", "$two", Date.now())?.outbox.state, "sent");
   assert.equal(store.getOutboxByDraftId(outbox.draftId)?.externalMessageId, "$two");
+});
+
+test("a SUCCESS in a different room or account with a colliding id does not reconcile an uncertain send", async (t) => {
+  const { hub, stored, pendingCount } = await sendUnconfirmed(t, ["$one"]);
+  assert.deepEqual([stored().state, pendingCount()], ["uncertain", 1]);
+  hub.ingestInboundEvent({
+    kind: "message.delivered", channel: "whatsapp", accountId: "default",
+    externalThreadId: "!other-room:wa", externalMessageId: "$one",
+  });
+  assert.deepEqual([stored().state, pendingCount()], ["uncertain", 1], "another room's id does not count");
+  hub.ingestInboundEvent({
+    kind: "message.delivered", channel: "whatsapp", accountId: "other-account",
+    externalThreadId: "!room1:wa", externalMessageId: "$one",
+  });
+  assert.deepEqual([stored().state, pendingCount()], ["uncertain", 1], "another account's id does not count");
+  hub.ingestInboundEvent(delivered("$one"));
+  assert.equal(stored().state, "sent", "the real room and account do count");
+});
+
+test("a late confirmation keeps newer inbound messages' unread count", async (t) => {
+  const { hub, threadId, stored } = await sendUnconfirmed(t, ["$one"]);
+  const laterTs = Date.now() + 60_000;
+  hub.ingestInboundEvent(makeInboundMsg({ msgExternalId: "$in1", text: "first new", ts: laterTs }));
+  hub.ingestInboundEvent(makeInboundMsg({ msgExternalId: "$in2", text: "second new", ts: laterTs + 1 }));
+  const before = hub.store.getThread(threadId)!.unreadCount;
+  assert.ok(before >= 2, `expected unread >= 2 before confirmation, got ${before}`);
+  hub.ingestInboundEvent(delivered("$one"));
+  assert.equal(stored().state, "sent");
+  assert.equal(hub.store.getThread(threadId)!.unreadCount, before,
+    "unread is preserved across a late confirmation");
 });
 
 test("an uncertain send never shows the ids it waits for", async (t) => {

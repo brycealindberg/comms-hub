@@ -1022,6 +1022,7 @@ export class MatrixAdapter implements ChannelAdapter {
           if (status?.content.status === "SUCCESS") pending.delete(sent);
           else if (status?.content.status?.startsWith("FAIL")) failed = status;
         }
+        pendingDelivery = { ...receipt, unconfirmedIds: [...pending] };
         if (failed) {
           this.checkRestriction(JSON.stringify(failed.content));
           break;
@@ -1029,7 +1030,6 @@ export class MatrixAdapter implements ChannelAdapter {
         if (!pending.size) {
           return { outcome: "sent", ...receipt };
         }
-        pendingDelivery = { ...receipt, unconfirmedIds: [...pending] };
       }
     } catch {
       if (!attempted) return blocked(failure);

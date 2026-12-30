@@ -244,6 +244,17 @@ test("Matrix sync reports a late bridge confirmation, but not an echo, a failure
   }]);
 });
 
+test("Matrix drops already-confirmed ids from pendingDelivery when a later part fails", async t => {
+  const { adapter } = fixture("whatsapp", {}, call => call.path.endsWith("/messages")
+    ? Response.json({ chunk: [sendStatus("$sent0", "SUCCESS"), sendStatus("$sent1", "FAIL_RETRIABLE")] }) : undefined);
+  await collect(adapter.syncSince(null));
+  recordDelays(t);
+  assert.deepEqual(await adapter.send(request({ attachments: [image, image] })), {
+    outcome: "uncertain", error: "Bridge did not confirm delivery",
+    pendingDelivery: { unconfirmedIds: ["$sent1"], externalMessageId: "$sent1" },
+  });
+});
+
 test("Matrix names no ids to wait for when a part of the send has no receipt", async t => {
   let writes = 0;
   const { adapter } = fixture("whatsapp", {}, call => call.path.includes("/send/") && ++writes === 2

@@ -4372,15 +4372,20 @@ export class SqliteStore {
   }
 
   /** Notes that one message was delivered. Returns the uncertain send that this completes, now stored as sent, if any. */
-  confirmDelivery(channel: ChannelId, externalMessageId: string, now: number): ConfirmedSend | null {
+  confirmDelivery(
+    channel: ChannelId, accountId: string, externalThreadId: string, externalMessageId: string, now: number,
+  ): ConfirmedSend | null {
     return this.withTransaction(() => {
       const rows = this.db.prepare(`
-        SELECT draft_id, pending_delivery_json FROM outbox
-        WHERE channel = ? AND state = 'uncertain' AND pending_delivery_json IS NOT NULL
-      `).all(channel) as SqlRow[];
+        SELECT draft_id, external_thread_id, pending_delivery_json FROM outbox
+        WHERE channel = ? AND account_id = ? AND state = 'uncertain' AND pending_delivery_json IS NOT NULL
+      `).all(channel, accountId) as SqlRow[];
       for (const row of rows) {
         const draftId = String(row.draft_id);
         const receipt = JSON.parse(String(row.pending_delivery_json)) as PendingDelivery;
+        // A new-chat send names the room its first message actually opened; others reuse the draft's room.
+        const expectedRoom = receipt.externalThreadId ?? String(row.external_thread_id);
+        if (expectedRoom !== externalThreadId) continue;
         if (!receipt.unconfirmedIds.includes(externalMessageId)) continue;
         const unconfirmedIds = receipt.unconfirmedIds.filter((id) => id !== externalMessageId);
         if (unconfirmedIds.length > 0) {

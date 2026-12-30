@@ -297,6 +297,13 @@ test("a first message that the channel confirms late joins the chat it opened", 
   const known = hub.ingestInboundEvent(message("whatsapp", "1@lid", { room: "!hidden", text: "Old" })).thread!;
   const draft = await hub.prepareNewChat({ channel: "whatsapp", address: ADA, text: "Hi Ada" });
   assert.equal((await confirm(draft)).outbox.state, "uncertain");
+  // A SUCCESS in some other room with the same event id must not reconcile the new-chat send.
+  hub.ingestInboundEvent({
+    kind: "message.delivered", channel: "whatsapp", accountId: "default",
+    externalThreadId: "!elsewhere", externalMessageId: "$first",
+  });
+  assert.equal(hub.store.getOutboxByDraftId(draft.draftId)?.state, "uncertain",
+    "another room with the same id does not count");
   const { thread } = hub.ingestInboundEvent({
     kind: "message.delivered", channel: "whatsapp", accountId: "default", externalThreadId: "!hidden", externalMessageId: "$first",
   });
