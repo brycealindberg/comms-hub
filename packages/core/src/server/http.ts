@@ -31,12 +31,15 @@ import {
 } from "@comms-hub/contracts";
 import type { ClientConfig, CloudflareAccessConfig } from "../config.ts";
 import { approveContractorDraft, listContractorDrafts, rejectContractorDraft } from "../contractor/approvals.ts";
+import {
+  createContractor, listContractors, listContractorThreads, removeContractor, updateContractor, updateContractorGrants,
+} from "../contractor/people.ts";
 import { HubError } from "../errors.ts";
 import { formatSseFrame } from "../events/broker.ts";
 import type { CommsHub } from "../supervisor/hub.ts";
 import { createAuthRoutes, handleAuthAndCatalogRoutes, type AuthRoutesOptions } from "./authRoutes.ts";
-import { contractorOf, verifyCloudflareJwtClaims } from "./cloudflareJwt.ts";
-import { createMcpHttpHandler } from "./mcpHttp.ts";
+import { loginEmail, verifyCloudflareJwtClaims } from "./cloudflareJwt.ts";
+import { answerMcpRequest, createHubMcpServer, type McpHttpReply } from "./mcpHttp.ts";
 import { buildOpenApiDocument } from "./openapi.ts";
 
 export type CloudflareJwtVerifier = (
@@ -91,6 +94,22 @@ export async function readBodyBytes(req: IncomingMessage, maxBytes: number): Pro
   }
   const merged = Buffer.concat(chunks, total);
   return new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength);
+}
+
+export function sendMcpReply(res: ServerResponse, { status, body, allow }: McpHttpReply): void {
+  if (allow) res.setHeader("allow", allow);
+  if (body === undefined) res.writeHead(status).end();
+  else sendJson(res, status, body);
+}
+
+/**
+ * WARNING: Contractors know the ids of their drafts and conversations, and the owner's login can travel by itself. Another
+ * site can send JSON only after a preflight, which this server never answers, so it cannot act for the owner.
+ */
+function requireJson(req: IncomingMessage): void {
+  if (!/^application\/json\s*(;|$)/i.test(getHeader(req, "content-type") ?? "")) {
+    throw new HubError(415, "unsupported_media_type", "Send application/json");
+  }
 }
 
 async function readJsonBody<T>(req: IncomingMessage, maxBytes: number): Promise<T> {
@@ -221,18 +240,19 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
   const heartbeatMs = opts.heartbeatMs ?? 15_000;
   const maxJsonBytes = opts.maxJsonBytes ?? 1_048_576;
   const fetchImpl = opts.fetchImpl ?? fetch;
-  const contractors = hub.config.contractorAccess;
   const verifyCfJwt: CloudflareJwtVerifier =
     opts.verifyCloudflareJwt ??
     (async (jwt, cfg) => {
-      const claims = await verifyCloudflareJwtClaims(jwt, cfg, fetchImpl, contractors.cloudflareAccess.audience);
-      // WARNING: Any other login for this audience gets full access, so a contractor is refused by email as well.
-      return claims !== null && !contractorOf(claims, contractors.people);
+      const claims = await verifyCloudflareJwtClaims(
+        jwt, cfg, fetchImpl, hub.config.contractorAccess.cloudflareAccess.audience);
+      // WARNING: Any other login for this audience gets full access, so a contractor is refused by email as well. That
+      // includes someone who is off or was removed.
+      return claims !== null && !hub.store.wasEverContractor(loginEmail(claims) ?? "");
     });
 
   const authRoutes = createAuthRoutes(hub, { fetchImpl, ...opts.googleAuth });
   const activeSseCleanups = new Set<() => void>();
-  const handleMcp = createMcpHttpHandler(hub);
+  const mcpServer = createHubMcpServer(hub);
 
   const authorizeStandard = async (req: IncomingMessage): Promise<boolean> => {
     const { auth, server } = hub.config;
@@ -435,14 +455,11 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
     if (path === "/api/mcp" || path === "/mcp") {
       req.setTimeout(0);
       res.setTimeout(0);
-      const reply = await handleMcp({
+      sendMcpReply(res, await answerMcpRequest(mcpServer, {
         method,
         headers: req.headers,
         readText: async () => Buffer.from(await readBodyBytes(req, maxJsonBytes)).toString("utf8"),
-      });
-      if (reply.allow) res.setHeader("allow", reply.allow);
-      if (reply.body === undefined) res.writeHead(reply.status).end();
-      else sendJson(res, reply.status, reply.body);
+      }));
       return;
     }
 
@@ -692,16 +709,38 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
 
     const contractorDraft = path.match(/^\/api\/contractor-drafts\/([^/]+)\/(approve|reject)$/);
     if (method === "POST" && contractorDraft) {
-      // WARNING: Contractors know their draft ids, and the owner's login can travel by itself. Another site can send
-      // JSON only after a preflight, which this server never answers, so it cannot approve a draft for the owner.
-      if (!/^application\/json\s*(;|$)/i.test(getHeader(req, "content-type") ?? "")) {
-        throw new HubError(415, "unsupported_media_type", "Send application/json");
-      }
+      requireJson(req);
       const id = decodeSegment(contractorDraft[1]!);
       const body = await readJsonBody<unknown>(req, maxJsonBytes);
       sendJson(res, 200, contractorDraft[2] === "approve"
         ? await approveContractorDraft(hub, id, body)
         : rejectContractorDraft(hub, id, body));
+      return;
+    }
+
+    if (method === "GET" && path === "/api/contractor-threads") {
+      sendJson(res, 200, listContractorThreads(hub, url.searchParams));
+      return;
+    }
+
+    if (path === "/api/contractors" && (method === "GET" || method === "POST")) {
+      if (method === "POST") requireJson(req);
+      sendJson(res, 200, method === "GET" ? listContractors(hub)
+        : createContractor(hub, await readJsonBody<unknown>(req, maxJsonBytes)));
+      return;
+    }
+
+    const contractor = path.match(/^\/api\/contractors\/([^/]+)(\/grants)?$/);
+    if (contractor && (contractor[2] ? method === "PUT" : method === "PATCH" || method === "DELETE")) {
+      const id = decodeSegment(contractor[1]!);
+      // The client sends no body here, and a browser sends DELETE to another site only after a preflight too.
+      if (method === "DELETE") {
+        sendJson(res, 200, removeContractor(hub, id));
+        return;
+      }
+      requireJson(req);
+      const body = await readJsonBody<unknown>(req, maxJsonBytes);
+      sendJson(res, 200, contractor[2] ? updateContractorGrants(hub, id, body) : updateContractor(hub, id, body));
       return;
     }
 

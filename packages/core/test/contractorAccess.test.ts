@@ -9,7 +9,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createContractorServer, createHubServer, createMemoryHub, validateConfig } from "../src/index.ts";
 import {
-  AUDIENCE, FLOOR, KIM, NOW, SAM, TEAM, VISIBLE_FROM, as, database, fetchImpl, file, jwt, person, receive, setup, snapshot,
+  AUDIENCE, FLOOR, KIM, NOW, PUBLIC_URL, SAM, TEAM, VISIBLE_FROM, as, database, fetchImpl, file, jwt, person, receive, setup, snapshot,
 } from "./contractorHelpers.ts";
 
 const MARKER = "zq-hidden-marker";
@@ -25,26 +25,33 @@ function keyPaths(value: unknown, at = ""): string[] {
 }
 
 test("a signed-in contractor reaches no owner route with any method, and nothing in the store changes", async (t) => {
-  const { hub, people, raw, sameOrigin, sent, ownerUrl } = await setup(t);
+  const { hub, share, raw, sameOrigin, sent, ownerUrl } = await setup(t);
   const { threadId, messageId } = receive(hub, "ana", { text: "Hello", attachments: [file("plan")] });
-  people.push(person("sam", [threadId]));
+  share(person("sam", [threadId]));
   const { draft } = hub.store.addContractorDraft({
     personId: "sam", personName: "Sam", threadId, text: "Draft", textHash: "", sinceMessageId: messageId, threadHead: 1,
     clientRequestId: "6f0a1c1e-5d1c-4f7e-9b0a-0d7c6f1c2a01", createdAt: NOW,
-  });
+  }, 1)!;
   const ids: Record<string, string> = {
     threadId, messageId, draftId: draft.id, attachmentId: "plan", contactId: "c1", webhookId: "whatsapp", email: "a@b.test",
+    personId: "sam",
   };
   const document = await (await fetch(`${ownerUrl}/api/openapi.json`)).json() as { paths: Record<string, Json> };
-  const documented = Object.keys(document.paths);
+  // The contractor listener has its own server at /mcp.
+  const documented = Object.keys(document.paths).filter((path) => path !== "/mcp");
   // These are served by http.ts but are not in the document.
   const undocumented = ["/api/actions", "/api/actions/sign", "/api/actions/batch"];
   assert.ok(documented.length > 30, "the document should list the owner's routes");
 
+  // The first request also stores when Sam was here.
+  assert.equal((await raw("POST", `/api/threads/${threadId}/read`, { ...SAM, ...sameOrigin })).status, 200);
   const before = snapshot(hub);
-  const own = new Set(["GET /api/threads", `GET /api/threads/${threadId}/messages`]);
+  const own = new Set([
+    "GET /api/threads", `GET /api/threads/${threadId}/messages`, `POST /api/threads/${threadId}/read`, "GET /api/search",
+  ]);
   const body = JSON.stringify({
     threadId, draftId: draft.id, text: "Send this", textHash: "x", clientRequestId: ids.draftId, action: "archive", unread: false,
+    name: "Eve", email: "eve@example.test", enabled: true, set: [{ threadId, visibleFrom: 0 }],
   });
   for (const template of [...documented, ...undocumented]) {
     const path = template.replace(/\{(\w+)\}/g, (_, name: string) => encodeURIComponent(ids[name] ?? assert.fail(`no id for ${name}`)));
@@ -63,10 +70,10 @@ test("a signed-in contractor reaches no owner route with any method, and nothing
 });
 
 test("each person sees only their own threads, whichever way they ask", async (t) => {
-  const { hub, people, raw, get } = await setup(t);
+  const { hub, share, raw, get } = await setup(t);
   const seed = (room: string) => receive(hub, room, { text: `${room} secret`, attachments: [file(`${room}-file`)] }, { title: `${room} chat` });
   const [ana, ben, cal] = [seed("ana"), seed("ben"), seed("cal")];
-  people.push(person("sam", [ana.threadId, ben.threadId]), person("kim", [cal.threadId]));
+  share(person("sam", [ana.threadId, ben.threadId]), person("kim", [cal.threadId]));
 
   const titles = async (who: Record<string, string>) =>
     (await get("/api/threads", who)).body.threads.map((thread: Json) => thread.title).sort();
@@ -99,19 +106,19 @@ test("each person sees only their own threads, whichever way they ask", async (t
     // A cursor from another thread gives the same answer as one that does not exist.
     const [foreign, unknown] = await Promise.all([other.messageId, "msg_none"].map((before) =>
       get(`/api/threads/${own.threadId}/messages?before=${before}`, who)));
-    assert.deepEqual(foreign!.body, { messages: [], more: false });
+    assert.deepEqual(foreign!.body, { messages: [], more: null });
     assert.deepEqual(unknown!.body, foreign!.body);
   }
 });
 
 test("a file is served only through a message that holds it, and only as a safe type", async (t) => {
-  const { hub, people, raw, get } = await setup(t);
+  const { hub, share, raw, get } = await setup(t);
   const { threadId, messageId } = receive(hub, "ana", { text: "", attachments: [
     file("photo", { name: "photo.png", mime: "image/png" }), file("page", { name: "page.html", mime: "text/html" }),
     file("drawing", { name: "drawing.svg", mime: "image/svg+xml" }), file("moved"),
   ] });
   const elsewhere = receive(hub, "ben", { text: "Other" });
-  people.push(person("sam", [threadId]));
+  share(person("sam", [threadId]));
   database(hub).prepare("UPDATE attachments SET message_id = ? WHERE id = 'moved'").run(elsewhere.messageId);
 
   const { attachments } = (await get(`/api/threads/${threadId}/messages`)).body.messages[0];
@@ -129,13 +136,13 @@ test("a file is served only through a message that holds it, and only as a safe 
 });
 
 test("an allowed thread that was merged into one that is not listed is refused, and the other way around it opens", async (t) => {
-  const { hub, people, raw, get, saveDraft } = await setup(t, {
+  const { hub, share, raw, get, saveDraft, pageDir } = await setup(t, {
     onSend: () => ({ outcome: "sent", externalMessageId: "first", externalThreadId: "hidden-room", recipientIds: ["1@lid"], ts: NOW }),
   });
   const existing = receive(hub, "hidden-room", { text: "Older chat", ts: NOW - 1, sender: "1@lid", senderId: "1@lid" }, { title: "1@lid", handles: ["1@lid"] });
   const opened = await hub.prepareNewChat({ channel: "whatsapp", address: "+15550100001", text: "Hi Ana" });
   const from = opened.threadId;
-  people.push(person("sam", [from]), person("kim", [existing.threadId]));
+  share(person("sam", [from]), person("kim", [existing.threadId]));
   assert.equal((await saveDraft(from, { text: "My draft", clientRequestId: crypto.randomUUID() })).status, 201);
 
   await hub.sendMessage({
@@ -148,12 +155,12 @@ test("an allowed thread that was merged into one that is not listed is refused, 
     assert.equal((await raw("GET", `/api/threads/${id}/messages`, SAM)).text, NOT_FOUND);
     assert.equal((await saveDraft(id, { text: "Again", clientRequestId: crypto.randomUUID() })).status, 404);
   }
-  assert.deepEqual((await get("/api/threads")).body, { threads: [] });
+  assert.deepEqual((await get("/api/threads")).body, { threads: [], channels: [] });
   assert.deepEqual((await get("/api/drafts")).body, { drafts: [] });
   assert.deepEqual(hub.store.listContractorDrafts().map((draft) => [draft.text, draft.threadId]), [["My draft", existing.threadId]]);
 
   const warn = t.mock.method(console, "warn", () => {});
-  createContractorServer(hub, { fetchImpl });
+  createContractorServer(hub, { fetchImpl, pageDir });
   assert.deepEqual(warn.mock.calls.map(({ arguments: [text] }) => String(text).split(", because ")[1]), [`it was merged into ${existing.threadId}`]);
 
   assert.deepEqual((await get("/api/threads", KIM)).body.threads.map((thread: Json) => thread.id), [existing.threadId]);
@@ -164,15 +171,15 @@ test("an allowed thread that was merged into one that is not listed is refused, 
 });
 
 test("a message at or before visibleFrom does not exist, and one a millisecond after it does", async (t) => {
-  const { hub, people, raw, get, saveDraft } = await setup(t);
+  const { hub, share, raw, get, saveDraft } = await setup(t);
   // Dated exactly at visibleFrom, as a message sent just before it is when its date was rounded up.
   const old = receive(hub, "ana", { text: MARKER, ts: FLOOR, externalId: "old", attachments: [file("old-file", { name: MARKER })] });
   const { threadId } = old;
-  people.push(person("sam", [threadId]));
+  share(person("sam", [threadId]));
 
   const empty = (await get("/api/threads")).body.threads[0];
-  assert.deepEqual([empty.title, empty.preview, empty.lastMessageAt], ["Talk with ana", null, null]);
-  assert.deepEqual((await get(`/api/threads/${threadId}/messages`)).body, { messages: [], more: false });
+  assert.deepEqual([empty.title, empty.lastMessagePreview, empty.lastMessageAt], ["Talk with ana", null, null]);
+  assert.deepEqual((await get(`/api/threads/${threadId}/messages`)).body, { messages: [], more: null });
   await saveDraft(threadId, { text: "First", clientRequestId: crypto.randomUUID() });
   assert.equal(hub.store.listContractorDrafts()[0]!.sinceMessageId, null);
 
@@ -182,12 +189,13 @@ test("a message at or before visibleFrom does not exist, and one a millisecond a
   receive(hub, "ana", { text: "After it", ts: FLOOR + 2, replyTo: { id: "first", text: "At the line" } });
   const page = await get(`/api/threads/${threadId}/messages`);
   assert.deepEqual(page.body.messages.map((message: Json) => [message.text, message.quote]), [
-    ["At the line", { sender: null, text: null }], ["After it", { sender: "Ana Lopez", text: "At the line" }],
+    ["At the line", { id: null, sender: null, text: null }],
+    ["After it", { id: first.messageId, sender: "Ana Lopez", text: "At the line" }],
   ]);
-  assert.equal(page.body.more, false);
-  assert.deepEqual((await get(`/api/threads/${threadId}/messages?limit=1`)).body.more, true);
+  assert.equal(page.body.more, null);
+  assert.equal((await get(`/api/threads/${threadId}/messages?limit=1`)).body.more, page.body.messages[1].id);
   for (const before of [first.messageId, old.messageId]) {
-    assert.deepEqual((await get(`/api/threads/${threadId}/messages?before=${before}`)).body, { messages: [], more: false });
+    assert.deepEqual((await get(`/api/threads/${threadId}/messages?before=${before}`)).body, { messages: [], more: null });
   }
   assert.equal((await raw("GET", `/api/attachments/${old.messageId}.0`, SAM)).text, NOT_FOUND);
   assert.equal((await raw("GET", `/api/attachments/${first.messageId}.0`, SAM)).status, 200);
@@ -196,7 +204,7 @@ test("a message at or before visibleFrom does not exist, and one a millisecond a
   database(hub).prepare("UPDATE messages SET ts = ? WHERE thread_id = ? AND ts > ?").run(FLOOR - 1, threadId, FLOOR + 1);
   hub.store.markMessageDeletedById(first.messageId);
   const list = await get("/api/threads");
-  assert.deepEqual([list.body.threads[0].preview, list.body.threads[0].lastMessageAt], ["Deleted message", FLOOR + 1]);
+  assert.deepEqual([list.body.threads[0].lastMessagePreview, list.body.threads[0].lastMessageAt], ["Deleted message", FLOOR + 1]);
   assert.ok(![page.text, list.text].join().includes(MARKER));
 });
 
@@ -205,13 +213,13 @@ test("a message the hub sent counts only if it was also prepared after visibleFr
   const reportedAt = FLOOR + 5_000;
   const send = { enabled: true, allowSends: true };
   let externalMessageId: string | null = null;
-  const { hub, clock, people, raw, get } = await setup(t, {
+  const { hub, clock, share, raw, get } = await setup(t, {
     config: { channels: { whatsapp: send, gmail: send, imessage: send } },
     onSend: () => ({ outcome: "sent", externalMessageId, ts: reportedAt }),
   });
   for (const channel of ["whatsapp", "imessage"]) {
     const { threadId } = receive(hub, "ana", { text: "Older", ts: FLOOR - 1 }, { channel });
-    people.splice(0, people.length, person("sam", [threadId]));
+    share(person("sam", [threadId]));
     const sendMine = async (text: string, preparedAt: number, sentId: string | null) => {
       clock.now = preparedAt;
       externalMessageId = sentId;
@@ -248,7 +256,7 @@ test("a message the hub sent counts only if it was also prepared after visibleFr
     await sendMine(`${MARKER} without an id`, FLOOR, null);
     database(hub).prepare("UPDATE messages SET attachments_json = ? WHERE id = ?").run(JSON.stringify([file("old-file")]), old);
     const others = channel === "imessage" ? ["From the phone"] : [];
-    assert.equal((await get("/api/threads")).body.threads[0].preview, others[0] ?? null);
+    assert.equal((await get("/api/threads")).body.threads[0].lastMessagePreview, others[0] ?? null);
     assert.equal((await raw("GET", `/api/attachments/${old}.0`, SAM)).text, NOT_FOUND);
 
     await sendMine("Prepared after it", FLOOR + 1, "new");
@@ -256,14 +264,14 @@ test("a message the hub sent counts only if it was also prepared after visibleFr
     receive(hub, "ana", { text: "Answer", replyTo: { id: "old", text: MARKER } }, { channel });
     const page = await get(`/api/threads/${threadId}/messages`);
     assert.deepEqual(page.body.messages.map((message: Json) => message.text).sort(), ["Answer", ...others, "Prepared after it"]);
-    assert.deepEqual(page.body.messages.at(-1).quote, { sender: null, text: null });
-    assert.deepEqual((await get(`/api/threads/${threadId}/messages?before=${old}`)).body, { messages: [], more: false });
+    assert.deepEqual(page.body.messages.at(-1).quote, { id: null, sender: null, text: null });
+    assert.deepEqual((await get(`/api/threads/${threadId}/messages?before=${old}`)).body, { messages: [], more: null });
   }
 });
 
 test("responses hold exactly the allowed fields and none of the owner's private data", async (t) => {
-  const { hub, people, get, saveDraft } = await setup(t, {
-    config: { ownerNames: ["Olive"], clients: [{ id: `${MARKER}-client`, name: MARKER, rules: [{ externalThreadId: `${MARKER}-room` }] }] },
+  const { hub, share, get, saveDraft } = await setup(t, {
+    config: { ownerNames: ["Olive"], clients: [{ id: "acme", name: "Acme", repoPath: MARKER, rules: [{ externalThreadId: `${MARKER}-room` }] }] },
   });
   const over = { title: "Ana Lopez", handles: [`${MARKER}@example.test`], accountId: `${MARKER}-account` };
   const hiddenFields = {
@@ -298,8 +306,8 @@ test("responses hold exactly the allowed fields and none of the owner's private 
   hub.store.addContractorDraft({
     personId: "kim", personName: MARKER, threadId, text: MARKER, textHash: MARKER, sinceMessageId: null, threadHead: 0,
     clientRequestId: MARKER, createdAt: NOW,
-  });
-  people.push(person("sam", [threadId]));
+  }, 1);
+  share(person("sam", [threadId]));
 
   const saved = await saveDraft(threadId, { text: "My reply", clientRequestId: crypto.randomUUID() });
   const [me, threads, messages, drafts] = [
@@ -309,10 +317,24 @@ test("responses hold exactly the allowed fields and none of the owner's private 
     assert.ok(!JSON.stringify(body).includes(MARKER), JSON.stringify(body));
     assert.ok(!/1555010007/.test(JSON.stringify(body)), JSON.stringify(body));
   }
-  assert.deepEqual(me.body, { name: "Sam Example" });
-  assert.deepEqual(keyPaths(threads.body), ["id", "title", "channel", "lastMessageAt", "preview"].map((name) => `threads[].${name}`));
-  assert.deepEqual(new Set(keyPaths(messages.body)), new Set([
-    ...["id", "sender", "fromOwner", "sentAt", "text", "deleted", "quote", "quote.sender", "quote.text",
+  assert.deepEqual(me.body, { name: "Sam Example", ownerName: "Olive", mcpUrl: `${PUBLIC_URL}/mcp` });
+  const { decision } = threads.body.threads[0];
+  assert.deepEqual(Object.keys(decision), ["action", "priority"]);
+  assert.deepEqual(threads.body, {
+    threads: [{
+      id: threadId, title: "Ana Lopez", channel: "whatsapp", clientId: "acme", clientName: "Acme", isGroup: false,
+      lastMessageAt: NOW, lastMessagePreview: "Our answer", lastMessageSender: "Olive", lastMessageFromOwner: true,
+      needsReply: false, decision, unreadCount: 0, waitingDraftCount: 1,
+    }],
+    channels: [{ channel: "whatsapp", status: "connected" }],
+  });
+  const formattedKeys = ["channel", "layout", "blocks", "quoted", "emojiOnly", "previewText", "plainText"];
+  const plain = messages.body.messages.map(({ formatted, ...message }: Json) => {
+    if (formatted) assert.deepEqual(Object.keys(formatted), formattedKeys);
+    return message;
+  });
+  assert.deepEqual(new Set(keyPaths({ ...messages.body, messages: plain })), new Set([
+    ...["id", "threadId", "sender", "fromOwner", "sentAt", "text", "deleted", "edited", "quote", "quote.id", "quote.sender", "quote.text",
       "attachments[].id", "attachments[].name", "attachments[].isImage", "attachments[].size", "attachments[].transcript",
       "reactions[].emoji", "reactions[].count"].map((name) => `messages[].${name}`), "more",
   ]));
@@ -328,24 +350,24 @@ test("responses hold exactly the allowed fields and none of the owner's private 
 });
 
 test("a chat that only has a number or an id for a title shows none", async (t) => {
-  const { hub, people, get } = await setup(t);
+  const { hub, share, get } = await setup(t);
   const direct = receive(hub, "one", { text: "Hi", sender: "+15550100077" }, { title: "+15550100077", handles: ["+15550100077"] });
   const group = receive(hub, "two", { text: "Hi", ts: NOW - 1 }, { title: "Ana Lopez, +15550100078", isGroup: true });
   const slack = ["C0123ABCDE", "C0123ABCDE (thread)", "GABCDEFGH (thread)"].map((title, index) =>
     receive(hub, `slack-${index}`, { text: "Hi", ts: NOW - 2 }, { channel: "slack", title, isGroup: true }));
   const imessage = receive(hub, "iMessage;-;chat77", { text: "Hi", ts: NOW - 3 }, { channel: "imessage", title: "Chat iMessage;-;chat77" });
   const named = receive(hub, "slack-named", { text: "Hi", ts: NOW - 4 }, { channel: "slack", title: "general (thread)", isGroup: true });
-  people.push(person("sam", [direct, group, ...slack, imessage, named].map(({ threadId }) => threadId)));
+  share(person("sam", [direct, group, ...slack, imessage, named].map(({ threadId }) => threadId)));
   const { threads } = (await get("/api/threads")).body;
   assert.deepEqual(threads.map((thread: Json) => thread.title), [...Array(6).fill("Unnamed conversation"), "general (thread)"]);
 });
 
 test("a name in capitals, or one that a channel repeats as its id, is still shown", async (t) => {
-  const { hub, people, get } = await setup(t);
+  const { hub, share, get } = await setup(t);
   const group = receive(hub, "one", { text: "Hi @GROUPNAME" }, { title: "COMMUNITY", isGroup: true });
   const upwork = receive(hub, "two", { text: "Hi", sender: "Ana Lopez", senderId: "Ana Lopez", ts: NOW - 1 }, { channel: "upwork" });
   const likeSlackId = receive(hub, "three", { text: "Hi", sender: "UNIVERSITY", ts: NOW - 2 }, { title: "DEVELOPMENT", isGroup: true });
-  people.push(person("sam", [group.threadId, upwork.threadId, likeSlackId.threadId]));
+  share(person("sam", [group.threadId, upwork.threadId, likeSlackId.threadId]));
   const titles = (await get("/api/threads")).body.threads.map((thread: Json) => thread.title);
   assert.deepEqual(titles, ["COMMUNITY", "Talk with two", "DEVELOPMENT"]);
   const shown = async (threadId: string) => (await get(`/api/threads/${threadId}/messages`)).body.messages[0];
@@ -355,16 +377,17 @@ test("a name in capitals, or one that a channel repeats as its id, is still show
 });
 
 test("an iMessage stays hidden until its date is known, also one stored by an earlier version", async (t) => {
-  const { hub, people, raw, get } = await setup(t);
+  const { hub, share, raw, get } = await setup(t);
   // Without a date the Mac worker gives the time of the import. Earlier versions did not say so.
   const imported = (ts: number, extra?: Json) =>
     receive(hub, "ana", { text: MARKER, externalId: "old", ts, extra, attachments: [file("old-file")] }, { channel: "imessage" });
   const { threadId, messageId } = imported(NOW);
   imported(NOW + 1, { service: "iMessage" });
   receive(hub, "ana", { text: "Answer", replyTo: { id: "old", text: MARKER } }, { channel: "imessage" });
-  people.push(person("sam", [threadId]));
+  share(person("sam", [threadId]));
   const page = await get(`/api/threads/${threadId}/messages`);
-  assert.deepEqual(page.body.messages.map((message: Json) => [message.text, message.quote]), [["Answer", { sender: null, text: null }]]);
+  assert.deepEqual(page.body.messages.map((message: Json) => [message.text, message.quote]),
+    [["Answer", { id: null, sender: null, text: null }]]);
   assert.equal((await raw("GET", `/api/attachments/${messageId}.0`, SAM)).text, NOT_FOUND);
 
   imported(FLOOR + 1, { dated: true });
@@ -372,7 +395,7 @@ test("an iMessage stays hidden until its date is known, also one stored by an ea
 });
 
 test("a WhatsApp reply does not show the hidden message it answers, and other quoted text stays", async (t) => {
-  const { hub, people, get } = await setup(t);
+  const { hub, share, get } = await setup(t);
   const quote = `> <@ana:example.test> ${MARKER}`;
   const reply = (text: string, name = "plan.pdf") =>
     receive(hub, "ana", { text, replyTo: { id: "old" }, attachments: [file(crypto.randomUUID(), { name })] }).threadId;
@@ -382,7 +405,7 @@ test("a WhatsApp reply does not show the hidden message it answers, and other qu
   reply("", `${quote}\r\n\r\nplan.pdf`);
   reply("> typed by Ana\n\nYes");
   receive(hub, "ana", { text: "Ana wrote:\nhello" });
-  people.push(person("sam", [threadId]));
+  share(person("sam", [threadId]));
   const page = await get(`/api/threads/${threadId}/messages`);
   assert.ok(!page.text.includes(MARKER), page.text);
   const shown = page.body.messages.map((message: Json) => [message.text, (message.attachments as Json[]).map((a) => a.name)].flat());
@@ -392,12 +415,12 @@ test("a WhatsApp reply does not show the hidden message it answers, and other qu
 });
 
 test("email and other channels stay hidden even when their threads are listed, and the hub says so at the start", async (t) => {
-  const { hub, people, raw, get, saveDraft } = await setup(t);
+  const { hub, share, raw, get, saveDraft, pageDir } = await setup(t);
   const chat = receive(hub, "ana", { text: "Hello" });
   const hidden = ["gmail", "instagram", "linkedin", "calls", "linear"].map((channel) =>
     ({ channel, ...receive(hub, `${channel}-room`, { text: MARKER, attachments: [file(`${channel}-file`)] }, { channel, title: MARKER }) }));
   const missing = "th_00000000-0000-4000-8000-000000000000";
-  people.push(person("sam", [chat.threadId, missing, ...hidden.map(({ threadId }) => threadId)]));
+  share(person("sam", [chat.threadId, missing, ...hidden.map(({ threadId }) => threadId)]));
 
   const list = await get("/api/threads");
   assert.deepEqual(list.body.threads.map((thread: Json) => thread.id), [chat.threadId]);
@@ -409,7 +432,7 @@ test("email and other channels stay hidden even when their threads are listed, a
   assert.deepEqual(hub.store.listContractorDrafts(), []);
 
   const warn = t.mock.method(console, "warn", () => {});
-  createContractorServer(hub, { fetchImpl });
+  createContractorServer(hub, { fetchImpl, pageDir });
   const warnings = warn.mock.calls.map(({ arguments: [text] }) => String(text));
   assert.equal(warnings.length, hidden.length + 1);
   assert.ok(warnings.some((text) => text.includes(`${missing}, because it is not in this hub`)));
@@ -420,11 +443,11 @@ test("email and other channels stay hidden even when their threads are listed, a
 });
 
 test("one very long line does not hold up the hub", async (t) => {
-  const { hub, people, get } = await setup(t);
+  const { hub, share, get } = await setup(t);
   const long = ["#C", "<#C", "@U1", "<@U012ABCDE|", "https://", "slack.com/", "slack.", "slack.com/)"]
     .map((part) => `${part.repeat(200_000 / part.length)}x`);
   const { threadId } = receive(hub, "room", { text: "Hello" }, { channel: "slack" });
-  people.push(person("sam", [threadId]));
+  share(person("sam", [threadId]));
   for (const line of long) {
     database(hub).prepare("UPDATE messages SET text = ? WHERE thread_id = ?").run(line, threadId);
     const started = performance.now();
@@ -435,10 +458,10 @@ test("one very long line does not hold up the hub", async (t) => {
 });
 
 test("Slack messages never show an account, channel or file id", async (t) => {
-  const { hub, people, get } = await setup(t);
+  const { hub, share, get } = await setup(t);
   const read = async (text: string) => {
     const { threadId } = receive(hub, text, { text }, { channel: "slack" });
-    people.splice(0, 1, person("sam", [threadId]));
+    share(person("sam", [threadId]));
     return (await get(`/api/threads/${threadId}/messages`)).body.messages[0].text as string;
   };
   const mentions = await read(
@@ -458,7 +481,7 @@ test("Slack messages never show an account, channel or file id", async (t) => {
 });
 
 test("a mention of someone known only by an email or a number shows neither", async (t) => {
-  const { hub, people, get } = await setup(t);
+  const { hub, share, get } = await setup(t);
   const [email, phone, name] = ["ana@example.test", "+1 555 010 0077", "Ben Ortiz"];
   let threadId = "";
   for (const [index, sender] of [email, phone, name].entries()) {
@@ -468,7 +491,7 @@ test("a mention of someone known only by an email or a number shows neither", as
   const extra = { mentionNames: { UABCDEFGH: email } };
   receive(hub, "room", { text: `Ask ${all}`, sender: name, extra, ts: NOW - 2 }, { channel: "slack" });
   receive(hub, "room", { text: `\`\`\`\n${all}\n\`\`\``, sender: name, extra, ts: NOW - 1 }, { channel: "slack" });
-  people.push(person("sam", [threadId]));
+  share(person("sam", [threadId]));
   const { messages } = (await get(`/api/threads/${threadId}/messages`)).body;
   assert.deepEqual(messages.map((message: Json) => message.sender), ["Contact", "Contact", name, name, name]);
   const plain = "@someone, @someone, @someone, @someone or @Ben Ortiz";
@@ -478,20 +501,20 @@ test("a mention of someone known only by an email or a number shows neither", as
     text: "`@15550100077` and @15550100078 or @15550100079, not ana@15550100.test",
     extra: { mentionNames: { "15550100078": phone, "15550100079": name } },
   });
-  people.push(person("kim", [chat.threadId]));
+  share(person("kim", [chat.threadId]));
   assert.equal((await get(`/api/threads/${chat.threadId}/messages`, KIM)).body.messages[0].text,
     "@someone and @someone or @Ben Ortiz, not ana@15550100.test");
 });
 
 test("a file named after a chat address or an id shows and downloads under a general name", async (t) => {
-  const { hub, people, raw, get } = await setup(t);
+  const { hub, share, raw, get } = await setup(t);
   const { threadId } = receive(hub, "ana", { text: "", attachments: [
     file("one", { name: null, externalId: "15550100077@s.whatsapp.net:3EB0", mime: "image/jpeg" }),
     file("two", { name: "15550100077@lid:3EB0" }), file("three", { name: "remote-three" }),
     file("four", { name: "+15550100077" }), file("five", { name: "Plan 2026.pdf" }),
     file("six", { name: "/Users/olive/Library/Messages/Plan.pdf" }),
   ] });
-  people.push(person("sam", [threadId]));
+  share(person("sam", [threadId]));
   // The channel names a file without a name after the chat, as the WhatsApp adapter does.
   const load = hub.readAttachment.bind(hub);
   t.mock.method(hub, "readAttachment", async (id: string) => {
@@ -510,26 +533,26 @@ test("a file named after a chat address or an id shows and downloads under a gen
 });
 
 test("paging walks back through the visible messages and never returns more than 100", async (t) => {
-  const { hub, people, get } = await setup(t);
+  const { hub, share, get } = await setup(t);
   let threadId = "";
   for (let i = 0; i < 130; i += 1) ({ threadId } = receive(hub, "ana", { text: `m${i}`, ts: FLOOR + 1 + Math.floor(i / 2) }));
-  people.push(person("sam", [threadId]));
+  share(person("sam", [threadId]));
   const newest = (await get(`/api/threads/${threadId}/messages?limit=5000`)).body;
-  assert.deepEqual([newest.messages.length, newest.more], [100, true]);
-  const older = (await get(`/api/threads/${threadId}/messages?limit=100&before=${newest.messages[0].id}`)).body;
-  assert.deepEqual([older.messages.length, older.more], [30, false]);
+  assert.deepEqual([newest.messages.length, newest.more], [100, newest.messages[0].id]);
+  const older = (await get(`/api/threads/${threadId}/messages?limit=100&before=${newest.more}`)).body;
+  assert.deepEqual([older.messages.length, older.more], [30, null]);
   assert.equal(new Set([...older.messages, ...newest.messages].map((message: Json) => message.id)).size, 130);
 });
 
 test("only a valid Cloudflare Access login of a listed person is accepted", async (t) => {
   const edgeToken = "edge-token-for-test";
   const bearerToken = "hub-token-for-test";
-  const { hub, people, raw } = await setup(t, {
+  const { hub, share, raw } = await setup(t, {
     config: { auth: { edgeToken, bearerToken, tailscaleAllowedLogins: ["olive@example.test"] } },
   });
   assert.equal(hub.config.server.insecureTestMode, true);
   const { threadId } = receive(hub, "ana", { text: "Hello" });
-  people.push(person("sam", [threadId]));
+  share(person("sam", [threadId]));
   const now = Math.floor(Date.now() / 1000);
   const login = (...args: Parameters<typeof jwt>) => ({ "cf-access-jwt-assertion": jwt(...args) });
   const otherKey = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey;
@@ -558,7 +581,7 @@ test("only a valid Cloudflare Access login of a listed person is accepted", asyn
     "login as a bearer token": { authorization: `Bearer ${jwt()}` },
   };
   for (const [name, headers] of Object.entries(refused)) {
-    for (const path of ["/", "/app.js", "/api/me", "/api/threads", `/api/threads/${threadId}/messages`, "/api/nothing"]) {
+    for (const path of ["/", "/assets/app-1a2b.js", "/mcp", "/api/me", "/api/threads", `/api/threads/${threadId}/messages`, "/api/nothing"]) {
       const res = await raw("GET", path, headers);
       assert.equal(res.status, 401, `${name}: ${path}`);
       assert.equal(JSON.parse(res.text).code, "unauthorized");
@@ -568,11 +591,11 @@ test("only a valid Cloudflare Access login of a listed person is accepted", asyn
 });
 
 test("the owner's listener refuses a contractor's login, and the contractor listener refuses the owner's", async (t) => {
-  const { hub, people, raw, ownerUrl } = await setup(t, {
+  const { hub, share, raw, ownerUrl } = await setup(t, {
     config: { auth: { cloudflareAccess: { enabled: true, teamDomain: TEAM, audience: "owner-audience" } } },
   });
   const { threadId } = receive(hub, "ana", { text: "Hello" });
-  people.push(person("sam", [threadId]));
+  share(person("sam", [threadId]));
   const ownerLogin = jwt({ aud: ["owner-audience"], email: "olive@example.test" });
   const status = async (token: string, path: string, method = "GET") =>
     (await fetch(`${ownerUrl}${path}`, { method, headers: { "cf-access-jwt-assertion": token } })).status;
@@ -590,14 +613,15 @@ test("the owner's listener refuses a contractor's login, and the contractor list
   }
   const contractorForOwner = jwt({ aud: ["owner-audience"], email: " Sam@Example.test " });
   assert.equal(await status(contractorForOwner, "/api/threads"), 401, "a listed contractor with a login for the owner's audience");
-  Object.assign(hub.config.contractorAccess, { cloudflareAccess: { teamDomain: "", audience: "" }, people: [] });
-  assert.equal(await status(contractorForOwner, "/api/threads"), 200, "with the feature off the owner's check is as before");
+  Object.assign(hub.config.contractorAccess, { enabled: false, cloudflareAccess: { teamDomain: "", audience: "" } });
+  assert.equal(await status(contractorForOwner, "/api/threads"), 401, "turning the feature off must not let them in here");
+  assert.equal(await status(ownerLogin, "/api/threads"), 200);
 });
 
 test("security headers are on every answer, and an unexpected error says nothing", async (t) => {
-  const { hub, people, raw } = await setup(t);
+  const { hub, share, raw } = await setup(t);
   const { threadId } = receive(hub, "ana", { text: "Hello", attachments: [file("plan")] });
-  people.push(person("sam", [threadId]));
+  share(person("sam", [threadId]));
   const logged: unknown[] = [];
   t.mock.method(console, "error", (...args: unknown[]) => logged.push(args));
   const failing = t.mock.method(hub.store, "listVisibleMessages", () => {
@@ -618,19 +642,19 @@ test("security headers are on every answer, and an unexpected error says nothing
   read.mock.restore();
 
   const answers = [
-    failed, unavailable, await raw("GET", "/"), await raw("GET", "/", SAM), await raw("GET", "/app.js", SAM),
-    await raw("GET", "/app.css", SAM), await raw("GET", "/api/threads", SAM), await raw("GET", "/nothing", SAM),
+    failed, unavailable, await raw("GET", "/"), await raw("GET", "/", SAM), await raw("GET", "/assets/app-1a2b.js", SAM),
+    await raw("GET", "/assets/app-1a2b.css", SAM), await raw("GET", "/api/threads", SAM), await raw("GET", "/nothing", SAM),
     await raw("GET", `/api/attachments/${messages[0].attachments[0].id}`, SAM),
   ];
   assert.deepEqual(answers.map(({ status }) => status), [500, 503, 401, 200, 200, 200, 200, 404, 200]);
-  for (const { headers } of answers) {
+  for (const [index, { headers }] of answers.entries()) {
     const policy = String(headers["content-security-policy"]);
     assert.match(policy, /default-src 'none'/);
     assert.match(policy, /frame-ancestors 'none'/);
     assert.doesNotMatch(policy, /unsafe|\*/);
     assert.equal(headers["x-content-type-options"], "nosniff");
     assert.equal(headers["referrer-policy"], "no-referrer");
-    assert.equal(headers["cache-control"], "no-store");
+    assert.equal(headers["cache-control"], [4, 5].includes(index) ? "private, max-age=31536000, immutable" : "no-store");
     assert.equal(headers["access-control-allow-origin"], undefined);
   }
 });
@@ -644,6 +668,10 @@ test("the hub refuses to start with contractor access that is not safe", () => {
   const ok = load(base).contractorAccess;
   assert.deepEqual([ok.enabled, ok.host, ok.port, ok.people], [true, "127.0.0.1", 4742, [sam]]);
   assert.deepEqual(load({ ...base, people: [{ ...sam, threads: [] }] }).contractorAccess.people[0]!.threads, []);
+
+  const { people: _, ...withoutPeople } = base;
+  const later = load({ ...withoutPeople, publicUrl: "https://contractors.example.test/" }).contractorAccess;
+  assert.deepEqual([later.people, later.publicUrl, ok.publicUrl], [[], "https://contractors.example.test", null]);
 
   const withPerson = (over: object) => ({ ...base, people: [{ ...sam, ...over }] });
   const withThread = (over: object) => withPerson({ threads: [{ ...thread, ...over }] });
@@ -671,6 +699,8 @@ test("the hub refuses to start with contractor access that is not safe", () => {
     ["a time without a zone", /visibleFrom must be/, withThread({ visibleFrom: "2026-01-31T00:00:00" })],
     ["a day that does not exist", /visibleFrom must be/, withThread({ visibleFrom: "2026-02-30T00:00:00Z" })],
     ["a number", /visibleFrom must be/, withThread({ visibleFrom: 0 })],
+    ["a public address without TLS", /publicUrl must be/, { ...base, publicUrl: "http://contractors.example.test" }],
+    ["a public address with a path", /publicUrl must be/, { ...base, publicUrl: "https://contractors.example.test/app" }],
     ["the owner's port", /port must differ/, { ...base, port: 4740 }],
     ["the owner's own port", /port must differ/, base, { server: { port: 4742 } }],
     ["a port that does not exist", /port must be/, { ...base, port: 70_000 }],
@@ -697,9 +727,9 @@ test("with the feature off there is no contractor listener, and the owner's list
 });
 
 test("a draft from before the feature was turned off can be read but not approved or rejected", async (t) => {
-  const { hub, client, people, saveDraft, sent } = await setup(t);
+  const { hub, client, share, saveDraft, sent } = await setup(t);
   const { threadId } = receive(hub, "ana", { text: "Hello" });
-  people.push(person("sam", [threadId]));
+  share(person("sam", [threadId]));
   const { id } = (await saveDraft(threadId, { text: "Hi Ana", clientRequestId: crypto.randomUUID() })).body.draft;
   Object.assign(hub.config.contractorAccess, { enabled: false });
   const before = snapshot(hub);

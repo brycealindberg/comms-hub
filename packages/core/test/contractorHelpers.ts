@@ -1,5 +1,8 @@
 import { generateKeyPairSync, randomUUID, sign, type KeyObject } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
 import {
@@ -14,6 +17,7 @@ import {
 
 export const TEAM = "team.example.test";
 export const AUDIENCE = "contractor-audience";
+export const PUBLIC_URL = "https://contractors.example.test";
 export const VISIBLE_FROM = "2026-02-01T00:00:00Z";
 export const FLOOR = Date.parse(VISIBLE_FROM);
 export const NOW = FLOOR + 10 * 86_400_000;
@@ -49,19 +53,29 @@ export function person(id: string, threadIds: readonly string[], visibleFrom = V
   };
 }
 
+/** A folder as the web build leaves it. */
+export function builtPage(t: TestContext, files: Readonly<Record<string, string>>): string {
+  const dir = mkdtempSync(join(tmpdir(), "comms-contractor-page-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const [name, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    writeFileSync(join(dir, name), content);
+  }
+  return dir;
+}
+
 const CAPS: AdapterCapabilities = {
   reply: true, react: true, edit: true, delete: true, markRead: true, attachments: true, voiceNotes: true, subject: false,
   threads: true, realtime: false, groupSend: true, startChats: true,
 };
 
-/** Thread ids are random, so people are added once the threads exist. The listener reads them on every request. */
+/** Thread ids are random, so people are added once the threads exist. */
 export async function setup(t: TestContext, opts: {
   readonly config?: CommsHubConfigInput;
   readonly onSend?: (req: AdapterSendRequest) => Promise<AdapterSendResult> | AdapterSendResult;
   readonly withoutAdapter?: boolean;
 } = {}) {
   const clock = { now: NOW };
-  const people: ContractorPersonConfig[] = [];
   const channels = ["whatsapp", "gmail"];
   const hub = createMemoryHub({
     nowFn: () => clock.now,
@@ -72,8 +86,18 @@ export async function setup(t: TestContext, opts: {
   });
   // Turned on here, because the config refuses it next to the test mode that opens the owner's API.
   Object.assign(hub.config.contractorAccess, {
-    enabled: true, port: 0, cloudflareAccess: { teamDomain: TEAM, audience: AUDIENCE }, people,
+    enabled: true, port: 0, cloudflareAccess: { teamDomain: TEAM, audience: AUDIENCE }, publicUrl: PUBLIC_URL,
   });
+  const { store } = hub;
+  /** Leaves each person with exactly these conversations. Like the config, it takes any id. */
+  const share = (...people: readonly ContractorPersonConfig[]) => {
+    for (const { threads, ...added } of people) {
+      if (!store.getContractorPerson(added.id)) store.addContractorPerson(added, clock.now);
+      const earlier = store.listContractorGrants(added.id).map(({ threadId }) => threadId);
+      store.updateContractorGrants(added.id, threads.map(({ id, visibleFrom }) => ({ threadId: id, visibleFrom: Date.parse(visibleFrom) })),
+        earlier.filter((threadId) => threads.every(({ id }) => id !== threadId)), clock.now);
+    }
+  };
   const sent: AdapterSendRequest[] = [];
   for (const channel of opts.withoutAdapter ? [] : channels) {
     const adapter: ChannelAdapter = {
@@ -98,7 +122,8 @@ export async function setup(t: TestContext, opts: {
     hub.registerAdapter(adapter);
     await hub.syncChannel(channel);
   }
-  const contractorServer = createContractorServer(hub, { fetchImpl });
+  const pageDir = builtPage(t, { "contractor.html": "<!doctype html>", "assets/app-1a2b.js": "", "assets/app-1a2b.css": "" });
+  const contractorServer = createContractorServer(hub, { fetchImpl, pageDir });
   const ownerServer = createHubServer(hub, { fetchImpl });
   const contractor = await contractorServer.listen();
   const owner = await ownerServer.listen(0, "127.0.0.1");
@@ -135,8 +160,22 @@ export async function setup(t: TestContext, opts: {
       typeof body === "string" ? body : JSON.stringify(body));
     return { status: res.status, body: JSON.parse(res.text) };
   };
+  const withdraw = async (draftId: string, headers: Record<string, string> = {}) => {
+    const res = await raw("DELETE", `/api/drafts/${draftId}`, { ...SAM, ...sameOrigin, ...headers });
+    return { status: res.status, body: JSON.parse(res.text) };
+  };
+  /** Sends one JSON-RPC message as an AI tool does, so without an origin. */
+  const rpc = async (method: string, params: object = {}, headers: Record<string, string> = {}) => {
+    const res = await raw("POST", "/mcp", { ...SAM, "content-type": "application/json", ...headers },
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }));
+    return { status: res.status, headers: res.headers, body: JSON.parse(res.text) };
+  };
+  const callTool = async (name: string, args: object = {}, headers: Record<string, string> = {}) => {
+    const { result } = (await rpc("tools/call", { name, arguments: args }, headers)).body;
+    return { isError: result.isError === true, value: JSON.parse(result.content[0].text) };
+  };
   return {
-    hub, clock, people, sent, raw, get, saveDraft, sameOrigin,
+    hub, clock, share, sent, raw, get, saveDraft, withdraw, rpc, callTool, sameOrigin, pageDir,
     baseUrl: contractor.baseUrl, ownerUrl: owner.baseUrl, client: new CommsHubClient({ baseUrl: owner.baseUrl }),
   };
 }
