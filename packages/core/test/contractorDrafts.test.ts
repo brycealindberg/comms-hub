@@ -170,7 +170,7 @@ test("approving goes through the policy, sends the owner's exact text once, and 
   assert.equal(enabled, true);
   assert.deepEqual(drafts, [{
     id: draftId, personId: "sam", personName: "Sam Example", threadId, threadTitle: "Ana Lopez", channel: "whatsapp", text,
-    state: "pending", sentText: null, sentByContractor: false, recipient: null, delivery: null, reason: null, createdAt: NOW,
+    state: "pending", sentText: null, sentByContractor: false, sentByAiTool: false, recipient: null, delivery: null, reason: null, createdAt: NOW,
     decidedAt: null,
   }]);
 
@@ -754,13 +754,23 @@ test("a database from before sending without approval keeps its people, and nobo
   first.close();
   const old = new DatabaseSync(path);
   old.exec("ALTER TABLE contractor_people DROP COLUMN can_send");
+  old.exec("ALTER TABLE contractor_people DROP COLUMN ai_can_send");
   old.close();
 
   for (const canSend of [false, true]) {
     const store = new SqliteStore(path);
     const sam = store.getContractorPerson("sam")!;
-    assert.deepEqual([sam.name, sam.canSend], ["Sam Example", canSend]);
-    store.updateContractorPerson(sam, { ...sam, canSend: true }, NOW);
+    assert.deepEqual([sam.name, sam.canSend, sam.aiCanSend], ["Sam Example", canSend, canSend]);
+    store.updateContractorPerson(sam, { ...sam, canSend: true, aiCanSend: true }, NOW);
     store.close();
   }
+
+  // After a rollback the earlier version turns off what it knows, and leaves the column it does not know.
+  const rolledBack = new DatabaseSync(path);
+  rolledBack.exec("UPDATE contractor_people SET can_send = 0");
+  rolledBack.close();
+  const again = new SqliteStore(path);
+  const { canSend, aiCanSend } = again.getContractorPerson("sam")!;
+  again.close();
+  assert.deepEqual([canSend, aiCanSend], [false, false]);
 });

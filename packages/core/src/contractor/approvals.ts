@@ -16,10 +16,15 @@ import { mailRecipient, type MailRecipient } from "./recipient.ts";
 
 const STATES: readonly string[] = ["pending", "approved", "rejected", "withdrawn"] satisfies ContractorDraftState[];
 const MAX_REASON_CHARS = 1000;
-/** The outbox `source` of a reply that its contractor sent. */
+/** The outbox `source` of a reply that its contractor sent, from the page or with their AI tool. */
 export const SENT_BY_CONTRACTOR = "contractor-direct";
+export const SENT_BY_AI_TOOL = "contractor-ai";
+export type ContractorSendSource = typeof SENT_BY_CONTRACTOR | typeof SENT_BY_AI_TOOL;
 /** Matches no message id, so the race check asks when the thread has any message. */
 const SAW_NO_MESSAGE = "none";
+
+export const isSentByContractor = (source: string | null | undefined): boolean =>
+  source === SENT_BY_CONTRACTOR || source === SENT_BY_AI_TOOL;
 
 function requireDraft(hub: CommsHub, id: string): ContractorDraftRecord {
   const draft = hub.store.getContractorDraft(id);
@@ -61,7 +66,8 @@ function toPublic(hub: CommsHub, draft: ContractorDraftRecord): ContractorDraft 
     text: draft.text,
     state: draft.state,
     sentText: draft.sentText,
-    sentByContractor: draft.state === "approved" && attempt?.source === SENT_BY_CONTRACTOR,
+    sentByContractor: draft.state === "approved" && isSentByContractor(attempt?.source),
+    sentByAiTool: draft.state === "approved" && attempt?.source === SENT_BY_AI_TOOL,
     recipient: recipient && { name: recipient.name, address: recipient.address },
     delivery: attempt && (draft.state === "approved" || attempt.state === "failed_before_send")
       ? { state: delivered!, error: attempt.state === delivered ? attempt.error : null } : null,
@@ -116,7 +122,7 @@ function approvedRecipient(hub: CommsHub, threadId: string, approved: unknown): 
 
 /** `source` is not part of the request, so no caller of the API can set it. */
 export async function approveContractorDraft(
-  hub: CommsHub, id: string, body: unknown, source: "contractor" | typeof SENT_BY_CONTRACTOR = "contractor",
+  hub: CommsHub, id: string, body: unknown, source: "contractor" | ContractorSendSource = "contractor",
 ): Promise<ApproveContractorDraftResponse> {
   requireEnabled(hub);
   const { threadId, text, recipient, clientRequestId, confirmations, overrideStyleReason } =
@@ -146,7 +152,7 @@ export async function approveContractorDraft(
   // everything in a reply that the owner did not read.
   const given = confirmations as GateApprovals | undefined;
   const mustAsk = prepared.verdict.requiredConfirmations.some((check) =>
-    (check === "raceOk" || source === SENT_BY_CONTRACTOR) && !given?.[check]);
+    (check === "raceOk" || isSentByContractor(source)) && !given?.[check]);
   if (mustAsk) {
     retirePrepared(hub, prepared.draftId);
     return { draft: toPublic(hub, draft), prepared };

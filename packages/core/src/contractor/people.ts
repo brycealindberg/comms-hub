@@ -121,16 +121,21 @@ export function createContractor(hub: CommsHub, body: unknown): ContractorPerson
 
 export function updateContractor(hub: CommsHub, id: string, body: unknown): ContractorPersonResponse {
   requireEnabled(hub);
-  const { name, email, enabled, mcpEnabled, canSend } = requireObject<UpdateContractorRequest>(body);
+  const { name, email, enabled, mcpEnabled, canSend, aiCanSend } = requireObject<UpdateContractorRequest>(body);
   const person = requirePerson(hub, id);
-  hub.store.updateContractorPerson(person, {
+  const next = {
     ...person,
     ...(name !== undefined && { name: readName(name) }),
     ...(email !== undefined && { email: readEmail(hub, email, id) }),
     ...(enabled !== undefined && { enabled: readFlag(enabled, "enabled") }),
     ...(mcpEnabled !== undefined && { mcpEnabled: readFlag(mcpEnabled, "mcpEnabled") }),
     ...(canSend !== undefined && { canSend: readFlag(canSend, "canSend") }),
-  }, hub.nowFn());
+    ...(aiCanSend !== undefined && { aiCanSend: readFlag(aiCanSend, "aiCanSend") }),
+  };
+  const aiToolsMaySend = next.mcpEnabled && next.canSend;
+  if (aiCanSend === true && !aiToolsMaySend) throw invalid("aiCanSend needs mcpEnabled and canSend. Turn those on first");
+  // Turned off with either of them, so it never comes back without a new decision.
+  hub.store.updateContractorPerson(person, { ...next, aiCanSend: next.aiCanSend && aiToolsMaySend }, hub.nowFn());
   return { person: toPublic(hub, requirePerson(hub, id)) };
 }
 

@@ -56,11 +56,13 @@ function SwitchRow({
   label,
   hint,
   checked,
+  disabled = false,
   onChange,
 }: {
   label: string;
   hint: string;
   checked: boolean;
+  disabled?: boolean;
   onChange: (on: boolean) => void;
 }) {
   const labelId = useId();
@@ -80,6 +82,7 @@ function SwitchRow({
         aria-labelledby={labelId}
         aria-describedby={hintId}
         checked={checked}
+        disabled={disabled}
         onCheckedChange={onChange}
       />
     </div>
@@ -179,6 +182,8 @@ export function PersonPage({
     .filter((option) => clientIds.includes(option.clientId) && option.blocked === null && !shared.has(option.id))
     .sort((a, b) => b.lastMessageAt - a.lastMessageAt);
 
+  const aiToolsMaySend = person.mcpEnabled && person.canSend;
+
   const save = (work: Promise<void>, saved?: Parameters<Notify>[0]) =>
     void work.then(() => saved && notify(saved), (err: unknown) => notify(notSaved(err)));
 
@@ -246,9 +251,20 @@ export function PersonPage({
                 />
                 <SwitchRow
                   label="Send without approval"
-                  hint="Their replies go out at once, as you, in every conversation below. AI tools still only save drafts."
+                  hint="Their replies go out at once, as you, in every conversation below."
                   checked={person.canSend}
                   onChange={(canSend) => save(store.update(person.id, { canSend }))}
+                />
+                <SwitchRow
+                  label="AI tools can send"
+                  hint={
+                    aiToolsMaySend
+                      ? "Their AI tools can send too, at once, as you. If a check asks something, such as a price or a newer message, the reply waits for them."
+                      : "Turn on AI tools and Send without approval first."
+                  }
+                  checked={person.aiCanSend}
+                  disabled={!aiToolsMaySend}
+                  onChange={(aiCanSend) => save(store.update(person.id, { aiCanSend }))}
                 />
                 <SignInLink person={person} pageUrl={pageUrl} />
               </div>

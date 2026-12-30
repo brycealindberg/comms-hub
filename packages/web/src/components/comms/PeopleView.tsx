@@ -88,7 +88,7 @@ function PersonCard({
       </span>
       <span className="flex min-w-0 flex-wrap items-center gap-1.5 pt-0.5">
         <Badge variant={person.enabled ? "success" : "secondary"}>{person.enabled ? "On" : "Off"}</Badge>
-        <Badge variant="outline">AI tools {person.mcpEnabled ? "on" : "off"}</Badge>
+        <Badge variant="outline">AI tools {person.aiCanSend ? "can send" : person.mcpEnabled ? "on" : "off"}</Badge>
         {person.canSend && <Badge variant="outline">Sends without approval</Badge>}
         {waiting > 0 && <Badge>{count(waiting, "draft")} waiting</Badge>}
       </span>

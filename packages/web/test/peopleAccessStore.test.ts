@@ -14,7 +14,7 @@ import { PeopleAccessStore } from "../src/lib/peopleAccessStore.ts";
 
 const ROBIN: ContractorPerson = {
   id: "robin", name: "Robin Hale", email: "robin@example.com", enabled: true, mcpEnabled: false, canSend: false,
-  createdAt: 1,
+  aiCanSend: false, createdAt: 1,
   lastSeenAt: null, grants: [{ threadId: "a", visibleFrom: 10 }, { threadId: "b", visibleFrom: 10 }],
 };
 const INES: ContractorPerson = { ...ROBIN, id: "ines", name: "Ines Duarte", email: "ines@example.com" };

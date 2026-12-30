@@ -14,10 +14,11 @@ applyTheme(resolveInitialTheme());
 const root = document.getElementById("root");
 if (!root) throw new Error("#root element missing from contractor.html");
 
+const isOn = (name: string) => new URLSearchParams(window.location.search).get(name) === "1";
 // The demo and its data exist only on the dev server. A build leaves the import out.
-const demo = import.meta.env.DEV && new URLSearchParams(window.location.search).get("demo") === "1";
+const demo = import.meta.env.DEV && isOn("demo");
 const client: ContractorClient = import.meta.env.DEV && demo
-  ? new (await import("./demo")).DemoContractorClient(undefined, new URLSearchParams(window.location.search).get("send") === "1")
+  ? new (await import("./demo")).DemoContractorClient(undefined, isOn("send") || isOn("ai"), isOn("ai"))
   : new HttpContractorClient();
 
 createRoot(root).render(
