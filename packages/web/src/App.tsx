@@ -16,6 +16,7 @@ import {
   CommandSearch,
   CommsSidebar,
   ComposerBar,
+  ContractorDraftsView,
   ConversationView,
   DigestView,
   ThreadList,
@@ -24,6 +25,7 @@ import {
 import { compareThreadsByDecisionPriority } from "@/components/comms/decisionMeta";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { useContractorDrafts } from "@/hooks/use-contractor-drafts";
 import { useTheme } from "@/hooks/use-theme";
 import { DemoCommsHubClient } from "@/lib/demoClient";
 import { createHubClient } from "@/lib/hubClient";
@@ -31,6 +33,7 @@ import { cn } from "@/lib/utils";
 
 const VIEW_TITLES: Record<NavView, string> = {
   "needs-you": "Needs You",
+  drafts: "Drafts to approve",
   all: "All Inbox",
   clients: "Clients",
   noise: "Noise & Alerts",
@@ -44,6 +47,7 @@ function initialNavView(): NavView {
   const param = params.get("view");
   if (
     param === "needs-you" ||
+    param === "drafts" ||
     param === "all" ||
     param === "clients" ||
     param === "noise" ||
@@ -70,6 +74,7 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
   const { client, connectionState, syncNow, refreshAll } = useCommsHub();
   const { health, channels, features, loading: healthLoading, refresh: refreshHealth } = useHubHealth();
   const { profiles } = useProfiles();
+  const contractorDrafts = useContractorDrafts();
   const { theme, toggle: toggleTheme } = useTheme();
 
   const [activeView, setActiveView] = useState<NavView>(initialNavView);
@@ -224,7 +229,7 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
     setHighlightMessageId(messageId ?? null);
     setMobilePane("thread");
     setActiveView((curr) =>
-      curr === "digest" || curr === "channels" || (curr === "clients" && selectedClientId === null)
+      curr === "drafts" || curr === "digest" || curr === "channels" || (curr === "clients" && selectedClientId === null)
         ? "all"
         : curr,
     );
@@ -288,6 +293,9 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
       onSelectView={handleSelectView}
       clientCount={namedClientCount}
       needsYouCount={needsYouClean.length}
+      draftCount={
+        contractorDrafts.enabled || contractorDrafts.drafts.length > 0 ? contractorDrafts.drafts.length : null
+      }
       totalUnread={unreadSummary.totalUnread}
       noiseCount={noiseThreads.length}
       channels={channels}
@@ -482,6 +490,15 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
               onSyncNow={handleSyncAll}
               syncing={syncingAll}
               onSelectClient={handleSelectClient}
+            />
+          </div>
+        ) : activeView === "drafts" ? (
+          <div className="min-h-0 min-w-0 overflow-y-auto">
+            <ContractorDraftsView
+              {...contractorDrafts}
+              threads={allThreads}
+              onRefresh={contractorDrafts.refresh}
+              onSelectThread={(id) => handleSelectThread(id)}
             />
           </div>
         ) : activeView === "digest" ? (

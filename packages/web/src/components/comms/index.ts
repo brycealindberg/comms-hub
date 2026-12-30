@@ -16,6 +16,7 @@ export {
 export { ThreadList, type ThreadListProps } from "./ThreadList.tsx";
 export { ClientsView, type ClientsViewProps } from "./ClientsView.tsx";
 export { CommandSearch, type CommandSearchProps } from "./CommandSearch.tsx";
+export { ContractorDraftsView, type ContractorDraftsViewProps } from "./ContractorDraftsView.tsx";
 export { DigestView, type DigestViewProps } from "./DigestView.tsx";
 export { ChannelHealthPanel, type ChannelHealthPanelProps } from "./ChannelHealthPanel.tsx";
 export { EmojiPickerPopover, QUICK_REACT_EMOJIS } from "./EmojiPickerPopover.tsx";
