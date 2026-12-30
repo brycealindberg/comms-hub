@@ -290,6 +290,93 @@ test("a send that may have gone out is never sent again, whatever is reported la
   }
 });
 
+test("a late report about an earlier attempt stops the newer one", async (t) => {
+  const { hub, client, people, saveDraft, get } = await setup(t, {
+    config: { channels: { imessage: { enabled: true, allowSends: true } } },
+  });
+  const { threadId } = receive(hub, "ana", { text: "Hi", ts: NOW - 5 }, { channel: "imessage" });
+  people.push(person("sam", [threadId]));
+  const pull = () => hub.pullEdgeOutbox({ edgeId: "mac-edge", channels: ["imessage"] }).items.map((item) => item.draftId);
+  const report = (draftId: string, outcome: "sent" | "uncertain" | "failed_before_send") =>
+    hub.ackEdgeOutbox({ edgeId: "mac-edge", draftId, outcome });
+  /** The first attempt failed, and the owner approved again with other words. */
+  const retried = async (name: string) => {
+    const { body } = await saveDraft(threadId, { text: name, clientRequestId: randomUUID() });
+    const id = body.draft.id as string;
+    const approve = (text: string) => client.approveContractorDraft(id, {
+      threadId, text, clientRequestId: randomUUID(), confirmations: { raceOk: true },
+    });
+    await approve(`${name}, first`);
+    const [first] = pull();
+    report(first!, "failed_before_send");
+    await approve(`${name}, second`);
+    const second = hub.store.getContractorDraft(id)!.outboxDraftId!;
+    assert.notEqual(second, first);
+    const now = () => {
+      const { state, sentText, mayHaveSent, outboxDraftId } = hub.store.getContractorDraft(id)!;
+      return [state, sentText, mayHaveSent, outboxDraftId === first ? "first" : "second"];
+    };
+    return { id, first: first!, second, approve, now };
+  };
+
+  for (const outcome of ["uncertain", "sent"] as const) {
+    const waiting = await retried(`waiting ${outcome}`);
+    report(waiting.first, outcome);
+    assert.deepEqual(pull(), [], "the second attempt had not started, so it must not go out");
+    assert.equal(hub.store.getOutboxByDraftId(waiting.second)!.state, "denied");
+    hub.store.releaseContractorDraft(waiting.id, waiting.first);
+    assert.deepEqual(waiting.now(), ["approved", `waiting ${outcome}, first`, true, "first"]);
+    await assert.rejects(waiting.approve("again"), refusedWith(409, "draft_already_decided"));
+  }
+
+  const started = await retried("started");
+  assert.deepEqual(pull(), [started.second]);
+  report(started.first, "uncertain");
+  report(started.second, "failed_before_send");
+  await client.listContractorDrafts();
+  assert.deepEqual(started.now(), ["approved", "started, first", true, "first"]);
+  await assert.rejects(started.approve("again"), refusedWith(409, "draft_already_decided"));
+
+  const both = await retried("both");
+  pull();
+  report(both.first, "uncertain");
+  report(both.second, "sent");
+  assert.deepEqual(both.now(), ["approved", "both, second", true, "second"]);
+  report(both.first, "uncertain");
+  assert.deepEqual(both.now(), ["approved", "both, second", true, "second"], "a known delivery must not turn into an unclear one");
+
+  const rejected = await retried("rejected");
+  pull();
+  report(rejected.second, "failed_before_send");
+  await client.rejectContractorDraft(rejected.id, { reason: "Not now" });
+  report(rejected.first, "sent");
+  assert.deepEqual(rejected.now(), ["approved", "rejected, first", true, "first"]);
+  const shown = (await get("/api/drafts")).body.drafts.find((draft: { id: string }) => draft.id === rejected.id);
+  assert.deepEqual([shown.state, shown.reason], ["sent", null]);
+});
+
+test("a report that could not be stored in full is not stored at all, so it can be reported again", async (t) => {
+  const { hub, client, people, saveDraft } = await setup(t, {
+    config: { channels: { imessage: { enabled: true, allowSends: true } } },
+  });
+  const { threadId } = receive(hub, "ana", { text: "Hi", ts: NOW - 5 }, { channel: "imessage" });
+  people.push(person("sam", [threadId]));
+  const { body } = await saveDraft(threadId, { text: "Hello", clientRequestId: randomUUID() });
+  const id = body.draft.id as string;
+  await client.approveContractorDraft(id, { threadId, text: "Hello", clientRequestId: randomUUID() });
+  const [item] = hub.pullEdgeOutbox({ edgeId: "mac-edge", channels: ["imessage"] }).items;
+  const report = () => hub.ackEdgeOutbox({ edgeId: "mac-edge", draftId: item!.draftId, outcome: "uncertain" });
+  const now = () => [hub.store.getOutboxByDraftId(item!.draftId)!.state, hub.store.getContractorDraft(id)!.mayHaveSent];
+
+  database(hub).exec(`CREATE TRIGGER disk_full BEFORE UPDATE OF may_have_sent ON contractor_drafts
+    BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+  assert.throws(report, /disk full/);
+  assert.deepEqual(now(), ["dispatching", false]);
+  database(hub).exec("DROP TRIGGER disk_full");
+  report();
+  assert.deepEqual(now(), ["uncertain", true]);
+});
+
 test("a draft that moved to another conversation is not sent until the owner has seen that one", async (t) => {
   const { hub, client, sent, draftId, threadId, text, stored } = await withDraft(t);
   const other = receive(hub, "ben", { text: "Hello", ts: NOW - 5 });
@@ -323,14 +410,17 @@ test("after a restart only an approval that had not started to send waits again"
   };
   const cases = [];
   for (const state of ["prepared", "denied", "queued", "dispatching", "uncertain", "sent"] as const) cases.push(await interrupted(state));
-  const own = await hub.prepareMessage({ threadId, text: "The owner's own message" });
+  const own = [
+    await hub.prepareMessage({ threadId, text: "The owner's own message" }),
+    await hub.prepareMessage({ threadId, text: "The owner's own message about it", source: "contractor" }),
+  ];
 
   await hub.start();
   const after = cases.map(({ state, id, outboxId }) =>
     [state, hub.store.getContractorDraft(id)!.state, hub.store.getOutboxByDraftId(outboxId)!.state]);
   assert.deepEqual(after.slice(0, 2), [["prepared", "pending", "denied"], ["denied", "pending", "denied"]]);
   for (const [state, draftState] of after.slice(2)) assert.equal(draftState, "approved", state);
-  assert.equal(hub.store.getOutboxByDraftId(own.draftId)!.state, "prepared");
+  for (const { draftId: ownId } of own) assert.equal(hub.store.getOutboxByDraftId(ownId)!.state, "prepared");
   assert.equal(stored().state, "pending");
 
   const { draft } = await client.approveContractorDraft(cases[0]!.id, {
@@ -397,15 +487,15 @@ test("a request id that already sent something else sends nothing and leaves the
   assert.ok(!outboxRows(hub).includes("prepared"));
 });
 
-test("an existing database gains the drafts table, and the earlier version's tables stay as they were", (t) => {
+test("an existing database gains the contractor tables, and the earlier version's tables stay as they were", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "comms-contractor-db-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, "hub.db");
-  const schema = (db: DatabaseSync) => db.prepare("SELECT name, sql FROM sqlite_master WHERE name NOT LIKE '%contractor_drafts%' ORDER BY name").all();
+  const schema = (db: DatabaseSync) => db.prepare("SELECT name, sql FROM sqlite_master WHERE name NOT LIKE '%contractor_%' ORDER BY name").all();
   new SqliteStore(path).close();
   const old = new DatabaseSync(path);
   const before = schema(old);
-  old.exec("DROP TABLE contractor_drafts");
+  old.exec("DROP TABLE contractor_sends; DROP TABLE contractor_drafts");
   old.close();
 
   const store = new SqliteStore(path);

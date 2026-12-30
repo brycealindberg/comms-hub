@@ -154,7 +154,7 @@ export function receive(hub: CommsHub, room: string, message: MessageInput, over
   const event: InboundEvent = {
     kind: "message.upserted", channel, accountId,
     thread: {
-      externalId: room, accountId, title: over.title ?? `Chat ${room}`, isGroup: over.isGroup ?? false,
+      externalId: room, accountId, title: over.title ?? `Talk with ${room}`, isGroup: over.isGroup ?? false,
       participantHandles: [...over.handles ?? []],
     },
     message: {

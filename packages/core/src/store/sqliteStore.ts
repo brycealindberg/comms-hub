@@ -545,13 +545,17 @@ CREATE TABLE IF NOT EXISTS contractor_drafts (
 );
 CREATE INDEX IF NOT EXISTS idx_contractor_drafts_state ON contractor_drafts(state, created_at);
 CREATE INDEX IF NOT EXISTS idx_contractor_drafts_thread ON contractor_drafts(thread_id);
+
+CREATE TABLE IF NOT EXISTS contractor_sends (
+  outbox_draft_id TEXT PRIMARY KEY REFERENCES outbox(draft_id) ON DELETE CASCADE,
+  contractor_draft_id TEXT NOT NULL REFERENCES contractor_drafts(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_contractor_sends_draft ON contractor_sends(contractor_draft_id);
 `;
 
 export const CONTRACTOR_DRAFT_NOT_SENT = "Not sent. The contractor's draft is still waiting for approval";
 
-/** Gmail keeps mail that was never sent, or was thrown away, in the same thread as real messages. */
-const VISIBLE_MESSAGE_SQL = `thread_id = ? AND ts >= ? AND NOT EXISTS (
-  SELECT 1 FROM json_each(messages.extra_json, '$.labelIds') WHERE value IN ('DRAFT', 'SCHEDULED', 'TRASH', 'SPAM'))`;
+const VISIBLE_MESSAGE_SQL = "thread_id = ? AND ts >= ?";
 
 /** A prepared first message has a thread before the chat exists. It stays out of lists until the message is sent. */
 const LISTED_SQL = "(t.new_chat_address IS NULL OR t.last_message_at > 0)";
@@ -3222,10 +3226,37 @@ export class SqliteStore {
    * The thread is part of it, so a draft whose conversation was merged meanwhile is not sent either.
    */
   claimContractorDraft(id: string, threadId: string, sentText: string, outboxDraftId: string, now: number): boolean {
-    return Number(this.db.prepare(`
-      UPDATE contractor_drafts SET state = 'approved', sent_text = ?, outbox_draft_id = ?, decided_at = ?
-      WHERE id = ? AND thread_id = ? AND state = 'pending'
-    `).run(sentText, outboxDraftId, now, id, threadId).changes) > 0;
+    return this.withTransaction(() => {
+      const claimed = Number(this.db.prepare(`
+        UPDATE contractor_drafts SET state = 'approved', sent_text = ?, outbox_draft_id = ?, decided_at = ?
+        WHERE id = ? AND thread_id = ? AND state = 'pending'
+      `).run(sentText, outboxDraftId, now, id, threadId).changes) > 0;
+      if (claimed) {
+        this.db.prepare("INSERT INTO contractor_sends (outbox_draft_id, contractor_draft_id) VALUES (?, ?)").run(outboxDraftId, id);
+      }
+      return claimed;
+    });
+  }
+
+  /**
+   * WARNING: Reports can arrive late and disagree, also about an earlier attempt than the newest one. Once any attempt may
+   * have gone out, the draft is never sent again, and an attempt that has not started is stopped.
+   */
+  private markContractorDraftSent(attempt: InternalOutboxRecord, reported: "sent" | "uncertain", now: number): void {
+    const link = this.db.prepare("SELECT contractor_draft_id AS id FROM contractor_sends WHERE outbox_draft_id = ?")
+      .get(attempt.draftId) as SqlRow | undefined;
+    const draft = link && this.getContractorDraft(String(link.id));
+    if (!draft) return;
+    this.db.prepare(`
+      UPDATE outbox SET state = 'denied', error = ?, updated_at = ? WHERE state IN ('prepared', 'queued')
+        AND draft_id IN (SELECT outbox_draft_id FROM contractor_sends WHERE contractor_draft_id = ?)
+    `).run("Not sent. An earlier attempt may already have gone out", now, draft.id);
+    const newest = draft.outboxDraftId ? this.getOutboxByDraftId(draft.outboxDraftId) : null;
+    const shown = newest?.state === "sent" || (newest?.state === "uncertain" && reported !== "sent") ? newest : attempt;
+    this.db.prepare(`
+      UPDATE contractor_drafts SET may_have_sent = 1, state = 'approved', reason = NULL, outbox_draft_id = ?, sent_text = ?,
+        decided_at = COALESCE(decided_at, ?) WHERE id = ?
+    `).run(shown.draftId, shown.text, now, draft.id);
   }
 
   /**
@@ -3246,8 +3277,10 @@ export class SqliteStore {
    */
   recoverInterruptedContractorDrafts(now: number): void {
     this.withTransaction(() => {
-      this.db.prepare("UPDATE outbox SET state = 'denied', error = ?, updated_at = ? WHERE state = 'prepared' AND source = 'contractor'")
-        .run(CONTRACTOR_DRAFT_NOT_SENT, now);
+      this.db.prepare(`
+        UPDATE outbox SET state = 'denied', error = ?, updated_at = ?
+        WHERE state = 'prepared' AND draft_id IN (SELECT outbox_draft_id FROM contractor_sends)
+      `).run(CONTRACTOR_DRAFT_NOT_SENT, now);
       this.db.prepare(`
         UPDATE contractor_drafts SET state = 'pending', sent_text = NULL, decided_at = NULL
         WHERE state = 'approved' AND may_have_sent = 0
@@ -3260,7 +3293,7 @@ export class SqliteStore {
   releaseContractorDraft(id: string, outboxDraftId: string): void {
     this.db.prepare(`
       UPDATE contractor_drafts SET state = 'pending', sent_text = NULL, decided_at = NULL
-      WHERE id = ? AND state = 'approved' AND outbox_draft_id = ?
+      WHERE id = ? AND state = 'approved' AND outbox_draft_id = ? AND may_have_sent = 0
     `).run(id, outboxDraftId);
   }
 
@@ -3753,36 +3786,31 @@ export class SqliteStore {
     if (!existing) return null;
 
     const now = patch.now ?? Date.now();
-    this.db
-      .prepare(
-        `UPDATE outbox SET
-           state = ?,
-           client_request_id = ?,
-           external_message_id = ?,
-           error = ?,
-           verdict_json = ?,
-           target_host = ?,
-           updated_at = ?
-         WHERE draft_id = ?`,
-      )
-      .run(
-        patch.state ?? existing.state,
-        patch.clientRequestId !== undefined ? patch.clientRequestId : existing.clientRequestId,
-        patch.externalMessageId !== undefined ? patch.externalMessageId : existing.externalMessageId,
-        patch.error !== undefined ? patch.error : existing.error,
-        patch.verdict ? JSON.stringify(patch.verdict) : JSON.stringify(existing.verdict),
-        patch.targetHost ?? existing.targetHost,
-        now,
-        draftId,
-      );
-    if (patch.state === "sent" || patch.state === "uncertain") {
-      // WARNING: Reports can arrive late and disagree. A contractor's draft that may have gone out is never sent again.
-      this.db.prepare(`
-        UPDATE contractor_drafts SET may_have_sent = 1, state = CASE state WHEN 'pending' THEN 'approved' ELSE state END,
-          sent_text = COALESCE(sent_text, ?), decided_at = COALESCE(decided_at, ?)
-        WHERE outbox_draft_id = ?
-      `).run(existing.text, now, draftId);
-    }
+    this.withTransaction(() => {
+      this.db
+        .prepare(
+          `UPDATE outbox SET
+             state = ?,
+             client_request_id = ?,
+             external_message_id = ?,
+             error = ?,
+             verdict_json = ?,
+             target_host = ?,
+             updated_at = ?
+           WHERE draft_id = ?`,
+        )
+        .run(
+          patch.state ?? existing.state,
+          patch.clientRequestId !== undefined ? patch.clientRequestId : existing.clientRequestId,
+          patch.externalMessageId !== undefined ? patch.externalMessageId : existing.externalMessageId,
+          patch.error !== undefined ? patch.error : existing.error,
+          patch.verdict ? JSON.stringify(patch.verdict) : JSON.stringify(existing.verdict),
+          patch.targetHost ?? existing.targetHost,
+          now,
+          draftId,
+        );
+      if (patch.state === "sent" || patch.state === "uncertain") this.markContractorDraftSent(existing, patch.state, now);
+    });
     const updated = this.db
       .prepare("SELECT * FROM outbox WHERE draft_id = ?")
       .get(draftId) as SqlRow | undefined;

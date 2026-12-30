@@ -1,9 +1,7 @@
 const { document, window, location } = globalThis;
 
 const POLL_MS = 15_000;
-const CHANNELS = {
-  whatsapp: "WhatsApp", slack: "Slack", gmail: "Email", imessage: "iMessage", upwork: "Upwork", instagram: "Instagram",
-};
+const CHANNELS = { whatsapp: "WhatsApp", slack: "Slack", upwork: "Upwork", imessage: "iMessage" };
 const DRAFT_STATES = {
   waiting: "Waiting for approval", approved: "Approved", sent: "Sent", not_approved: "Not approved",
 };
@@ -95,7 +93,6 @@ function messageRow(message) {
       quote.text === null ? "Replying to an earlier message" : `${quote.sender}: ${quote.text || "File"}`) : null,
     message.deleted ? el("p", { class: "muted" }, "This message was deleted.") : null,
     message.text ? el("p", { class: "text", dir: "auto" }, message.text) : null,
-    message.earlierTextHidden ? el("p", { class: "muted" }, "Earlier email text is hidden.") : null,
     ...message.attachments.map(attachment),
     message.reactions.length
       ? el("p", { class: "muted" }, message.reactions.map((r) => (r.count > 1 ? `${r.emoji} ${r.count}` : r.emoji)).join("  "))
@@ -105,7 +102,8 @@ function messageRow(message) {
 function draftRow(draft) {
   return el("li", { class: "draft" },
     el("div", { class: "meta" },
-      el("span", { class: `badge ${draft.state}` }, DRAFT_STATES[draft.state]), when(draft.createdAt)),
+      el("span", { class: `badge ${draft.state}` }, DRAFT_STATES[draft.state]),
+      el("span", { class: "muted" }, "Written ", when(draft.createdAt))),
     el("p", { class: "text", dir: "auto" }, draft.text),
     draft.reason ? el("p", {}, `Reason: ${draft.reason}`) : null);
 }

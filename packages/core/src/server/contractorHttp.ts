@@ -4,6 +4,7 @@ import {
   blocksToPlainText,
   truncatePreview,
   type BlockNode,
+  type CommsAttachment,
   type CommsMessage,
   type CommsThread,
   type InlineNode,
@@ -20,6 +21,11 @@ export const MAX_CONTRACTOR_DRAFT_CHARS = 8_000;
 const MAX_PAGE_SIZE = 100;
 const DEFAULT_PAGE_SIZE = 50;
 const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+/**
+ * WARNING: Do not add email. A reply there goes to whoever the newest mail in the thread names, an unsent draft or a
+ * forward included, and an email repeats older text that no date limit can hide.
+ */
+const CHAT_CHANNELS: readonly string[] = ["whatsapp", "slack", "upwork", "imessage"];
 
 const PAGE_FILES: Readonly<Record<string, readonly [file: string, type: string]>> = {
   "/": ["index.html", "text/html; charset=utf-8"],
@@ -61,15 +67,20 @@ interface AllowedThread {
   readonly visibleFrom: number;
 }
 
+const SLACK_CONVERSATION_ID_RE = /^#?[CDGUW][A-Z0-9]{8,}$/;
+
 /** Titles and sender names are sometimes a phone number, an email or a channel id. Those stay with the owner. */
 function safeName(name: string, fallback: string, ids: readonly (string | null | undefined)[], isList = false): string {
-  const parts = isList ? name.split(",") : [name];
-  return !name.trim() || parts.some((part) => ids.includes(part.trim()) || isRawHandleTitle(part)) ? fallback : name;
+  const parts = (isList ? name.split(",") : [name]).map((part) => part.trim().replace(/^Chat (?=\S+$)| \(thread\)$/g, ""));
+  return !name.trim() || parts.some((part) =>
+    ids.includes(part) || isRawHandleTitle(part) || SLACK_CONVERSATION_ID_RE.test(part)) ? fallback : name;
 }
 
-const PLAIN_MENTION: Readonly<Record<string, string>> = { "#": "#channel", "@": "@someone" };
+const plainMention = (mention: string) => (mention.startsWith("#") ? "#channel" : "@someone");
 /** A Slack mention with no known name, also where it is not parsed as one, such as inside code. */
-const SLACK_ID_RE = /<?([#@])[CDGUW](?=[A-Z]*\d)[A-Z0-9]{7,}(?:\|[^<>\n]*)?>?/g;
+const SLACK_ID_RE = /<?(#|@|!subteam\^)[CDGSUW](?=[A-Z]*\d)[A-Z0-9]{7,}(?:\|[^<>\n]*)?>?/g;
+/** Links into the owner's Slack hold channel, account and file ids. A contractor cannot open them, so only the site stays. */
+const SLACK_LINK_PATH_RE = /\b(slack\.com)\/(?:[^\s<>|)]*[\w/=…-])?/gi;
 
 function plainInline(nodes: readonly InlineNode[]): InlineNode[] {
   return nodes.map((node): InlineNode => {
@@ -78,8 +89,9 @@ function plainInline(nodes: readonly InlineNode[]): InlineNode[] {
       const isTarget = node.truncatedUrl || target.endsWith(node.label.replace(/\/$/, ""));
       return { kind: "text", text: isTarget ? target : `${node.label} (${target})` };
     }
-    if (node.kind === "mention" && (node.label === node.raw || /^[@#][A-Z0-9]{7,}$/.test(node.label))) {
-      return { kind: "text", text: PLAIN_MENTION[node.label[0]!] ?? "@someone" };
+    if (node.kind === "mention" && (node.label === node.raw || /^[@#][A-Z0-9]{7,}$/.test(node.label) ||
+        isRawHandleTitle(node.label.replace(/^[@#]/, "")))) {
+      return { kind: "text", text: plainMention(node.label) };
     }
     return "children" in node ? { ...node, children: plainInline(node.children) } : node;
   });
@@ -99,57 +111,20 @@ function plainBlock(block: BlockNode): BlockNode {
   }
 }
 
-const FORWARDED_MAIL_RE = /^(?:--.*\b(?:forwarded|original) message\b|begin forwarded message\b)/i;
-const MAIL_ATTRIBUTION_RE = /\bwrote\s*:$|\b(?:a écrit|schrieb|escribió|ha scritto|escreveu|schreef)(?!\p{L})/iu;
-const MAIL_ATTRIBUTION_LEAD_RE = /^(?:on|le|am|el|il|em|op)\b|@|\b\d{4}\b|\d:\d\d/i;
-const MAIL_FROM_RE = /^from:/i;
-const MAIL_HEADER_RE = /^(?:sent|date|to|cc|subject):/i;
-const MAIL_INLINE_HEADER_RE = /\s[*_]*(?:sent|date|to|cc|subject):/i;
-
-const isMailAttribution = (line: string) => line.endsWith(":") && MAIL_ATTRIBUTION_RE.test(line);
-
-/** Without the quote marks and the bold or italic marks around it. A loop, because a long line would make a pattern slow. */
-function bareLine(line: string): string {
-  let end = line.length;
-  while (end > 0 && /[\s*_]/.test(line[end - 1]!)) end -= 1;
-  return line.slice(0, end).replace(/^[\s>*_]+/, "");
+function messageText(message: CommsMessage): string {
+  if (message.deleted || !message.formatted) return "";
+  const text = blocksToPlainText(message.formatted.blocks.map(plainBlock));
+  return message.channel === "slack"
+    ? text.replace(SLACK_LINK_PATH_RE, "$1").replace(SLACK_ID_RE, (_, sign: string) => plainMention(sign)) : text;
 }
 
-/**
- * Cuts an email at the first line that looks like the start of older mail. The hub's own split keeps the text when it is
- * not sure, so the owner misses nothing. A contractor gets the opposite: new text may be hidden, old text should not show.
- */
-function withoutEarlierMail(text: string): string {
-  const raw = text.split("\n");
-  const lines = raw.map(bareLine);
-  let start = lines.findIndex((line, i) => FORWARDED_MAIL_RE.test(line) || isMailAttribution(line) ||
-    (MAIL_FROM_RE.test(line) &&
-      (MAIL_INLINE_HEADER_RE.test(line) || lines.slice(i + 1, i + 7).some((next) => MAIL_HEADER_RE.test(next)))));
-  if (start === -1) return text;
-  if (isMailAttribution(lines[start]!)) {
-    // A long attribution wraps, so the sender's name and address can be on the lines above "wrote:".
-    const end = start;
-    for (let i = end - 1; i >= Math.max(0, end - 2) && lines[i]; i -= 1) {
-      if (MAIL_ATTRIBUTION_LEAD_RE.test(lines[i]!)) start = i;
-    }
-  }
-  return raw.slice(0, start).join("\n").trimEnd();
-}
+const CHAT_ADDRESS_RE = /@(?:s\.whatsapp\.net|c\.us|g\.us|lid)\b/i;
 
-/** Emails repeat older mail below or between the new lines. That part and the signature are left out. */
-function messageText(message: CommsMessage): { readonly text: string; readonly earlierTextHidden: boolean } {
-  const formatted = message.formatted;
-  if (message.deleted || !formatted) return { text: "", earlierTextHidden: false };
-  const isEmail = formatted.layout === "email";
-  const blocks = isEmail ? formatted.blocks.filter((block) => block.kind !== "blockquote") : formatted.blocks;
-  const shown = blocksToPlainText(blocks.map(plainBlock));
-  const text = isEmail ? withoutEarlierMail(shown)
-    : message.channel === "slack" ? shown.replace(SLACK_ID_RE, (_, sign: string) => PLAIN_MENTION[sign]!) : shown;
-  return {
-    text,
-    earlierTextHidden: isEmail &&
-      (formatted.quoted !== null || blocks.length < formatted.blocks.length || text.length < shown.trimEnd().length),
-  };
+/** WhatsApp names a file without a name after its chat, which holds the phone number. */
+function fileName(file: CommsAttachment): string | null {
+  const name = file.name?.trim();
+  return !name || name === file.id || name === file.externalId || CHAT_ADDRESS_RE.test(name) || isRawHandleTitle(name)
+    ? null : name;
 }
 
 const oneLine = (text: string) => truncatePreview(text.replace(/\s+/g, " ").trim());
@@ -208,10 +183,20 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
     return contractorOf(claims, access.people);
   };
 
+  for (const { id: personId, threads } of access.people) {
+    for (const { id } of threads) {
+      const thread = store.getThread(id);
+      if (thread?.id === id && CHAT_CHANNELS.includes(thread.channel)) continue;
+      console.warn(`comms-hub: contractorAccess: ${personId} cannot see thread ${id}, because ${
+        !thread ? "it is not in this hub"
+          : thread.id !== id ? `it was merged into ${thread.id}` : `${thread.channel} is not supported`}`);
+    }
+  }
+
   /** WARNING: A merged thread answers to its old id, so the check must use the id the store returns. */
   const allowedThread = (person: ContractorPersonConfig, requestedId: string): AllowedThread | null => {
     const thread = store.getThread(requestedId);
-    const grant = thread && person.threads.find(({ id }) => id === thread.id);
+    const grant = thread && CHAT_CHANNELS.includes(thread.channel) && person.threads.find(({ id }) => id === thread.id);
     return grant ? { thread, visibleFrom: Date.parse(grant.visibleFrom) } : null;
   };
 
@@ -219,11 +204,10 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
     ? ownerName : safeName(message.sender, "Contact", [message.senderId, thread.externalId]);
 
   const quoteView = ({ thread, visibleFrom }: AllowedThread, message: CommsMessage) => {
-    // An email's reply header names the mail it answers. It quotes nothing.
-    if (message.deleted || !message.replyTo || message.formatted?.layout === "email") return null;
+    if (message.deleted || !message.replyTo) return null;
     const quoted = message.replyTo.id ? store.getVisibleMessage(thread, visibleFrom, message.replyTo.id) : null;
     return quoted && !quoted.deleted
-      ? { sender: senderName(thread, quoted), text: oneLine(messageText(quoted).text) }
+      ? { sender: senderName(thread, quoted), text: oneLine(messageText(quoted)) }
       : { sender: null, text: null };
   };
 
@@ -238,13 +222,13 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
       sender: senderName(allowed.thread, message),
       fromOwner: message.isFromMe,
       sentAt: message.ts,
-      ...messageText(message),
+      text: messageText(message),
       deleted: message.deleted,
       quote: quoteView(allowed, message),
       attachments: (message.deleted ? [] : message.attachments).map((file, index) => ({
         // The hub's own file ids contain the channel's message ids.
         id: `${message.id}.${index}`,
-        name: file.name ?? null,
+        name: fileName(file),
         isImage: IMAGE_TYPES.includes(file.mime ?? ""),
         size: file.size ?? null,
         transcript: file.transcript ?? null,
@@ -255,16 +239,11 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
 
   const threadView = ({ thread, visibleFrom }: AllowedThread) => {
     const latest = store.listVisibleMessages(thread, visibleFrom, { limit: 1 }).messages[0];
-    const { text, earlierTextHidden } = latest ? messageText(latest) : { text: "", earlierTextHidden: false };
     const preview = !latest ? null
-      : latest.deleted ? "Deleted message"
-      : oneLine(text) || (latest.attachments.length ? "File" : earlierTextHidden ? "Earlier email text is hidden" : "");
+      : latest.deleted ? "Deleted message" : oneLine(messageText(latest)) || (latest.attachments.length ? "File" : "");
     return {
       id: thread.id,
-      // WARNING: The hub titles an email with the subject of its newest mail, which can be an unsent draft or too old to show.
-      title: thread.channel === "gmail"
-        ? safeName(latest?.deleted ? "" : latest?.subject ?? "", "Email conversation", [thread.externalId])
-        : safeName(thread.title, "Unnamed conversation", [thread.externalId], true),
+      title: safeName(thread.title, "Unnamed conversation", [thread.externalId], true),
       channel: thread.channel,
       lastMessageAt: latest?.ts ?? null,
       preview,
@@ -293,10 +272,11 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
     if (!message || !file || store.getAttachment(file.id)?.messageId !== message.id) throw notFound();
     const loaded = await hub.readAttachment(file.id).catch(() => null);
     if (!loaded) throw new Refusal(503, "file_unavailable", "This file could not be loaded. Try again later");
+    const isImage = IMAGE_TYPES.includes(loaded.mime);
     res.writeHead(200, {
-      "content-type": IMAGE_TYPES.includes(loaded.mime) ? loaded.mime : "application/octet-stream",
+      "content-type": isImage ? loaded.mime : "application/octet-stream",
       "content-length": loaded.bytes.byteLength,
-      "content-disposition": contentDisposition(loaded.name),
+      "content-disposition": contentDisposition(fileName(file) ?? (isImage ? loaded.mime.replace("/", ".") : "file")),
     });
     res.end(loaded.bytes);
   };

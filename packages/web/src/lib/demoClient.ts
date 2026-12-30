@@ -473,12 +473,12 @@ const CONTRACTOR_DRAFTS = [
     text: "Hi Luis, the old cut-off time was a depot setting and it's fixed. Tomorrow's run will show 6:00 from tonight.",
   },
   {
-    id: "cdr_northstar_total",
+    id: "cdr_northstar_walkthrough",
     personId: "ines",
     personName: "Ines Duarte",
-    threadId: "thr_northstar_sow",
+    threadId: "thr_northstar_jonas",
     ago: 55 * MINUTE,
-    text: "Hi Maya, yes, $18,400 is the revised total. The portal pages can ship in the first sprint if Jonas sends the copy by Monday.",
+    text: "Hi Jonas, yes, 3 still works. I'll start with the new portal pages and leave time for questions.",
   },
 ];
 
