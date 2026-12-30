@@ -93,7 +93,7 @@ import type { DigestQuery } from "@comms-hub/contracts";
 /** Where a person's new reaction replaces the one they had on that message. */
 const ONE_REACTION_CHANNELS: ReadonlySet<string> = new Set(["whatsapp", "imessage"]);
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MAC_EDGE_TTL_MS = 60_000;
 const EDGE_BACKFILL_CHUNK = 25;
 const yieldToEventLoop = (): Promise<void> => new Promise<void>(resolve => setImmediate(resolve));
@@ -209,7 +209,7 @@ export class CommsHub {
   private readonly realtimeStops: (() => void)[] = [];
   private readonly syncTimeoutMs: number;
   private readonly syncingChannels = new Set<ChannelId>();
-  private readonly nowFn: () => number;
+  readonly nowFn: () => number;
   private macEdgeLastSeenAt: number | null = null;
   private readonly macFiles = new EdgeFileRequests();
   private started = false;

@@ -4,7 +4,8 @@
     "Modular channels: each entry under channels is off until enabled is true. Sends need allowSends, group sends also allowGroupSends.",
     "Sync speed: pollIntervalMs is per channel. Lower is fresher and makes more upstream requests.",
     "Auth: bearerTokenEnv guards the API, webhookSecretEnv guards inbound POST /api/webhooks/:channel, edgeTokenEnv guards edge workers.",
-    "Outbound webhooks are added at runtime through the dashboard or POST /api/webhooks. See docs/integrations.md."
+    "Outbound webhooks are added at runtime through the dashboard or POST /api/webhooks. See docs/integrations.md.",
+    "contractorAccess: a second listener where contractors read chosen threads and save drafts for your approval. Needs its own Cloudflare Access application. See docs/integrations.md."
   ],
   "ownerNames": ["Alex"],
   "mentionHandles": ["alex"],
@@ -24,6 +25,23 @@
       "teamDomain": "",
       "audience": ""
     }
+  },
+  "contractorAccess": {
+    "enabled": false,
+    "host": "127.0.0.1",
+    "port": 4742,
+    "cloudflareAccess": {
+      "teamDomain": "",
+      "audience": ""
+    },
+    "people": [
+      {
+        "id": "sam",
+        "name": "Sam Example",
+        "email": "sam@example.com",
+        "threads": [{ "id": "th_example", "visibleFrom": "2026-01-31T00:00:00Z" }]
+      }
+    ]
   },
   "policy": {
     "mode": "enforce",

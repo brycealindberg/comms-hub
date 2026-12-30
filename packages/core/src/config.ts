@@ -38,6 +38,33 @@ export interface AuthConfig {
   readonly cloudflareAccess: CloudflareAccessConfig;
 }
 
+export interface ContractorThreadConfig {
+  readonly id: string;
+  /** ISO date and time with a zone. Older messages are treated as if they do not exist. */
+  readonly visibleFrom: string;
+}
+
+export interface ContractorPersonConfig {
+  readonly id: string;
+  readonly name: string;
+  readonly email: string;
+  readonly threads: readonly ContractorThreadConfig[];
+}
+
+/** A second listener where contractors read chosen threads and save drafts for approval. */
+export interface ContractorAccessConfig {
+  readonly enabled: boolean;
+  readonly host: string;
+  readonly port: number;
+  readonly cloudflareAccess: Pick<CloudflareAccessConfig, "teamDomain" | "audience">;
+  readonly people: readonly ContractorPersonConfig[];
+}
+
+export interface ContractorAccessConfigInput
+  extends Partial<Omit<ContractorAccessConfig, "cloudflareAccess">> {
+  readonly cloudflareAccess?: Partial<ContractorAccessConfig["cloudflareAccess"]>;
+}
+
 export interface QuietHoursConfig {
   readonly enabled: boolean;
   readonly timezone: string;
@@ -187,6 +214,7 @@ export interface CommsHubConfig {
   readonly version: string;
   readonly server: ServerConfig;
   readonly auth: AuthConfig;
+  readonly contractorAccess: ContractorAccessConfig;
   readonly policy: PolicyConfig;
   readonly media: MediaConfig;
   readonly clients: readonly ClientConfig[];
@@ -207,6 +235,7 @@ export interface CommsHubConfigInput {
   readonly auth?: Omit<Partial<AuthConfig>, "cloudflareAccess"> & {
     readonly cloudflareAccess?: Partial<CloudflareAccessConfig>;
   };
+  readonly contractorAccess?: ContractorAccessConfigInput;
   readonly policy?: Omit<Partial<PolicyConfig>, "quietHours"> & {
     readonly quietHours?: Partial<QuietHoursConfig>;
   };
@@ -313,6 +342,69 @@ function privateTargets(raw: unknown): string[] {
     }
     return url.href;
   });
+}
+
+const ISO_DATE_TIME_RE = /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function isIsoDateTime(raw: unknown): raw is string {
+  const day = typeof raw === "string" ? ISO_DATE_TIME_RE.exec(raw)?.[1] : undefined;
+  if (!day || !Number.isFinite(Date.parse(String(raw)))) return false;
+  const midnight = Date.parse(`${day}T00:00:00Z`);
+  return Number.isFinite(midnight) && new Date(midnight).toISOString().startsWith(day);
+}
+
+function contractorAccess(raw: unknown, auth: AuthConfig, ownerPort: number): ContractorAccessConfig {
+  const text = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
+  const input = (raw ?? {}) as ContractorAccessConfigInput;
+  const host = text(input.host) || "127.0.0.1";
+  const port = asNonNegativeInt(input.port, 4742, "contractorAccess.port");
+  if (input.enabled !== true) {
+    return { enabled: false, host, port, cloudflareAccess: { teamDomain: "", audience: "" }, people: [] };
+  }
+
+  const fail = (message: string): never => {
+    throw new Error(`Invalid config: contractorAccess.${message}`);
+  };
+  const teamDomain = text(input.cloudflareAccess?.teamDomain);
+  const audience = text(input.cloudflareAccess?.audience);
+  if (!teamDomain || !audience) fail("cloudflareAccess needs a teamDomain and an audience");
+  if (audience === auth.cloudflareAccess.audience) {
+    fail("cloudflareAccess.audience must differ from auth.cloudflareAccess.audience, or contractors could use the owner's API");
+  }
+  if (port > 65535) fail("port must be <= 65535");
+  if (port !== 0 && port === ownerPort) fail("port must differ from server.port");
+  if (!Array.isArray(input.people)) fail("people must be an array");
+
+  const ids = new Set<string>();
+  const emails = new Set<string>();
+  const people = input.people!.map((person, i): ContractorPersonConfig => {
+    const at = `people[${i}]`;
+    const id = text(person?.id);
+    const name = text(person?.name);
+    const email = text(person?.email).toLowerCase();
+    if (!id || ids.has(id)) fail(`${at}.id must be set and unique`);
+    if (!name) fail(`${at}.name must be set`);
+    if (!email || emails.has(email)) fail(`${at}.email must be set and unique`);
+    if (auth.tailscaleAllowedLogins.includes(email)) {
+      fail(`${at}.email is also in auth.tailscaleAllowedLogins, which gives full access`);
+    }
+    ids.add(id);
+    emails.add(email);
+    if (!Array.isArray(person.threads)) fail(`${at}.threads must be an array`);
+    const threadIds = new Set<string>();
+    const threads = person.threads.map((thread, j): ContractorThreadConfig => {
+      const threadId = text(thread?.id);
+      if (!threadId || threadIds.has(threadId)) fail(`${at}.threads[${j}].id must be set and unique`);
+      if (/[*?%]/.test(threadId)) fail(`${at}.threads[${j}].id must not contain a wildcard`);
+      if (!isIsoDateTime(thread.visibleFrom)) {
+        fail(`${at}.threads[${j}].visibleFrom must be an ISO date and time with a zone, like 2026-01-31T00:00:00Z`);
+      }
+      threadIds.add(threadId);
+      return { id: threadId, visibleFrom: thread.visibleFrom };
+    });
+    return { id, name, email, threads };
+  });
+  return { enabled: true, host, port, cloudflareAccess: { teamDomain, audience }, people };
 }
 
 function ensureUnsortedClient(clients: readonly ClientConfig[]): ClientConfig[] {
@@ -533,6 +625,7 @@ export function validateConfig(
     version: input.version ?? HUB_VERSION,
     server,
     auth,
+    contractorAccess: contractorAccess(input.contractorAccess, auth, port),
     policy,
     media,
     webhooks: {

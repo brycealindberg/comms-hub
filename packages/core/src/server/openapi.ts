@@ -36,6 +36,11 @@ function obj(properties: Readonly<Record<string, Schema>>): Schema {
 
 const webhookEvents = list(oneOf(["*", ...WEBHOOK_EVENT_TYPES]));
 
+const confirmations = obj({
+  "moneyOk?": bool, "devOk?": bool, "resendOk?": bool, "raceOk?": bool, "overrideReason?": str, "typedYes?": str,
+  "newChatTo?": str,
+});
+
 const SCHEMAS: Readonly<Record<string, Schema>> = {
   Error: obj({ code: str, message: str, "details?": anyObject }),
   Attachment: obj({
@@ -146,10 +151,13 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     draftId: str, clientRequestId: { type: "string", format: "uuid", description: "Idempotency key." },
     textHash: { type: "string", description: "Exact SHA-256 textHash returned by prepare." },
     "audioSha256?": str, "threadHeadSeq?": int, "overrideStyleReason?": str,
-    "confirmations?": obj({
-      "moneyOk?": bool, "devOk?": bool, "resendOk?": bool, "raceOk?": bool, "overrideReason?": str, "typedYes?": str,
-      "newChatTo?": str,
-    }),
+    "confirmations?": confirmations,
+  }),
+  ContractorDraft: obj({
+    id: str, personId: str, personName: str, threadId: str, threadTitle: str, channel: str, text: str,
+    state: oneOf(["pending", "approved", "rejected"]), sentText: nullable("string"),
+    delivery: orNull(obj({ state: str, error: nullable("string") })),
+    reason: nullable("string"), createdAt: epochMs, decidedAt: orNull(epochMs),
   }),
   SendMessageResponse: obj({ outbox: ref("OutboxRecord"), deduplicated: bool }),
   RewriteMessageRequest: obj({ threadId: str, text: str, "profileId?": str, "instruction?": str }),
@@ -409,6 +417,30 @@ const OPERATIONS: readonly Operation[] = [
       409: failure("Hash mismatch, reused request ID or consumed draft."), 410: failure("Draft expired."),
     },
   }],
+  ["get", "/api/contractor-drafts", "listContractorDrafts", "Contractor drafts", "List replies written by contractors",
+    obj({
+      enabled: { type: "boolean", description: "False when contractor access is not configured." },
+      drafts: list(ref("ContractorDraft")),
+    }), { params: [query("state", oneOf(["pending", "approved", "rejected"]))] }],
+  ["post", "/api/contractor-drafts/{draftId}/approve", "approveContractorDraft", "Contractor drafts",
+    "Check a contractor's draft against the outbound policy and send it",
+    obj({
+      draft: ref("ContractorDraft"),
+      prepared: orNull(ref("PrepareMessageResponse")),
+    }), {
+      description: "When the policy stops the send, prepared holds the verdict and the draft stays pending.",
+      body: body(obj({
+        text: { type: "string", description: "The exact text to send." },
+        clientRequestId: { type: "string", format: "uuid", description: "Idempotency key." },
+        "confirmations?": confirmations, "overrideStyleReason?": str,
+      })),
+      responses: { 409: failure("Already decided, or a reused request ID.") },
+    }],
+  ["post", "/api/contractor-drafts/{draftId}/reject", "rejectContractorDraft", "Contractor drafts",
+    "Decline a contractor's draft", obj({ draft: ref("ContractorDraft") }), {
+      body: body(obj({ "reason?": { type: "string", description: "Shown to the contractor." } })),
+      responses: { 409: failure("Already decided.") },
+    }],
   ["post", "/api/messages/rewrite", "rewriteMessage", "Messages", "Rewrite a draft without sending",
     ref("RewriteMessageResponse"), { body: body(ref("RewriteMessageRequest")) }],
   ["post", "/api/messages/{messageId}/reactions", "reactToMessage", "Messages", "Add or remove a reaction",

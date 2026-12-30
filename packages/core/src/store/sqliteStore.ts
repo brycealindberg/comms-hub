@@ -18,6 +18,7 @@ import type {
   CommsThread,
   ContactIdentity,
   ContactRole,
+  ContractorDraftState,
   DecisionAction,
   DecisionFeedbackRecord,
   DecisionOwner,
@@ -63,6 +64,24 @@ import {
 } from "../decision/billing.ts";
 import { computeDupKey } from "../policy/dupKey.ts";
 import { classifyThread } from "./classifier.ts";
+
+export interface ContractorDraftRecord {
+  readonly id: string;
+  readonly personId: string;
+  readonly personName: string;
+  readonly threadId: string;
+  readonly text: string;
+  readonly textHash: string;
+  /** The newest message the contractor could see when they saved this. */
+  readonly sinceMessageId: string | null;
+  readonly clientRequestId: string;
+  readonly state: ContractorDraftState;
+  readonly sentText: string | null;
+  readonly outboxDraftId: string | null;
+  readonly reason: string | null;
+  readonly createdAt: number;
+  readonly decidedAt: number | null;
+}
 
 export interface StoredAttachmentRecord {
   readonly id: string;
@@ -503,7 +522,31 @@ CREATE TABLE IF NOT EXISTS muted_senders (
   action_id TEXT,
   created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS contractor_drafts (
+  id TEXT PRIMARY KEY,
+  person_id TEXT NOT NULL,
+  person_name TEXT NOT NULL,
+  thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  text TEXT NOT NULL,
+  text_hash TEXT NOT NULL,
+  since_message_id TEXT,
+  client_request_id TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'pending',
+  sent_text TEXT,
+  outbox_draft_id TEXT,
+  reason TEXT,
+  created_at INTEGER NOT NULL,
+  decided_at INTEGER,
+  UNIQUE (person_id, client_request_id)
+);
+CREATE INDEX IF NOT EXISTS idx_contractor_drafts_state ON contractor_drafts(state, created_at);
+CREATE INDEX IF NOT EXISTS idx_contractor_drafts_thread ON contractor_drafts(thread_id);
 `;
+
+/** Gmail keeps mail that was never sent, or was thrown away, in the same thread as real messages. */
+const VISIBLE_MESSAGE_SQL = `thread_id = ? AND ts >= ? AND NOT EXISTS (
+  SELECT 1 FROM json_each(messages.extra_json, '$.labelIds') WHERE value IN ('DRAFT', 'SCHEDULED', 'TRASH', 'SPAM'))`;
 
 /** A prepared first message has a thread before the chat exists. It stays out of lists until the message is sent. */
 const LISTED_SQL = "(t.new_chat_address IS NULL OR t.last_message_at > 0)";
@@ -1830,7 +1873,7 @@ export class SqliteStore {
       UPDATE messages_fts SET thread_id = ? WHERE rowid IN (
         SELECT f.fts_rowid FROM messages_fts_map f JOIN messages m ON m.id = f.message_id WHERE m.thread_id = ?)
     `).run(to, from);
-    for (const table of ["messages", "outbox", "gate_audit", "decision_feedback", "thread_aliases"]) {
+    for (const table of ["messages", "outbox", "gate_audit", "decision_feedback", "thread_aliases", "contractor_drafts"]) {
       this.db.prepare(`UPDATE ${table} SET thread_id = ? WHERE thread_id = ?`).run(to, from);
     }
     this.db.prepare("DELETE FROM threads WHERE id = ?").run(from);
@@ -3092,6 +3135,110 @@ export class SqliteStore {
       truncated,
       more,
     };
+  }
+
+  /** Messages from `visibleFrom` on. A `before` that is not one of them gives an empty page. */
+  listVisibleMessages(
+    thread: CommsThread, visibleFrom: number, opts: { readonly limit: number; readonly before?: string },
+  ): { readonly messages: readonly CommsMessage[]; readonly more: boolean } {
+    const before = opts.before === undefined ? null
+      : this.db.prepare(`SELECT ts, id FROM messages WHERE id = ? AND ${VISIBLE_MESSAGE_SQL}`)
+        .get(opts.before, thread.id, visibleFrom) as SqlRow | undefined;
+    if (before === undefined) return { messages: [], more: false };
+    const rows = this.db.prepare(`
+      SELECT * FROM messages WHERE ${VISIBLE_MESSAGE_SQL} ${before ? "AND (ts, id) < (?, ?)" : ""}
+      ORDER BY ts DESC, id DESC LIMIT ?
+    `).all(thread.id, visibleFrom, ...(before ? [Number(before.ts), String(before.id)] : []), opts.limit + 1) as SqlRow[];
+    const page = rows.slice(0, opts.limit).reverse();
+    const names: Record<string, string> = {};
+    for (const { senderId, sender } of page.map((row) => this.mapMessageRow(row, thread))) {
+      if (senderId && sender !== senderId) names[senderId] = sender;
+    }
+    return { messages: page.map((row) => this.mapMessageRow(row, thread, names)), more: rows.length > opts.limit };
+  }
+
+  getVisibleMessage(thread: CommsThread, visibleFrom: number, idOrExternalId: string): CommsMessage | null {
+    const row = this.db.prepare(`SELECT * FROM messages WHERE (id = ? OR external_id = ?) AND ${VISIBLE_MESSAGE_SQL}`)
+      .get(idOrExternalId, idOrExternalId, thread.id, visibleFrom) as SqlRow | undefined;
+    return row ? this.mapMessageRow(row, thread) : null;
+  }
+
+  private mapContractorDraft(row: SqlRow): ContractorDraftRecord {
+    const text = (value: SqlRow[string]) => (value === null || value === undefined ? null : String(value));
+    return {
+      id: String(row.id),
+      personId: String(row.person_id),
+      personName: String(row.person_name),
+      threadId: String(row.thread_id),
+      text: String(row.text),
+      textHash: String(row.text_hash),
+      sinceMessageId: text(row.since_message_id),
+      clientRequestId: String(row.client_request_id),
+      state: String(row.state) as ContractorDraftState,
+      sentText: text(row.sent_text),
+      outboxDraftId: text(row.outbox_draft_id),
+      reason: text(row.reason),
+      createdAt: Number(row.created_at),
+      decidedAt: row.decided_at === null ? null : Number(row.decided_at),
+    };
+  }
+
+  /** Saves a draft once per person and request id. A repeat returns the draft saved first. */
+  addContractorDraft(input: Pick<ContractorDraftRecord,
+    "personId" | "personName" | "threadId" | "text" | "textHash" | "sinceMessageId" | "clientRequestId" | "createdAt">,
+  ): { readonly draft: ContractorDraftRecord; readonly created: boolean } {
+    const added = this.db.prepare(`
+      INSERT INTO contractor_drafts
+        (id, person_id, person_name, thread_id, text, text_hash, since_message_id, client_request_id, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (person_id, client_request_id) DO NOTHING
+    `).run(`cd_${randomUUID()}`, input.personId, input.personName, input.threadId, input.text,
+      input.textHash, input.sinceMessageId, input.clientRequestId, input.createdAt);
+    const row = this.db.prepare("SELECT * FROM contractor_drafts WHERE person_id = ? AND client_request_id = ?")
+      .get(input.personId, input.clientRequestId) as SqlRow;
+    return { draft: this.mapContractorDraft(row), created: Number(added.changes) > 0 };
+  }
+
+  getContractorDraft(id: string): ContractorDraftRecord | null {
+    const row = this.db.prepare("SELECT * FROM contractor_drafts WHERE id = ?").get(id) as SqlRow | undefined;
+    return row ? this.mapContractorDraft(row) : null;
+  }
+
+  listContractorDrafts(filter: { readonly state?: ContractorDraftState; readonly personId?: string } = {}): ContractorDraftRecord[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM contractor_drafts WHERE state = COALESCE(?, state) AND person_id = COALESCE(?, person_id)
+      ORDER BY created_at DESC, id DESC LIMIT 200
+    `).all(filter.state ?? null, filter.personId ?? null) as SqlRow[];
+    return rows.map((row) => this.mapContractorDraft(row));
+  }
+
+  /** WARNING: This one conditional update is what stops two approvals from sending the same draft twice. */
+  claimContractorDraft(id: string, sentText: string, outboxDraftId: string, now: number): boolean {
+    return Number(this.db.prepare(`
+      UPDATE contractor_drafts SET state = 'approved', sent_text = ?, outbox_draft_id = ?, decided_at = ?
+      WHERE id = ? AND state = 'pending'
+    `).run(sentText, outboxDraftId, now, id).changes) > 0;
+  }
+
+  /** A queued send can fail after its approval was answered. Those drafts go back to pending too. */
+  releaseFailedContractorDrafts(): void {
+    this.db.prepare(`
+      UPDATE contractor_drafts SET state = 'pending', sent_text = NULL, decided_at = NULL
+      WHERE state = 'approved' AND outbox_draft_id IN (SELECT draft_id FROM outbox WHERE state = 'failed_before_send')
+    `).run();
+  }
+
+  /** Puts a claimed draft back when that send attempt reached nobody. */
+  releaseContractorDraft(id: string, outboxDraftId: string): void {
+    this.db.prepare(`
+      UPDATE contractor_drafts SET state = 'pending', sent_text = NULL, decided_at = NULL
+      WHERE id = ? AND state = 'approved' AND outbox_draft_id = ?
+    `).run(id, outboxDraftId);
+  }
+
+  rejectContractorDraft(id: string, reason: string | null, now: number): boolean {
+    return Number(this.db.prepare(`
+      UPDATE contractor_drafts SET state = 'rejected', reason = ?, decided_at = ? WHERE id = ? AND state = 'pending'
+    `).run(reason, now, id).changes) > 0;
   }
 
   /** The changed message, or null when it already had exactly these reactions. */

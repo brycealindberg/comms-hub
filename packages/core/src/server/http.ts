@@ -1,9 +1,4 @@
-import {
-  createPublicKey,
-  timingSafeEqual,
-  verify as cryptoVerify,
-  type JsonWebKey as CryptoJsonWebKey,
-} from "node:crypto";
+import { timingSafeEqual } from "node:crypto";
 import {
   createServer,
   type IncomingMessage,
@@ -35,10 +30,12 @@ import {
   type UpsertContactRequest,
 } from "@comms-hub/contracts";
 import type { ClientConfig, CloudflareAccessConfig } from "../config.ts";
+import { approveContractorDraft, listContractorDrafts, rejectContractorDraft } from "../contractor/approvals.ts";
 import { HubError } from "../errors.ts";
 import { formatSseFrame } from "../events/broker.ts";
 import type { CommsHub } from "../supervisor/hub.ts";
 import { createAuthRoutes, handleAuthAndCatalogRoutes, type AuthRoutesOptions } from "./authRoutes.ts";
+import { verifyCloudflareJwtClaims } from "./cloudflareJwt.ts";
 import { createMcpHttpHandler } from "./mcpHttp.ts";
 import { buildOpenApiDocument } from "./openapi.ts";
 
@@ -61,26 +58,13 @@ export interface HubServerHandle {
   close(): Promise<void>;
 }
 
-interface JwksKey {
-  readonly kid?: string;
-  readonly kty?: string;
-  readonly [key: string]: unknown;
-}
-
-interface JwksCacheEntry {
-  readonly keys: readonly JwksKey[];
-  readonly expiresAt: number;
-}
-
-const jwksCache = new Map<string, JwksCacheEntry>();
-
 function safeTokenEqual(provided: string, expected: string): boolean {
   const a = Buffer.from(provided, "utf8");
   const b = Buffer.from(expected, "utf8");
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-function getHeader(req: IncomingMessage, name: string): string | undefined {
+export function getHeader(req: IncomingMessage, name: string): string | undefined {
   const raw = req.headers[name.toLowerCase()];
   if (typeof raw === "string") return raw.trim();
   if (Array.isArray(raw) && raw.length > 0) return raw[0]?.trim();
@@ -94,80 +78,7 @@ function extractBearerToken(req: IncomingMessage): string | undefined {
   return match?.[1]?.trim();
 }
 
-function decodeBase64UrlJson<T>(segment: string): T | null {
-  try {
-    return JSON.parse(Buffer.from(segment, "base64url").toString("utf8")) as T;
-  } catch {
-    return null;
-  }
-}
-
-async function defaultVerifyCloudflareJwt(
-  jwt: string,
-  cfg: CloudflareAccessConfig,
-  fetchImpl: typeof fetch,
-): Promise<boolean> {
-  if (!cfg.teamDomain || !cfg.audience) return false;
-  const parts = jwt.split(".");
-  if (parts.length !== 3) return false;
-  const [headerSeg, payloadSeg, sigSeg] = parts as [string, string, string];
-  const header = decodeBase64UrlJson<{ kid?: string; alg?: string }>(headerSeg);
-  const payload = decodeBase64UrlJson<{
-    iss?: string;
-    aud?: string | string[];
-    exp?: number;
-    nbf?: number;
-  }>(payloadSeg);
-  if (!header || !payload) return false;
-  if (header.alg !== "RS256") return false;
-
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (typeof payload.exp !== "number" || payload.exp <= nowSec) return false;
-  if (typeof payload.nbf === "number" && payload.nbf > nowSec + 30) return false;
-
-  const expectedIss = cfg.teamDomain.startsWith("https://")
-    ? cfg.teamDomain.replace(/\/+$/, "")
-    : `https://${cfg.teamDomain.replace(/\/+$/, "")}`;
-  if (payload.iss !== expectedIss) return false;
-
-  const audList = Array.isArray(payload.aud)
-    ? payload.aud
-    : typeof payload.aud === "string"
-      ? [payload.aud]
-      : [];
-  if (!audList.includes(cfg.audience)) return false;
-
-  const certsUrl = `${expectedIss}/cdn-cgi/access/certs`;
-  const cached = jwksCache.get(certsUrl);
-  let keys: readonly JwksKey[];
-  if (cached && cached.expiresAt > Date.now()) {
-    keys = cached.keys;
-  } else {
-    const res = await fetchImpl(certsUrl);
-    if (!res.ok) return false;
-    const body = (await res.json()) as { keys?: JwksKey[] };
-    keys = Array.isArray(body.keys) ? body.keys : [];
-    jwksCache.set(certsUrl, { keys, expiresAt: Date.now() + 5 * 60_000 });
-  }
-
-  const candidateKeys = header.kid ? keys.filter((k) => k.kid === header.kid) : keys;
-  const signingInput = Buffer.from(`${headerSeg}.${payloadSeg}`, "utf8");
-  const signature = Buffer.from(sigSeg, "base64url");
-
-  for (const jwk of candidateKeys) {
-    try {
-      const pubKey = createPublicKey({ key: jwk as CryptoJsonWebKey, format: "jwk" });
-      if (cryptoVerify("RSA-SHA256", signingInput, pubKey, signature)) {
-        return true;
-      }
-    } catch {
-      continue;
-    }
-  }
-  return false;
-}
-
-async function readBodyBytes(req: IncomingMessage, maxBytes: number): Promise<Uint8Array> {
+export async function readBodyBytes(req: IncomingMessage, maxBytes: number): Promise<Uint8Array> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
@@ -194,7 +105,7 @@ async function readJsonBody<T>(req: IncomingMessage, maxBytes: number): Promise<
 }
 
 /** Header values must be Latin-1, so other names also go in the encoded `filename*` form. */
-function contentDisposition(name: string): string {
+export function contentDisposition(name: string): string {
   const plain = name.replace(/[^\x20-\x7e]|["\\]/g, "_");
   if (plain === name) return `attachment; filename="${name}"`;
   const encoded = encodeURIComponent(Buffer.from(name).toString("utf8"))
@@ -215,7 +126,7 @@ function canGzip(res: ServerResponse): boolean {
   return (quality.get("gzip") ?? quality.get("*") ?? 0) > 0;
 }
 
-function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+export function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   const body = JSON.stringify(payload);
   const byteLength = Buffer.byteLength(body);
   const headers = {
@@ -266,13 +177,53 @@ function decodeSegment(raw: string): string {
   }
 }
 
+export function serverHandle(
+  server: Server,
+  defaults: { readonly port: number; readonly host: string },
+  beforeClose?: () => void,
+): HubServerHandle {
+  return {
+    server,
+    listen(port = defaults.port, host = defaults.host) {
+      return new Promise((resolve, reject) => {
+        const onError = (err: Error) => {
+          server.off("listening", onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          server.off("error", onError);
+          const addr = server.address() as AddressInfo;
+          const resolvedHost = addr.address === "::" ? "127.0.0.1" : addr.address;
+          resolve({
+            host: resolvedHost,
+            port: addr.port,
+            baseUrl: `http://${resolvedHost}:${addr.port}`,
+          });
+        };
+        server.once("error", onError);
+        server.once("listening", onListening);
+        server.listen(port, host);
+      });
+    },
+    async close() {
+      beforeClose?.();
+      await new Promise<void>((resolve, reject) => {
+        server.close((err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+      });
+    },
+  };
+}
+
 export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): HubServerHandle {
   const heartbeatMs = opts.heartbeatMs ?? 15_000;
   const maxJsonBytes = opts.maxJsonBytes ?? 1_048_576;
   const fetchImpl = opts.fetchImpl ?? fetch;
   const verifyCfJwt: CloudflareJwtVerifier =
     opts.verifyCloudflareJwt ??
-    ((jwt, cfg) => defaultVerifyCloudflareJwt(jwt, cfg, fetchImpl));
+    (async (jwt, cfg) => (await verifyCloudflareJwtClaims(jwt, cfg, fetchImpl)) !== null);
 
   const authRoutes = createAuthRoutes(hub, { fetchImpl, ...opts.googleAuth });
   const activeSseCleanups = new Set<() => void>();
@@ -729,6 +680,26 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
       return;
     }
 
+    if (method === "GET" && path === "/api/contractor-drafts") {
+      sendJson(res, 200, listContractorDrafts(hub, url.searchParams.get("state")));
+      return;
+    }
+
+    const contractorDraft = path.match(/^\/api\/contractor-drafts\/([^/]+)\/(approve|reject)$/);
+    if (method === "POST" && contractorDraft) {
+      // WARNING: Contractors know their draft ids, and the owner's login can travel by itself. Another site can send
+      // JSON only after a preflight, which this server never answers, so it cannot approve a draft for the owner.
+      if (!/^application\/json\s*(;|$)/i.test(getHeader(req, "content-type") ?? "")) {
+        throw new HubError(415, "unsupported_media_type", "Send application/json");
+      }
+      const id = decodeSegment(contractorDraft[1]!);
+      const body = await readJsonBody<unknown>(req, maxJsonBytes);
+      sendJson(res, 200, contractorDraft[2] === "approve"
+        ? await approveContractorDraft(hub, id, body)
+        : rejectContractorDraft(hub, id, body));
+      return;
+    }
+
     if (method === "GET" && path === "/api/search") {
       const q = url.searchParams.get("q") ?? "";
       const result = hub.search({
@@ -889,39 +860,9 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
   server.keepAliveTimeout = 65_000;
   server.headersTimeout = 66_000;
 
-  return {
-    server,
-    listen(port = hub.config.server.port, host = hub.config.server.host) {
-      return new Promise((resolve, reject) => {
-        const onError = (err: Error) => {
-          server.off("listening", onListening);
-          reject(err);
-        };
-        const onListening = () => {
-          server.off("error", onError);
-          const addr = server.address() as AddressInfo;
-          const resolvedHost = addr.address === "::" ? "127.0.0.1" : addr.address;
-          resolve({
-            host: resolvedHost,
-            port: addr.port,
-            baseUrl: `http://${resolvedHost}:${addr.port}`,
-          });
-        };
-        server.once("error", onError);
-        server.once("listening", onListening);
-        server.listen(port, host);
-      });
-    },
-    async close() {
-      for (const cleanup of [...activeSseCleanups]) {
-        cleanup();
-      }
-      await new Promise<void>((resolve, reject) => {
-        server.close((err) => {
-          if (err) reject(err);
-          else resolve();
-        });
-      });
-    },
-  };
+  return serverHandle(server, hub.config.server, () => {
+    for (const cleanup of [...activeSseCleanups]) {
+      cleanup();
+    }
+  });
 }
