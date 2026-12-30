@@ -226,6 +226,11 @@ test("needs a reply, the triage and the unread count come only from messages the
   await saveDraft(ben, { text: "Hi", clientRequestId: crypto.randomUUID() });
   const waiting = (await get("/api/threads")).body.threads.map(({ id, waitingDraftCount }: Json) => [id, waitingDraftCount]);
   assert.deepEqual(waiting, [[ana, 0], [ben, 1]]);
+
+  receive(hub, "ana", { text: "Before the new date", ts: NOW + 20 });
+  assert.equal((await shown(ana)).unread, 1);
+  share(person("sam", [ana, ben], new Date(NOW + 20).toISOString()));
+  assert.equal((await shown(ana)).unread, 0);
 });
 
 test("the listener serves the built page from its own list, whatever the path looks like", async (t) => {

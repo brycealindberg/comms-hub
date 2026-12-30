@@ -299,11 +299,9 @@ export function createContractorWorkspace(hub: CommsHub) {
       const phrases = words.map(searchable);
       const limit = pageSize(query.limit);
       const hits: ContractorSearchHit[] = [];
-      let checked = 0;
       const channel = typeof query.channel === "string" && query.channel ? query.channel : null;
-      for (const { thread, message } of store.searchVisibleMessages(person.id, words.join(" "), channel)) {
-        if (hits.length === limit || checked === MAX_CHECKED_MATCHES) break;
-        checked++;
+      for (const { thread, message } of store.searchVisibleMessages(person.id, words.join(" "), channel, MAX_CHECKED_MATCHES)) {
+        if (hits.length === limit) break;
         const parts = [messageBody(message).text, ...message.attachments.flatMap(({ transcript }) => transcript ?? [])];
         const shown = parts.map(searchable);
         if (!phrases.every((phrase) => shown.some((part) => part.includes(phrase)))) continue;

@@ -270,6 +270,8 @@ test("a message the hub sent counts only if it was also prepared after visibleFr
     assert.deepEqual(page.body.messages.map((message: Json) => message.text).sort(), ["Answer", ...others, "Prepared after it"]);
     assert.deepEqual(page.body.messages.at(-1).quote, { id: null, sender: null, text: null });
     assert.deepEqual((await get(`/api/threads/${threadId}/messages?before=${old}`)).body, { messages: [], more: null });
+    const found = async (q: string) => (await get(`/api/search?channel=${channel}&q=${q}`)).body.hits.map((hit: Json) => hit.snippet);
+    assert.deepEqual([await found("prepared"), await found(MARKER)], [["Prepared after it"], []]);
   }
 });
 
