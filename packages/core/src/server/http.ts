@@ -35,7 +35,7 @@ import { HubError } from "../errors.ts";
 import { formatSseFrame } from "../events/broker.ts";
 import type { CommsHub } from "../supervisor/hub.ts";
 import { createAuthRoutes, handleAuthAndCatalogRoutes, type AuthRoutesOptions } from "./authRoutes.ts";
-import { verifyCloudflareJwtClaims } from "./cloudflareJwt.ts";
+import { contractorOf, verifyCloudflareJwtClaims } from "./cloudflareJwt.ts";
 import { createMcpHttpHandler } from "./mcpHttp.ts";
 import { buildOpenApiDocument } from "./openapi.ts";
 
@@ -221,9 +221,14 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
   const heartbeatMs = opts.heartbeatMs ?? 15_000;
   const maxJsonBytes = opts.maxJsonBytes ?? 1_048_576;
   const fetchImpl = opts.fetchImpl ?? fetch;
+  const contractors = hub.config.contractorAccess;
   const verifyCfJwt: CloudflareJwtVerifier =
     opts.verifyCloudflareJwt ??
-    (async (jwt, cfg) => (await verifyCloudflareJwtClaims(jwt, cfg, fetchImpl)) !== null);
+    (async (jwt, cfg) => {
+      const claims = await verifyCloudflareJwtClaims(jwt, cfg, fetchImpl, contractors.cloudflareAccess.audience);
+      // WARNING: Any other login for this audience gets full access, so a contractor is refused by email as well.
+      return claims !== null && !contractorOf(claims, contractors.people);
+    });
 
   const authRoutes = createAuthRoutes(hub, { fetchImpl, ...opts.googleAuth });
   const activeSseCleanups = new Set<() => void>();

@@ -272,21 +272,22 @@ test("a chat that only has a number for a title shows none", async (t) => {
 
 test("email leaves out unsent drafts, thrown-away mail, repeated history and signatures", async (t) => {
   const { hub, people, raw, get, saveDraft } = await setup(t);
-  const over = { channel: "gmail", title: "Invoice 4415551234567, March", accountId: "default" };
+  const subject = "Invoice 4415551234567, March";
+  const over = { channel: "gmail", title: `Re: ${MARKER}`, accountId: "default" };
   const kept = receive(hub, "mail", {
-    ts: NOW - 9, extra: { labelIds: ["INBOX"] }, replyTo: { id: "<earlier@example.test>" },
+    ts: NOW - 9, subject, extra: { labelIds: ["INBOX"] }, replyTo: { id: "<earlier@example.test>" },
     text: `The new part.\n\n> ${MARKER} inline\n\nMore new text.\n\n-- \nAna Lopez\n+1 555 010 0077 ${MARKER}\n\nOn Mon, 5 Jan 2026 at 10:00, Olive <olive@example.test> wrote:\n> ${MARKER} below`,
   }, over);
   people.push(person("sam", [kept.threadId]));
   const hidden = ["DRAFT", "SCHEDULED", "TRASH", "SPAM"].map((label, index) => receive(hub, "mail", {
-    ts: NOW + index, isFromMe: true, text: `${MARKER} ${label}`, extra: { labelIds: [label] }, attachments: [file(`file-${label}`)],
+    ts: NOW + index, subject: `${MARKER} ${label}`, isFromMe: true, text: `${MARKER} ${label}`, extra: { labelIds: [label] }, attachments: [file(`file-${label}`)],
   }, over));
 
   const page = await get(`/api/threads/${kept.threadId}/messages`);
   assert.deepEqual(page.body.messages.map((message: Json) => [message.text, message.earlierTextHidden, message.quote]),
     [["The new part.\n\nMore new text.", true, null]]);
   const list = await get("/api/threads");
-  assert.equal(list.body.threads[0].title, over.title);
+  assert.equal(list.body.threads[0].title, subject);
   assert.equal(list.body.threads[0].lastMessageAt, NOW - 9);
   assert.ok(!`${page.text}${list.text}`.includes(MARKER));
   for (const { messageId } of hidden) {
@@ -295,6 +296,85 @@ test("email leaves out unsent drafts, thrown-away mail, repeated history and sig
   }
   await saveDraft(kept.threadId, { text: "Reply", clientRequestId: crypto.randomUUID() });
   assert.equal(hub.store.listContractorDrafts()[0]!.sinceMessageId, kept.messageId);
+
+  hub.store.markMessageDeletedById(kept.messageId);
+  assert.equal((await get("/api/threads")).body.threads[0].title, "Email conversation");
+});
+
+test("an email with no visible message, or no subject, gets a general title", async (t) => {
+  const { hub, people, get } = await setup(t);
+  const over = { channel: "gmail", title: MARKER };
+  const old = receive(hub, "old", { ts: FLOOR - 1, subject: MARKER, text: MARKER }, over);
+  const blank = receive(hub, "blank", { ts: NOW, text: "Hello" }, over);
+  const address = receive(hub, "address", { ts: NOW, subject: "ana@example.test", text: "Hello" }, over);
+  people.push(person("sam", [old.threadId, blank.threadId, address.threadId]));
+  const { threads } = (await get("/api/threads")).body;
+  assert.deepEqual(threads.map((thread: Json) => thread.title), Array(3).fill("Email conversation"));
+});
+
+test("forwarded and older mail is left out of an email however it was added", async (t) => {
+  const { hub, people, get } = await setup(t);
+  const hidden: Record<string, string> = {
+    "Gmail forward": `---------- Forwarded message ---------\nFrom: Olive <olive@example.test>\n${MARKER}`,
+    "Apple forward": `Begin forwarded message:\n\n${MARKER}`,
+    "original message": `-----Original Message-----\n${MARKER}`,
+    "Outlook header": `From: Olive\nSent: Monday, 5 January 2026 10:00\nTo: Ana\nSubject: ${MARKER}\n\n${MARKER}`,
+    "bold Outlook header": `*From:* Olive\n*Sent:* Monday\n*To:* Ana\n\n${MARKER}`,
+    "header on one line": `From: Olive Sent: Monday To: Ana Subject: ${MARKER}`,
+    "reply without quote marks": `On Mon, 5 Jan 2026 at 10:00, Olive wrote:\n${MARKER}\n${MARKER} again`,
+    "wrapped attribution": `On Mon, 5 Jan 2026 at 10:00, Olive ${MARKER}\n<olive@example.test>\nwrote:\n\n${MARKER}`,
+    "German attribution": `Am Mo., 5. Jan. 2026 um 10:00 Uhr schrieb Olive ${MARKER} <olive@example.test>:\n\n${MARKER}`,
+    "inside a code block": `\`\`\`\nFrom: Olive\nDate: Monday\n${MARKER}\n\`\`\``,
+  };
+  const threads = Object.entries(hidden).map(([name, earlier], index) => ({
+    name,
+    mixed: receive(hub, `mixed-${index}`, { text: `The new part.\n\n${earlier}` }, { channel: "gmail" }).threadId,
+    only: receive(hub, `only-${index}`, { text: earlier }, { channel: "gmail" }).threadId,
+  }));
+  const plain = "From the station, take the bus.\n\nWhat we wrote to Ana: nothing yet.\n\nThis is left:\n\nTo: do on Monday";
+  const untouched = receive(hub, "plain", { text: plain }, { channel: "gmail" }).threadId;
+  const chat = receive(hub, "chat", { text: "Ana wrote:\nhello" }).threadId;
+  people.push(person("sam", [...threads.flatMap(({ mixed, only }) => [mixed, only]), untouched, chat]));
+
+  const read = async (threadId: string) => {
+    const [message] = (await get(`/api/threads/${threadId}/messages`)).body.messages;
+    return [message.text, message.earlierTextHidden];
+  };
+  for (const { name, mixed, only } of threads) {
+    assert.deepEqual(await read(mixed), ["The new part.", true], name);
+    assert.deepEqual(await read(only), ["", true], `only: ${name}`);
+  }
+  assert.deepEqual(await read(chat), ["Ana wrote:\nhello", false]);
+  assert.deepEqual(await read(untouched), [plain, false]);
+  const list = await get("/api/threads");
+  assert.ok(!list.text.includes(MARKER));
+  const previews = new Map(list.body.threads.map((thread: Json) => [thread.id, thread.preview]));
+  for (const { name, only } of threads) assert.equal(previews.get(only), "Earlier email text is hidden", name);
+});
+
+test("one very long line in an email does not hold up the hub", async (t) => {
+  const { hub, people, get } = await setup(t);
+  const long = ["-", "_", "* ", "wrote ", "schrieb ", "#C", "From: "].map((part) => `${part.repeat(200_000 / part.length)}x`);
+  const { threadId } = receive(hub, "mail", { text: "Hello" }, { channel: "gmail" });
+  people.push(person("sam", [threadId]));
+  for (const line of long) {
+    database(hub).prepare("UPDATE messages SET text = ? WHERE thread_id = ?").run(line, threadId);
+    const started = performance.now();
+    assert.equal((await get(`/api/threads/${threadId}/messages`)).status, 200);
+    const took = performance.now() - started;
+    assert.ok(took < 5_000, `${line.slice(0, 8)} took ${Math.round(took)} ms`);
+  }
+});
+
+test("a Slack mention never shows an account or channel id", async (t) => {
+  const { hub, people, get } = await setup(t);
+  const { threadId } = receive(hub, "slack-room", {
+    text: "Ask <@U012ABCDE> in <#C0123ABCD> or <#C0123ABCD|>, not `<@U012ABCDE>` or `<#C0123ABCD|>`. Order #1234567 is fine.",
+  }, { channel: "slack" });
+  people.push(person("sam", [threadId]));
+  const { text } = (await get(`/api/threads/${threadId}/messages`)).body.messages[0];
+  assert.doesNotMatch(text, /U012ABCDE|C0123ABCD/);
+  assert.match(text, /^Ask @someone in #channel or #channel, not .*@someone.* or .*#channel.*\. Order #1234567 is fine\.$/);
 });
 
 test("paging walks back through the visible messages and never returns more than 100", async (t) => {
@@ -361,7 +441,7 @@ test("the owner's listener refuses a contractor's login, and the contractor list
   });
   const { threadId } = receive(hub, "ana", { text: "Hello" });
   people.push(person("sam", [threadId]));
-  const ownerLogin = jwt({ aud: ["owner-audience"] });
+  const ownerLogin = jwt({ aud: ["owner-audience"], email: "olive@example.test" });
   const status = async (token: string, path: string, method = "GET") =>
     (await fetch(`${ownerUrl}${path}`, { method, headers: { "cf-access-jwt-assertion": token } })).status;
   for (const path of ["/api/threads", `/api/threads/${threadId}/messages`, "/api/contractor-drafts", "/api/openapi.json"]) {
@@ -369,7 +449,17 @@ test("the owner's listener refuses a contractor's login, and the contractor list
     assert.equal(await status(ownerLogin, path), 200, path);
   }
   assert.equal(await status(jwt(), "/api/messages/prepare", "POST"), 401);
-  assert.equal((await raw("GET", "/api/me", { "cf-access-jwt-assertion": ownerLogin })).status, 401);
+  const contractorStatus = async (token: string) => (await raw("GET", "/api/me", { "cf-access-jwt-assertion": token })).status;
+  assert.equal(await contractorStatus(ownerLogin), 401);
+
+  for (const email of ["sam@example.test", "olive@example.test"]) {
+    const both = jwt({ aud: [AUDIENCE, "owner-audience"], email });
+    assert.deepEqual([await status(both, "/api/threads"), await contractorStatus(both)], [401, 401], `both audiences: ${email}`);
+  }
+  const contractorForOwner = jwt({ aud: ["owner-audience"], email: " Sam@Example.test " });
+  assert.equal(await status(contractorForOwner, "/api/threads"), 401, "a listed contractor with a login for the owner's audience");
+  Object.assign(hub.config.contractorAccess, { cloudflareAccess: { teamDomain: "", audience: "" }, people: [] });
+  assert.equal(await status(contractorForOwner, "/api/threads"), 200, "with the feature off the owner's check is as before");
 });
 
 test("security headers are on every answer, and an unexpected error says nothing", async (t) => {
@@ -452,6 +542,7 @@ test("the hub refuses to start with contractor access that is not safe", () => {
     ["the owner's port", /port must differ/, { ...base, port: 4740 }],
     ["the owner's own port", /port must differ/, base, { server: { port: 4742 } }],
     ["a port that does not exist", /port must be/, { ...base, port: 70_000 }],
+    ["an owner's API that is open to anyone", /insecureTestMode/, base, { server: { insecureTestMode: true } }],
   ];
   for (const [name, message, contractorAccess, rest] of refused) assert.throws(() => load(contractorAccess, rest), message, name);
 
@@ -471,6 +562,20 @@ test("with the feature off there is no contractor listener, and the owner's list
   const { baseUrl } = await owner.listen(0, "127.0.0.1");
   t.after(() => owner.close());
   assert.deepEqual(await (await fetch(`${baseUrl}/api/contractor-drafts`)).json(), { enabled: false, drafts: [] });
+});
+
+test("a draft from before the feature was turned off can be read but not approved or rejected", async (t) => {
+  const { hub, client, people, saveDraft, sent } = await setup(t);
+  const { threadId } = receive(hub, "ana", { text: "Hello" });
+  people.push(person("sam", [threadId]));
+  const { id } = (await saveDraft(threadId, { text: "Hi Ana", clientRequestId: crypto.randomUUID() })).body.draft;
+  Object.assign(hub.config.contractorAccess, { enabled: false });
+  const before = snapshot(hub);
+  const off = { status: 409, code: "contractor_access_off" };
+  await assert.rejects(client.approveContractorDraft(id, { threadId, text: "Hi Ana", clientRequestId: crypto.randomUUID() }), off);
+  await assert.rejects(client.rejectContractorDraft(id), off);
+  assert.equal((await client.listContractorDrafts()).drafts.length, 1);
+  assert.deepEqual([snapshot(hub), sent], [before, []]);
 });
 
 for (const entry of ["../src/main.ts", "../../../src/main.ts"]) {

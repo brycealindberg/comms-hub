@@ -12,7 +12,7 @@ import type { ContractorPersonConfig } from "../config.ts";
 import { computeTextHash } from "../policy/gate.ts";
 import { isRawHandleTitle, type ContractorDraftRecord } from "../store/sqliteStore.ts";
 import { UUID_RE, type CommsHub } from "../supervisor/hub.ts";
-import { verifyCloudflareJwtClaims } from "./cloudflareJwt.ts";
+import { contractorOf, verifyCloudflareJwtClaims } from "./cloudflareJwt.ts";
 import { contentDisposition, getHeader, readBodyBytes, sendJson, serverHandle, type HubServerHandle } from "./http.ts";
 
 export const MAX_CONTRACTOR_BODY_BYTES = 65_536;
@@ -67,6 +67,10 @@ function safeName(name: string, fallback: string, ids: readonly (string | null |
   return !name.trim() || parts.some((part) => ids.includes(part.trim()) || isRawHandleTitle(part)) ? fallback : name;
 }
 
+const PLAIN_MENTION: Readonly<Record<string, string>> = { "#": "#channel", "@": "@someone" };
+/** A Slack mention with no known name, also where it is not parsed as one, such as inside code. */
+const SLACK_ID_RE = /<?([#@])[CDGUW](?=[A-Z]*\d)[A-Z0-9]{7,}(?:\|[^<>\n]*)?>?/g;
+
 function plainInline(nodes: readonly InlineNode[]): InlineNode[] {
   return nodes.map((node): InlineNode => {
     if (node.kind === "link") {
@@ -75,7 +79,7 @@ function plainInline(nodes: readonly InlineNode[]): InlineNode[] {
       return { kind: "text", text: isTarget ? target : `${node.label} (${target})` };
     }
     if (node.kind === "mention" && (node.label === node.raw || /^[@#][A-Z0-9]{7,}$/.test(node.label))) {
-      return { kind: "text", text: node.label.startsWith("#") ? "#channel" : "@someone" };
+      return { kind: "text", text: PLAIN_MENTION[node.label[0]!] ?? "@someone" };
     }
     return "children" in node ? { ...node, children: plainInline(node.children) } : node;
   });
@@ -95,15 +99,56 @@ function plainBlock(block: BlockNode): BlockNode {
   }
 }
 
+const FORWARDED_MAIL_RE = /^(?:--.*\b(?:forwarded|original) message\b|begin forwarded message\b)/i;
+const MAIL_ATTRIBUTION_RE = /\bwrote\s*:$|\b(?:a écrit|schrieb|escribió|ha scritto|escreveu|schreef)(?!\p{L})/iu;
+const MAIL_ATTRIBUTION_LEAD_RE = /^(?:on|le|am|el|il|em|op)\b|@|\b\d{4}\b|\d:\d\d/i;
+const MAIL_FROM_RE = /^from:/i;
+const MAIL_HEADER_RE = /^(?:sent|date|to|cc|subject):/i;
+const MAIL_INLINE_HEADER_RE = /\s[*_]*(?:sent|date|to|cc|subject):/i;
+
+const isMailAttribution = (line: string) => line.endsWith(":") && MAIL_ATTRIBUTION_RE.test(line);
+
+/** Without the quote marks and the bold or italic marks around it. A loop, because a long line would make a pattern slow. */
+function bareLine(line: string): string {
+  let end = line.length;
+  while (end > 0 && /[\s*_]/.test(line[end - 1]!)) end -= 1;
+  return line.slice(0, end).replace(/^[\s>*_]+/, "");
+}
+
+/**
+ * Cuts an email at the first line that looks like the start of older mail. The hub's own split keeps the text when it is
+ * not sure, so the owner misses nothing. A contractor gets the opposite: new text may be hidden, old text should not show.
+ */
+function withoutEarlierMail(text: string): string {
+  const raw = text.split("\n");
+  const lines = raw.map(bareLine);
+  let start = lines.findIndex((line, i) => FORWARDED_MAIL_RE.test(line) || isMailAttribution(line) ||
+    (MAIL_FROM_RE.test(line) &&
+      (MAIL_INLINE_HEADER_RE.test(line) || lines.slice(i + 1, i + 7).some((next) => MAIL_HEADER_RE.test(next)))));
+  if (start === -1) return text;
+  if (isMailAttribution(lines[start]!)) {
+    // A long attribution wraps, so the sender's name and address can be on the lines above "wrote:".
+    const end = start;
+    for (let i = end - 1; i >= Math.max(0, end - 2) && lines[i]; i -= 1) {
+      if (MAIL_ATTRIBUTION_LEAD_RE.test(lines[i]!)) start = i;
+    }
+  }
+  return raw.slice(0, start).join("\n").trimEnd();
+}
+
 /** Emails repeat older mail below or between the new lines. That part and the signature are left out. */
 function messageText(message: CommsMessage): { readonly text: string; readonly earlierTextHidden: boolean } {
   const formatted = message.formatted;
   if (message.deleted || !formatted) return { text: "", earlierTextHidden: false };
   const isEmail = formatted.layout === "email";
   const blocks = isEmail ? formatted.blocks.filter((block) => block.kind !== "blockquote") : formatted.blocks;
+  const shown = blocksToPlainText(blocks.map(plainBlock));
+  const text = isEmail ? withoutEarlierMail(shown)
+    : message.channel === "slack" ? shown.replace(SLACK_ID_RE, (_, sign: string) => PLAIN_MENTION[sign]!) : shown;
   return {
-    text: blocksToPlainText(blocks.map(plainBlock)),
-    earlierTextHidden: isEmail && (formatted.quoted !== null || blocks.length < formatted.blocks.length),
+    text,
+    earlierTextHidden: isEmail &&
+      (formatted.quoted !== null || blocks.length < formatted.blocks.length || text.length < shown.trimEnd().length),
   };
 }
 
@@ -156,9 +201,11 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
 
   const signedInPerson = async (req: IncomingMessage): Promise<ContractorPersonConfig | undefined> => {
     const jwt = getHeader(req, "cf-access-jwt-assertion");
-    const claims = jwt ? await verifyCloudflareJwtClaims(jwt, access.cloudflareAccess, fetchImpl).catch(() => null) : null;
-    const email = typeof claims?.email === "string" ? claims.email.trim().toLowerCase() : "";
-    return email ? access.people.find((person) => person.email === email) : undefined;
+    const claims = jwt
+      ? await verifyCloudflareJwtClaims(jwt, access.cloudflareAccess, fetchImpl, hub.config.auth.cloudflareAccess.audience)
+        .catch(() => null)
+      : null;
+    return contractorOf(claims, access.people);
   };
 
   /** WARNING: A merged thread answers to its old id, so the check must use the id the store returns. */
@@ -208,13 +255,16 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
 
   const threadView = ({ thread, visibleFrom }: AllowedThread) => {
     const latest = store.listVisibleMessages(thread, visibleFrom, { limit: 1 }).messages[0];
+    const { text, earlierTextHidden } = latest ? messageText(latest) : { text: "", earlierTextHidden: false };
     const preview = !latest ? null
       : latest.deleted ? "Deleted message"
-      : oneLine(messageText(latest).text) || (latest.attachments.length ? "File" : "");
+      : oneLine(text) || (latest.attachments.length ? "File" : earlierTextHidden ? "Earlier email text is hidden" : "");
     return {
       id: thread.id,
-      // An email's title is its subject, which can hold commas and numbers.
-      title: safeName(thread.title, "Unnamed conversation", [thread.externalId], thread.channel !== "gmail"),
+      // WARNING: The hub titles an email with the subject of its newest mail, which can be an unsent draft or too old to show.
+      title: thread.channel === "gmail"
+        ? safeName(latest?.deleted ? "" : latest?.subject ?? "", "Email conversation", [thread.externalId])
+        : safeName(thread.title, "Unnamed conversation", [thread.externalId], true),
       channel: thread.channel,
       lastMessageAt: latest?.ts ?? null,
       preview,
@@ -228,7 +278,7 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
       threadId: draft.threadId,
       text: draft.text,
       state: draft.state === "rejected" ? "not_approved"
-        : draft.state === "pending" || delivery === "failed_before_send" ? "waiting"
+        : draft.state === "pending" || (delivery === "failed_before_send" && !draft.mayHaveSent) ? "waiting"
         : delivery === "sent" ? "sent" : "approved",
       reason: draft.state === "rejected" ? draft.reason : null,
       createdAt: draft.createdAt,
@@ -267,7 +317,7 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
       clientRequestId,
       createdAt: hub.nowFn(),
     });
-    if (draft.text !== text || draft.threadId !== thread.id) {
+    if (draft.text !== text || draft.threadId !== thread.id || (!created && draft.createdAt < visibleFrom)) {
       throw new Refusal(409, "client_request_id_conflict", "This request id was already used for another draft");
     }
     sendJson(res, created ? 201 : 200, { draft: draftView(draft) });
@@ -298,7 +348,7 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
     }
     if (route === "GET /api/drafts") {
       const drafts = store.listContractorDrafts({ personId: person.id })
-        .filter((draft) => allowedThread(person, draft.threadId))
+        .filter((draft) => draft.createdAt >= (allowedThread(person, draft.threadId)?.visibleFrom ?? Infinity))
         .map(draftView);
       return sendJson(res, 200, { drafts });
     }

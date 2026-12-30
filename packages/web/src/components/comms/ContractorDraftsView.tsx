@@ -163,6 +163,9 @@ function RejectDialog({
   );
 }
 
+/** The card shows something that is no longer true, so the list is read again. */
+const RELOAD_CODES: readonly string[] = ["draft_already_decided", "draft_thread_changed"];
+
 function DraftCard({
   draft,
   canOpen,
@@ -194,7 +197,8 @@ function DraftCard({
     try {
       await work();
     } catch (err) {
-      if (err instanceof CommsHubApiError && err.code === "draft_already_decided") {
+      if (err instanceof CommsHubApiError && RELOAD_CODES.includes(err.code)) {
+        setReview(null);
         await onDecided({ tone: "warning", text: `${err.message}. Nothing more was sent.` });
       } else {
         setError(err instanceof Error ? err : new Error(String(err)));
@@ -212,6 +216,7 @@ function DraftCard({
       if (!client.approveContractorDraft) throw new Error("This hub cannot approve drafts");
       requestId.current ??= crypto.randomUUID();
       const { draft: next, prepared } = await client.approveContractorDraft(draft.id, {
+        threadId: draft.threadId,
         text: approvedText,
         clientRequestId: requestId.current,
         ...options,

@@ -225,6 +225,8 @@ export interface ListContractorDraftsResponse {
 }
 
 export interface ApproveContractorDraftRequest {
+  /** The conversation the owner saw. A draft that has moved to another one is not sent. */
+  readonly threadId: string;
   /** The exact text the owner saw or edited. */
   readonly text: string;
   readonly clientRequestId: string;

@@ -430,16 +430,17 @@ const OPERATIONS: readonly Operation[] = [
     }), {
       description: "When the policy stops the send, prepared holds the verdict and the draft stays pending.",
       body: body(obj({
+        threadId: { type: "string", description: "The draft's threadId, as shown to the owner." },
         text: { type: "string", description: "The exact text to send." },
         clientRequestId: { type: "string", format: "uuid", description: "Idempotency key." },
         "confirmations?": confirmations, "overrideStyleReason?": str,
       })),
-      responses: { 409: failure("Already decided, or a reused request ID.") },
+      responses: { 409: failure("Already decided, moved to another conversation, a reused request ID, or contractor access is off.") },
     }],
   ["post", "/api/contractor-drafts/{draftId}/reject", "rejectContractorDraft", "Contractor drafts",
     "Decline a contractor's draft", obj({ draft: ref("ContractorDraft") }), {
       body: body(obj({ "reason?": { type: "string", description: "Shown to the contractor." } })),
-      responses: { 409: failure("Already decided.") },
+      responses: { 409: failure("Already decided, or contractor access is off.") },
     }],
   ["post", "/api/messages/rewrite", "rewriteMessage", "Messages", "Rewrite a draft without sending",
     ref("RewriteMessageResponse"), { body: body(ref("RewriteMessageRequest")) }],

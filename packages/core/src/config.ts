@@ -353,7 +353,9 @@ function isIsoDateTime(raw: unknown): raw is string {
   return Number.isFinite(midnight) && new Date(midnight).toISOString().startsWith(day);
 }
 
-function contractorAccess(raw: unknown, auth: AuthConfig, ownerPort: number): ContractorAccessConfig {
+function contractorAccess(
+  raw: unknown, auth: AuthConfig, server: Pick<ServerConfig, "port" | "insecureTestMode">,
+): ContractorAccessConfig {
   const text = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
   const input = (raw ?? {}) as ContractorAccessConfigInput;
   const host = text(input.host) || "127.0.0.1";
@@ -365,6 +367,7 @@ function contractorAccess(raw: unknown, auth: AuthConfig, ownerPort: number): Co
   const fail = (message: string): never => {
     throw new Error(`Invalid config: contractorAccess.${message}`);
   };
+  if (server.insecureTestMode) fail("enabled cannot be used with server.insecureTestMode, which opens the owner's API to anyone");
   const teamDomain = text(input.cloudflareAccess?.teamDomain);
   const audience = text(input.cloudflareAccess?.audience);
   if (!teamDomain || !audience) fail("cloudflareAccess needs a teamDomain and an audience");
@@ -372,7 +375,7 @@ function contractorAccess(raw: unknown, auth: AuthConfig, ownerPort: number): Co
     fail("cloudflareAccess.audience must differ from auth.cloudflareAccess.audience, or contractors could use the owner's API");
   }
   if (port > 65535) fail("port must be <= 65535");
-  if (port !== 0 && port === ownerPort) fail("port must differ from server.port");
+  if (port !== 0 && port === server.port) fail("port must differ from server.port");
   if (!Array.isArray(input.people)) fail("people must be an array");
 
   const ids = new Set<string>();
@@ -625,7 +628,7 @@ export function validateConfig(
     version: input.version ?? HUB_VERSION,
     server,
     auth,
-    contractorAccess: contractorAccess(input.contractorAccess, auth, port),
+    contractorAccess: contractorAccess(input.contractorAccess, auth, server),
     policy,
     media,
     webhooks: {

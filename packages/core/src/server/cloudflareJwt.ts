@@ -3,7 +3,7 @@ import {
   verify as cryptoVerify,
   type JsonWebKey as CryptoJsonWebKey,
 } from "node:crypto";
-import type { CloudflareAccessConfig } from "../config.ts";
+import type { CloudflareAccessConfig, ContractorPersonConfig } from "../config.ts";
 
 export interface CloudflareJwtClaims {
   readonly iss?: string;
@@ -34,11 +34,15 @@ function decodeBase64UrlJson<T>(segment: string): T | null {
   }
 }
 
-/** Returns the claims of a valid Cloudflare Access login, or null when any check fails. */
+/**
+ * Returns the claims of a valid Cloudflare Access login, or null when any check fails.
+ * A login that also names `refusedAudience`, the other listener's audience, is not valid here.
+ */
 export async function verifyCloudflareJwtClaims(
   jwt: string,
   cfg: Pick<CloudflareAccessConfig, "teamDomain" | "audience">,
   fetchImpl: typeof fetch,
+  refusedAudience = "",
 ): Promise<CloudflareJwtClaims | null> {
   if (!cfg.teamDomain || !cfg.audience) return null;
   const parts = jwt.split(".");
@@ -64,6 +68,7 @@ export async function verifyCloudflareJwtClaims(
       ? [payload.aud]
       : [];
   if (!audList.includes(cfg.audience)) return null;
+  if (refusedAudience && audList.includes(refusedAudience)) return null;
 
   const certsUrl = `${expectedIss}/cdn-cgi/access/certs`;
   const cached = jwksCache.get(certsUrl);
@@ -93,4 +98,12 @@ export async function verifyCloudflareJwtClaims(
     }
   }
   return null;
+}
+
+/** The contractor a login belongs to, if any. */
+export function contractorOf(
+  claims: CloudflareJwtClaims | null, people: readonly ContractorPersonConfig[],
+): ContractorPersonConfig | undefined {
+  const email = typeof claims?.email === "string" ? claims.email.trim().toLowerCase() : "";
+  return email ? people.find((person) => person.email === email) : undefined;
 }

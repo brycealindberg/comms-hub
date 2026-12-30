@@ -78,6 +78,8 @@ export interface ContractorDraftRecord {
   readonly state: ContractorDraftState;
   readonly sentText: string | null;
   readonly outboxDraftId: string | null;
+  /** A send of this draft was reported as sent or uncertain at least once. */
+  readonly mayHaveSent: boolean;
   readonly reason: string | null;
   readonly createdAt: number;
   readonly decidedAt: number | null;
@@ -535,6 +537,7 @@ CREATE TABLE IF NOT EXISTS contractor_drafts (
   state TEXT NOT NULL DEFAULT 'pending',
   sent_text TEXT,
   outbox_draft_id TEXT,
+  may_have_sent INTEGER NOT NULL DEFAULT 0,
   reason TEXT,
   created_at INTEGER NOT NULL,
   decided_at INTEGER,
@@ -543,6 +546,8 @@ CREATE TABLE IF NOT EXISTS contractor_drafts (
 CREATE INDEX IF NOT EXISTS idx_contractor_drafts_state ON contractor_drafts(state, created_at);
 CREATE INDEX IF NOT EXISTS idx_contractor_drafts_thread ON contractor_drafts(thread_id);
 `;
+
+export const CONTRACTOR_DRAFT_NOT_SENT = "Not sent. The contractor's draft is still waiting for approval";
 
 /** Gmail keeps mail that was never sent, or was thrown away, in the same thread as real messages. */
 const VISIBLE_MESSAGE_SQL = `thread_id = ? AND ts >= ? AND NOT EXISTS (
@@ -3177,6 +3182,7 @@ export class SqliteStore {
       state: String(row.state) as ContractorDraftState,
       sentText: text(row.sent_text),
       outboxDraftId: text(row.outbox_draft_id),
+      mayHaveSent: Boolean(row.may_have_sent),
       reason: text(row.reason),
       createdAt: Number(row.created_at),
       decidedAt: row.decided_at === null ? null : Number(row.decided_at),
@@ -3211,20 +3217,43 @@ export class SqliteStore {
     return rows.map((row) => this.mapContractorDraft(row));
   }
 
-  /** WARNING: This one conditional update is what stops two approvals from sending the same draft twice. */
-  claimContractorDraft(id: string, sentText: string, outboxDraftId: string, now: number): boolean {
+  /**
+   * WARNING: This one conditional update is what stops two approvals from sending the same draft twice.
+   * The thread is part of it, so a draft whose conversation was merged meanwhile is not sent either.
+   */
+  claimContractorDraft(id: string, threadId: string, sentText: string, outboxDraftId: string, now: number): boolean {
     return Number(this.db.prepare(`
       UPDATE contractor_drafts SET state = 'approved', sent_text = ?, outbox_draft_id = ?, decided_at = ?
-      WHERE id = ? AND state = 'pending'
-    `).run(sentText, outboxDraftId, now, id).changes) > 0;
+      WHERE id = ? AND thread_id = ? AND state = 'pending'
+    `).run(sentText, outboxDraftId, now, id, threadId).changes) > 0;
   }
 
-  /** A queued send can fail after its approval was answered. Those drafts go back to pending too. */
+  /**
+   * A queued send can fail after its approval was answered. Those drafts go back to pending too, unless that send
+   * was ever reported as sent or uncertain: a later report of a failure is not proof that nobody received it.
+   */
   releaseFailedContractorDrafts(): void {
     this.db.prepare(`
       UPDATE contractor_drafts SET state = 'pending', sent_text = NULL, decided_at = NULL
-      WHERE state = 'approved' AND outbox_draft_id IN (SELECT draft_id FROM outbox WHERE state = 'failed_before_send')
+      WHERE state = 'approved' AND may_have_sent = 0
+        AND outbox_draft_id IN (SELECT draft_id FROM outbox WHERE state = 'failed_before_send')
     `).run();
+  }
+
+  /**
+   * A restart can interrupt an approval before its message left the hub. Nothing was sent, so the draft waits again.
+   * Call it only while no approval is running.
+   */
+  recoverInterruptedContractorDrafts(now: number): void {
+    this.withTransaction(() => {
+      this.db.prepare("UPDATE outbox SET state = 'denied', error = ?, updated_at = ? WHERE state = 'prepared' AND source = 'contractor'")
+        .run(CONTRACTOR_DRAFT_NOT_SENT, now);
+      this.db.prepare(`
+        UPDATE contractor_drafts SET state = 'pending', sent_text = NULL, decided_at = NULL
+        WHERE state = 'approved' AND may_have_sent = 0
+          AND outbox_draft_id IN (SELECT draft_id FROM outbox WHERE state = 'denied')
+      `).run();
+    });
   }
 
   /** Puts a claimed draft back when that send attempt reached nobody. */
@@ -3746,6 +3775,14 @@ export class SqliteStore {
         now,
         draftId,
       );
+    if (patch.state === "sent" || patch.state === "uncertain") {
+      // WARNING: Reports can arrive late and disagree. A contractor's draft that may have gone out is never sent again.
+      this.db.prepare(`
+        UPDATE contractor_drafts SET may_have_sent = 1, state = CASE state WHEN 'pending' THEN 'approved' ELSE state END,
+          sent_text = COALESCE(sent_text, ?), decided_at = COALESCE(decided_at, ?)
+        WHERE outbox_draft_id = ?
+      `).run(existing.text, now, draftId);
+    }
     const updated = this.db
       .prepare("SELECT * FROM outbox WHERE draft_id = ?")
       .get(draftId) as SqlRow | undefined;

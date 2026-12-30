@@ -1243,6 +1243,9 @@ export class DemoCommsHubClient implements CommsHubClientLike {
     draftId: string, req: ApproveContractorDraftRequest, signal?: AbortSignal,
   ): Promise<ApproveContractorDraftResponse> {
     const draft = this.requirePendingContractorDraft(draftId);
+    if (draft.threadId !== req.threadId) {
+      throw new CommsHubApiError(409, "draft_thread_changed", "This draft now belongs to another conversation. Check it again");
+    }
     const prepared = await this.prepareMessage({ threadId: draft.threadId, text: req.text }, signal);
     const { hardBlocked, requiredConfirmations } = prepared.verdict;
     if (hardBlocked || requiredConfirmations.some((kind) => !confirmed(kind, req))) return { draft, prepared };

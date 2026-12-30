@@ -343,6 +343,7 @@ export class CommsHub {
   async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
+    this.store.recoverInterruptedContractorDrafts(this.nowFn());
     for (const [channel, adapter] of this.adapters.entries()) {
       if (adapter.manifest.hostAffinity !== "cloud") continue;
       const chCfg = this.config.channels[channel];

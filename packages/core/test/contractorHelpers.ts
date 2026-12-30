@@ -68,10 +68,12 @@ export async function setup(t: TestContext, opts: {
     config: {
       channels: Object.fromEntries(channels.map((id) => [id, { enabled: true, allowSends: true }])),
       ...opts.config,
-      contractorAccess: { enabled: true, port: 0, cloudflareAccess: { teamDomain: TEAM, audience: AUDIENCE }, people: [] },
     },
   });
-  Object.assign(hub.config.contractorAccess, { people });
+  // Turned on here, because the config refuses it next to the test mode that opens the owner's API.
+  Object.assign(hub.config.contractorAccess, {
+    enabled: true, port: 0, cloudflareAccess: { teamDomain: TEAM, audience: AUDIENCE }, people,
+  });
   const sent: AdapterSendRequest[] = [];
   for (const channel of opts.withoutAdapter ? [] : channels) {
     const adapter: ChannelAdapter = {
