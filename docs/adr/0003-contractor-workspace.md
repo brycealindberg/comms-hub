@@ -33,5 +33,7 @@ The limits of ADR 0002 stay: a second listener with its own route table, exact c
 4. **MCP uses the same login and the same limits.** Cloudflare Access managed OAuth signs the person in and passes the hub the same signed login as the page. The tools are `comms_list_threads`, `comms_read_thread`, `comms_search`, `comms_save_draft`, `comms_list_drafts` and `comms_withdraw_draft`. They call the same functions as the routes above. There is no tool that sends or approves. The owner can turn MCP off for one person.
 
 ## Consequences
-- An earlier version of the hub reads the config list again. After a rollback, access is what the config says.
+- An earlier version of the hub reads the config list again. After a rollback, access is what the config says. It shows a withdrawn draft to the contractor as approved, but it cannot send it.
 - Adding a person needs one step outside the hub: their email must also be allowed in the Cloudflare Access policy.
+- An owner who adds their own email as a contractor can no longer use their Cloudflare login for the hub, also after removing that person again. Their bearer token and Tailscale login still work.
+- Search checks the newest 1,000 matches. An older message with only very common words may not be found.

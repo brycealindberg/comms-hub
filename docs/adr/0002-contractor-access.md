@@ -1,5 +1,7 @@
 # ADR 0002: Contractors Get Their Own Listener, and Can Only Save Drafts
 
+[ADR 0003](0003-contractor-workspace.md) replaces the list in the config (points 1 and 2) and the plain page (point 4). All other limits here still hold.
+
 ## Context
 A contractor sometimes needs to read a few conversations and prepare replies. The owner's API gives full access to every channel, and its Cloudflare Access check accepts any valid login for its audience. New owner routes are added often.
 
@@ -24,7 +26,7 @@ A contractor sometimes needs to read a few conversations and prepare replies. Th
 4. **The page is plain HTML, CSS and JavaScript** next to the listener, because the Docker image has no build step.
 
 ## Consequences
-- Changing who sees what needs a config change and a restart.
+- Who sees what is no longer set in the config. The owner changes it in the hub, and it applies at once, as [ADR 0003](0003-contractor-workspace.md) says.
 - The owner's agents use the owner's login, so the hub cannot tell their approval from the owner's.
 - Phone numbers, emails and other details that people type in a visible message are shown as they are.
 - If an attempt is wrongly reported as failed and the owner approves again, both can go out when the second one has already started before the correction arrives.
