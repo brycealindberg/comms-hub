@@ -17,7 +17,7 @@ if (!root) throw new Error("#root element missing from contractor.html");
 // The demo and its data exist only on the dev server. A build leaves the import out.
 const demo = import.meta.env.DEV && new URLSearchParams(window.location.search).get("demo") === "1";
 const client: ContractorClient = import.meta.env.DEV && demo
-  ? new (await import("./demo")).DemoContractorClient()
+  ? new (await import("./demo")).DemoContractorClient(undefined, new URLSearchParams(window.location.search).get("send") === "1")
   : new HttpContractorClient();
 
 createRoot(root).render(

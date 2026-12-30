@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   truncatePreview,
   type CommsMessage,
@@ -10,14 +11,20 @@ import {
   type ContractorMessageView,
   type ContractorSearchHit,
   type ContractorSearchResponse,
+  type ContractorSendCheck,
   type ContractorThreadsResponse,
   type ContractorThreadView,
+  type SaveContractorDraftRequest,
+  type SendContractorDraftRequest,
+  type SendContractorDraftResponse,
 } from "@comms-hub/contracts";
+import { HubError } from "../errors.ts";
 import { computeTextHash } from "../policy/gate.ts";
 import {
   CONTRACTOR_CHANNELS, type ContractorDraftRecord, type ContractorGrantRecord, type ContractorPersonRecord,
 } from "../store/sqliteStore.ts";
 import { UUID_RE, type CommsHub } from "../supervisor/hub.ts";
+import { approveContractorDraft, SENT_BY_CONTRACTOR } from "./approvals.ts";
 import { mailRecipient } from "./recipient.ts";
 import { fileName, messageBody, messagePreview, safeName, type Names } from "./redact.ts";
 
@@ -28,7 +35,17 @@ const DEFAULT_PAGE_SIZE = 50;
 const MAX_QUERY_CHARS = 200;
 /** Checking a match means formatting the message, so a very common word stops here. */
 const MAX_CHECKED_MATCHES = 1_000;
+const SEND_CHECKS = ["raceOk", "resendOk", "moneyOk", "overrideReason"] as const;
+/** Makes the race check ask, whatever the conversation holds now. */
+const NEVER_THE_HEAD = -1;
+/** The hub's own words can hold an address. */
+const SEND_REFUSALS: Readonly<Record<string, string>> = {
+  draft_thread_changed: "This draft now belongs to another conversation. Open it there and check it again",
+  draft_recipient_changed: "This reply would now go to someone else. Check who it goes to, then send it again",
+};
 const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+const wordsOf = (text: string) => text.toLowerCase().split(/[^\p{L}]+/u);
 
 /** The only errors a contractor sees. Any other error becomes a plain 500. */
 export class Refusal extends Error {
@@ -144,9 +161,13 @@ export function createContractorWorkspace(hub: CommsHub) {
     };
   };
 
-  const replyName = (thread: CommsThread) => {
+  const replyTo = (person: ContractorPersonRecord, thread: CommsThread): ContractorThreadView["replyTo"] => {
+    if (thread.channel !== "gmail") return null;
     const recipient = mailRecipient(store, thread);
-    return recipient && safeName(recipient.name ?? "", "Contact", thread.channel, [recipient.address]);
+    return {
+      name: recipient && safeName(recipient.name ?? "", "Contact", thread.channel, [recipient.address]),
+      address: recipient && person.canSend ? recipient.address : null,
+    };
   };
 
   const threadView = (
@@ -175,30 +196,46 @@ export function createContractorWorkspace(hub: CommsHub) {
       decision: isDecisionVisible ? { action: decision.action, priority: decision.priority } : null,
       unreadCount: store.countUnreadForContractor(person.id, grant),
       waitingDraftCount,
-      replyTo: thread.channel === "gmail" ? { name: replyName(thread) } : null,
+      replyTo: replyTo(person, thread),
     };
   };
 
   const draftView = (draft: ContractorDraftRecord): ContractorDraftView => {
-    const failed = !draft.reported && draft.outboxDraftId !== null &&
-      store.getOutboxByDraftId(draft.outboxDraftId)?.state === "failed_before_send";
+    const attempt = draft.outboxDraftId ? store.getOutboxByDraftId(draft.outboxDraftId) : null;
+    const failed = !draft.reported && attempt?.state === "failed_before_send";
+    const waiting = draft.state === "pending" || (draft.state === "approved" && failed);
+    const sentByMe = draft.state === "approved" && !waiting && attempt?.source === SENT_BY_CONTRACTOR;
     return {
       id: draft.id,
       threadId: draft.threadId,
       text: draft.text,
       state: draft.state === "rejected" ? "not_approved"
         : draft.state === "withdrawn" ? "withdrawn"
-        : draft.state === "pending" || failed ? "waiting"
-        : draft.reported === "sent" ? "sent" : "approved",
+        : waiting ? "waiting"
+        : draft.reported === "sent" ? "sent"
+        : draft.reported === "uncertain" && sentByMe ? "uncertain" : "approved",
       changed: draft.sentText !== null && draft.sentText !== draft.text,
+      sentByMe,
+      failed: waiting && failed,
       reason: draft.state === "rejected" ? draft.reason : null,
       createdAt: draft.createdAt,
     };
   };
 
+  const requireOwnDraft = (person: ContractorPersonRecord, draftId: unknown): ContractorDraftRecord => {
+    const draft = store.getContractorDraft(String(draftId));
+    if (draft?.personId !== person.id || draft.createdAt < (findThread(person, draft.threadId)?.visibleFrom ?? Infinity)) {
+      throw notFound();
+    }
+    return draft;
+  };
+
   return {
     me: (person: ContractorPersonRecord): ContractorMe =>
-      ({ id: person.id, name: person.name, ownerName, mcpUrl: publicUrl && person.mcpEnabled ? `${publicUrl}/mcp` : null }),
+      ({
+        id: person.id, name: person.name, ownerName, canSend: person.canSend,
+        mcpUrl: publicUrl && person.mcpEnabled ? `${publicUrl}/mcp` : null,
+      }),
 
     listThreads(person: ContractorPersonRecord): ContractorThreadsResponse {
       const waiting = store.countWaitingContractorDrafts(person.id);
@@ -240,7 +277,7 @@ export function createContractorWorkspace(hub: CommsHub) {
 
     saveDraft(
       person: ContractorPersonRecord, threadId: unknown,
-      { text, clientRequestId }: { readonly text?: unknown; readonly clientRequestId?: unknown },
+      { text, clientRequestId, lastShownMessageId }: Partial<Record<keyof SaveContractorDraftRequest, unknown>>,
     ): ContractorDraftViewResponse & { readonly created: boolean } {
       if (typeof text !== "string" || !text.trim()) throw new Refusal(400, "invalid_text", "Write a reply first");
       if (text.length > MAX_CONTRACTOR_DRAFT_CHARS) throw draftTooLong();
@@ -254,14 +291,16 @@ export function createContractorWorkspace(hub: CommsHub) {
         throw new Refusal(409, "no_recipient",
           "This email conversation has no email from one other person that a reply could go to");
       }
+      const latestId = latestMessage(allowed)?.id ?? null;
+      const sawLatest = lastShownMessageId === undefined || lastShownMessageId === latestId;
       const saved = store.addContractorDraft({
         personId: person.id,
         personName: person.name,
         threadId: thread.id,
         text,
         textHash: computeTextHash(text),
-        sinceMessageId: latestMessage(allowed)?.id ?? null,
-        threadHead: store.threadHeadSeq(thread.id),
+        sinceMessageId: latestId,
+        threadHead: sawLatest ? store.threadHeadSeq(thread.id) : NEVER_THE_HEAD,
         clientRequestId,
         createdAt: hub.nowFn(),
       }, MAX_WAITING_DRAFTS);
@@ -279,12 +318,47 @@ export function createContractorWorkspace(hub: CommsHub) {
     listDrafts: (person: ContractorPersonRecord): ContractorDraftsResponse =>
       ({ drafts: store.listVisibleContractorDrafts(person.id).map(draftView) }),
 
-    withdrawDraft(person: ContractorPersonRecord, draftId: unknown): ContractorDraftViewResponse {
-      const id = String(draftId);
-      const draft = store.getContractorDraft(id);
-      if (draft?.personId !== person.id || draft.createdAt < (findThread(person, draft.threadId)?.visibleFrom ?? Infinity)) {
-        throw notFound();
+    /**
+     * WARNING: Only the page calls this. A message can carry instructions, so an AI tool that reads messages must never send.
+     * A repeat is safe: a draft that was decided is answered as it is now.
+     */
+    async sendDraft(
+      person: ContractorPersonRecord, draftId: string,
+      { threadId, recipient, confirmed }: Partial<Record<keyof SendContractorDraftRequest, unknown>>,
+    ): Promise<SendContractorDraftResponse> {
+      if (!person.canSend) throw new Refusal(403, "sending_off", `${ownerName} approves your replies before they go out`);
+      const { id, text, state } = requireOwnDraft(person, draftId);
+      const isConfirmed = (check: ContractorSendCheck) => Array.isArray(confirmed) && confirmed.includes(check);
+      const answer = (confirm: readonly ContractorSendCheck[] = [], needsOwner = false) =>
+        ({ draft: draftView(store.getContractorDraft(id)!), confirm, needsOwner });
+      const inText = new Set(wordsOf(text));
+      const isNamed = wordsOf(person.name).some((word) => word.length > 1 && inText.has(word));
+      if (state === "pending" && isNamed && !isConfirmed("ownName")) return answer(["ownName"]);
+      try {
+        const { prepared } = await approveContractorDraft(hub, id, {
+          threadId, text, recipient, clientRequestId: randomUUID(),
+          confirmations: {
+            raceOk: isConfirmed("raceOk"), resendOk: isConfirmed("resendOk"), moneyOk: isConfirmed("moneyOk"),
+            ...(isConfirmed("overrideReason") && { overrideReason: `Confirmed by ${person.name}` }),
+          },
+        }, SENT_BY_CONTRACTOR);
+        if (!prepared) return answer();
+        const { hardBlocked, requiredConfirmations } = prepared.verdict;
+        const confirm = SEND_CHECKS.filter((check) => requiredConfirmations.includes(check));
+        const needsOwner = hardBlocked || confirm.length < requiredConfirmations.length;
+        return answer(needsOwner ? [] : confirm, needsOwner);
+      } catch (err) {
+        if (!(err instanceof HubError)) throw err;
+        if (err.code === "draft_already_decided") return answer();
+        if (store.getContractorDraft(id)?.state !== "pending") throw err;
+        const refusal = SEND_REFUSALS[err.code];
+        if (!refusal) console.error("comms-hub: a contractor's reply was not sent:", err);
+        throw new Refusal(409, refusal ? err.code : "not_sent", refusal ?? "It was not sent. Try again in a moment");
       }
+    },
+
+    withdrawDraft(person: ContractorPersonRecord, draftId: unknown): ContractorDraftViewResponse {
+      const { id } = requireOwnDraft(person, draftId);
       if (!store.withdrawContractorDraft(id, person.id, hub.nowFn())) {
         throw new Refusal(409, "draft_already_decided", "Only a draft that still waits for approval can be withdrawn");
       }

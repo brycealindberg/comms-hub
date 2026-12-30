@@ -79,7 +79,7 @@ test("an email conversation can be shared, and everything a contractor can do wo
 
   const [thread] = (await get("/api/threads")).body.threads;
   assert.deepEqual([thread.id, thread.channel, thread.title, thread.lastMessagePreview, thread.unreadCount, thread.replyTo],
-    [threadId, "gmail", "Launch plan", "Is the plan ready?", 1, { name: "Ana Lopez" }]);
+    [threadId, "gmail", "Launch plan", "Is the plan ready?", 1, { name: "Ana Lopez", address: null }]);
   assert.deepEqual((await callTool("comms_list_threads")).value.threads[0], thread);
   const read = (await get(`/api/threads/${threadId}/messages`)).body.messages;
   assert.deepEqual(read.map((message: Json) => message.text), ["The oldest words", "Is the plan ready?"]);
@@ -146,7 +146,7 @@ test("an email that is a draft, in the trash or spam never shows, and one that b
     const seen = () => everythingSeen(context, threadId, ["hidden", "words", "mallory"]);
     assert.doesNotMatch(await seen(), /hidden|mallory/i, label);
     const [thread] = (await get("/api/threads")).body.threads;
-    assert.deepEqual([thread.unreadCount, thread.replyTo], [1, { name: "Ana Lopez" }], label);
+    assert.deepEqual([thread.unreadCount, thread.replyTo], [1, { name: "Ana Lopez", address: null }], label);
     assert.equal((await raw("GET", `/api/attachments/${hidden.messageId}.0`, SAM)).status, 404, label);
     assert.equal((await get(`/api/threads/${threadId}/messages?before=${hidden.messageId}`)).body.messages.length, 0, label);
     assert.ok((await get(`/api/threads/${threadId}/messages`)).body.messages.every((message: Json) => message.quote === null), label);
@@ -216,7 +216,7 @@ test("sharing reads the email again first, so what was deleted or trashed before
   }));
   await client.updateContractorGrants("sam", { set });
   assert.deepEqual((await get(`/api/threads/${threadId}/messages`)).body.messages.map((message: Json) => message.text), ["Still here"]);
-  assert.deepEqual((await get("/api/threads")).body.threads[0].replyTo, { name: "Ana Lopez" });
+  assert.deepEqual((await get("/api/threads")).body.threads[0].replyTo, { name: "Ana Lopez", address: null });
 });
 
 test("sharing takes over what Gmail has: what is gone there goes, and a new email counts for the reply", async (t) => {
@@ -238,7 +238,7 @@ test("sharing takes over what Gmail has: what is gone there goes, and a new emai
   assert.doesNotMatch(JSON.stringify(messages), /Removed words|removed\.pdf/);
   assert.equal((await raw("GET", `/api/attachments/${gone.messageId}.0`, SAM)).status, 404);
   assert.deepEqual((await get("/api/search?q=removed")).body.hits, []);
-  assert.deepEqual((await get("/api/threads")).body.threads[0].replyTo, { name: "Ben Ortiz" });
+  assert.deepEqual((await get("/api/threads")).body.threads[0].replyTo, { name: "Ben Ortiz", address: null });
   await saveDraft(threadId, { text: "Hi", clientRequestId: randomUUID() });
   assert.equal((await client.listContractorDrafts()).drafts[0]!.recipient!.address, "ben@example.test");
   assert.equal(stored(hub, elsewhere).some(({ deleted }) => deleted), false);
@@ -530,7 +530,7 @@ test("a reply needs one visible email from someone else, and exactly one address
     const tool = await callTool("comms_save_draft", { threadId, text: "Hi", clientRequestId: randomUUID() });
     assert.deepEqual([tool.isError, tool.value.code], [true, "no_recipient"], why);
     assert.deepEqual(hub.store.listContractorDrafts(), [], why);
-    assert.deepEqual((await get("/api/threads")).body.threads[0].replyTo, { name: null }, why);
+    assert.deepEqual((await get("/api/threads")).body.threads[0].replyTo, { name: null, address: null }, why);
   }
 });
 

@@ -191,11 +191,11 @@ export function keepIfSame<T>(old: T, next: T): T {
   return JSON.stringify(old) === JSON.stringify(next) ? old : next;
 }
 
-const REFUSED_SHOWN_MS = 7 * 24 * 60 * 60 * 1000;
+const OUTCOME_SHOWN_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
  * The drafts that belong at the end of a conversation, oldest first. A sent one is a message by then. A draft that was
- * not approved stays until the next draft, for a week at most.
+ * not approved stays until the next draft. That one, and one that may not have gone out, stay for a week at most.
  */
 export function draftsInConversation(
   drafts: readonly ContractorDraftView[],
@@ -207,5 +207,6 @@ export function draftsInConversation(
     .sort((a, b) => a.createdAt - b.createdAt);
   return own.filter((draft, i) =>
     draft.state === "waiting" || draft.state === "approved" ||
-    (draft.state === "not_approved" && i === own.length - 1 && now - draft.createdAt < REFUSED_SHOWN_MS));
+    (now - draft.createdAt < OUTCOME_SHOWN_MS &&
+      (draft.state === "uncertain" || (draft.state === "not_approved" && i === own.length - 1))));
 }

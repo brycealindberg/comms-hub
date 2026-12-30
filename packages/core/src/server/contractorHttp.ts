@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { extname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { ContractorMeResponse } from "@comms-hub/contracts";
 import { createContractorWorkspace, draftTooLong, notFound, Refusal } from "../contractor/workspace.ts";
 import { CONTRACTOR_CHANNELS, type ContractorPersonRecord } from "../store/sqliteStore.ts";
 import type { CommsHub } from "../supervisor/hub.ts";
@@ -106,6 +108,8 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
   const { store } = hub;
   const workspace = createContractorWorkspace(hub);
   const page = loadPage(opts.pageDir ?? PAGE_DIR);
+  // The start page names every script by a hash of its content, so it changes with each build.
+  const pageVersion = createHash("sha256").update(page.get("/")?.bytes ?? "").digest("hex").slice(0, 12);
 
   const signedInPerson = async (req: IncomingMessage): Promise<ContractorPersonRecord | null> => {
     const jwt = getHeader(req, "cf-access-jwt-assertion");
@@ -174,7 +178,9 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
       res.writeHead(503, { "content-type": "text/plain; charset=utf-8" }).end("This page is not available yet.");
       return;
     }
-    if (route === "GET /api/me") return sendJson(res, 200, workspace.me(person));
+    if (route === "GET /api/me") {
+      return sendJson(res, 200, { ...workspace.me(person), pageVersion } satisfies ContractorMeResponse);
+    }
     if (route === "GET /api/threads") return sendJson(res, 200, workspace.listThreads(person));
     if (route === "GET /api/drafts") return sendJson(res, 200, workspace.listDrafts(person));
     if (route === "GET /api/search") return sendJson(res, 200, workspace.search(person, query));
@@ -206,6 +212,13 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
       const body = await readJson(req);
       const { draft, created } = workspace.saveDraft(await signedInStill(req, person), newDraft[1]!, body);
       return sendJson(res, created ? 201 : 200, { draft });
+    }
+
+    const sentDraft = /^POST \/api\/drafts\/([\w-]+)\/send$/.exec(route);
+    if (sentDraft) {
+      requireSameOrigin(req);
+      const body = await readJson(req);
+      return sendJson(res, 200, await workspace.sendDraft(await signedInStill(req, person), sentDraft[1]!, body));
     }
 
     const savedDraft = /^DELETE \/api\/drafts\/([\w-]+)$/.exec(route);

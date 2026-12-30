@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import type { ClientRoute, CommsThread, ContractorDraftView } from "@comms-hub/contracts";
+import type { ClientRoute, CommsThread, ContractorDraftView, ContractorSendCheck } from "@comms-hub/contracts";
 import {
   BriefcaseIcon,
   InboxIcon,
@@ -32,12 +32,13 @@ import { useTheme } from "@/hooks/use-theme";
 import { cn } from "@/lib/utils";
 
 import { draftsInConversation, firstView, toChannelHealth, toHeaderThread, toMessage, toThread } from "./adapt";
-import type { ContractorClient } from "./client";
+import { ContractorApiError, toError, type ContractorClient } from "./client";
 import { ConnectView } from "./ConnectView";
 import { DraftComposer } from "./DraftComposer";
 import { DraftsView } from "./DraftsView";
 import { createSearchHook, useConnection, useConversation, useInbox, type Track } from "./hooks";
 import { PendingDrafts } from "./PendingDrafts";
+import { SendDialog, type SendStop } from "./SendDialog";
 import { restoreText, unsentKey } from "./unsent";
 
 type View = "needs-reply" | "all" | "clients" | "drafts" | "connect";
@@ -123,7 +124,9 @@ function Workspace({
   track: Track;
   connection: ReturnType<typeof useConnection>["state"];
 }) {
-  const { me, lists, drafts, error, refresh, putDraft, markRead } = useInbox(client, track);
+  // A reload during a send, or with its question open, would hide what became of the reply.
+  const sending = useRef(false);
+  const { me, lists, drafts, error, refresh, putDraft, markRead } = useInbox(client, track, sending);
   const { theme, toggle: toggleTheme } = useTheme();
   const [useHits] = useState(() => createSearchHook(client, track));
 
@@ -138,6 +141,12 @@ function Workspace({
   const [searchOpen, setSearchOpen] = useState(false);
   const [highlightMessageId, setHighlightMessageId] = useState<string | null>(null);
   const [focusThreadId, setFocusThreadId] = useState<string | null>(null);
+
+  const [sendStop, setSendStop] = useState<SendStop | null>(null);
+  const showStop = useCallback((stop: SendStop | null) => {
+    sending.current = stop !== null;
+    setSendStop(stop);
+  }, []);
 
   const ownerName = me?.ownerName ?? NO_ACCOUNT_NAME;
   const personId = me?.id;
@@ -173,7 +182,7 @@ function Workspace({
     (selectedClientId ? null : threads[0]) ??
     null;
   const threadId = selectedThread?.id ?? null;
-  const replyTo = lists?.threads.find((thread) => thread.id === threadId)?.replyTo ?? null;
+  const replyToOf = useCallback((id: string) => lists?.threads.find((thread) => thread.id === id)?.replyTo ?? null, [lists]);
   if (lists && threadId !== selectedThreadId) {
     // The choice is kept, so a new order after the next poll cannot open another conversation.
     setSelectedThreadId(threadId);
@@ -253,8 +262,9 @@ function Workspace({
   );
 
   const saveDraft = useCallback(
-    (id: string, request: { text: string; clientRequestId: string }) => track(client.saveDraft(id, request)),
-    [client, track],
+    (id: string, request: { text: string; clientRequestId: string }) =>
+      track(client.saveDraft(id, { ...request, lastShownMessageId: lastShownId ?? null })),
+    [client, track, lastShownId],
   );
   const withdrawDraft = useCallback(
     async (draft: ContractorDraftView) => {
@@ -278,6 +288,36 @@ function Workspace({
     [withdrawDraft, openThread, personId],
   );
 
+  const { refresh: refreshConversation } = conversation;
+  const sendDraft = useCallback(
+    async (
+      draft: ContractorDraftView,
+      recipient = replyToOf(draft.threadId)?.address ?? undefined,
+      confirmed: readonly ContractorSendCheck[] = [],
+    ) => {
+      sending.current = true;
+      try {
+        const answer = await track(client.sendDraft(draft.id, { threadId: draft.threadId, recipient, confirmed }));
+        putDraft(answer.draft);
+        refreshConversation();
+        showStop(
+          answer.needsOwner ? { kind: "owner" }
+            : answer.confirm.length > 0 ? { kind: "confirm", draft, recipient, checks: answer.confirm, confirmed }
+            : answer.draft.failed ? { kind: "error", message: "The channel did not take it." } : null,
+        );
+        return answer.draft;
+      } catch (err) {
+        // The card is the only place that shows what became of it, and it needs the new state.
+        putDraft(draft);
+        showStop(err instanceof ContractorApiError && err.kind === "offline"
+          ? { kind: "no-answer" } : { kind: "error", message: toError(err).message });
+        return null;
+      }
+    },
+    [client, track, putDraft, refreshConversation, replyToOf, showStop],
+  );
+  const onSend = me?.canSend ? sendDraft : null;
+
   const pendingDrafts = useMemo(
     () => (threadId ? draftsInConversation(drafts, threadId, Date.now()) : []),
     [drafts, threadId],
@@ -285,9 +325,16 @@ function Workspace({
   const afterMessages = useMemo(
     () =>
       pendingDrafts.length > 0 && conversation.page ? (
-        <PendingDrafts drafts={pendingDrafts} ownerName={ownerName} onEdit={editDraft} onWithdraw={withdrawDraft} />
+        <PendingDrafts
+          drafts={pendingDrafts}
+          ownerName={ownerName}
+          onEdit={editDraft}
+          onWithdraw={withdrawDraft}
+          onSend={onSend}
+          replyToOf={replyToOf}
+        />
       ) : null,
-    [pendingDrafts, conversation.page, ownerName, editDraft, withdrawDraft],
+    [pendingDrafts, conversation.page, ownerName, editDraft, withdrawDraft, onSend, replyToOf],
   );
 
   const quickActions = useMemo(
@@ -414,6 +461,8 @@ function Workspace({
             onOpenThread={openThread}
             onEdit={editDraft}
             onWithdraw={withdrawDraft}
+            onSend={onSend}
+            replyToOf={replyToOf}
           />
         ) : activeView === "connect" ? (
           <ConnectView me={me} />
@@ -483,11 +532,12 @@ function Workspace({
                       threadId={threadId}
                       textKey={unsentKey(personId, threadId)}
                       ownerName={ownerName}
-                      replyTo={replyTo}
+                      replyTo={replyToOf(threadId)}
                       focus={focusThreadId === threadId}
                       onFocused={clearFocus}
                       onSave={saveDraft}
                       onSaved={putDraft}
+                      onSend={onSend}
                     />
                   )
                 }
@@ -515,6 +565,12 @@ function Workspace({
         onSelectThread={openThread}
         quickActions={quickActions}
         useHits={useHits}
+      />
+      <SendDialog
+        stop={sendStop}
+        ownerName={ownerName}
+        onClose={() => showStop(null)}
+        onConfirm={({ draft, recipient, checks, confirmed }) => sendDraft(draft, recipient, [...confirmed, ...checks])}
       />
     </div>
   );
