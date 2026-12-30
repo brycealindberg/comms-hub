@@ -13,6 +13,8 @@ import type {
   SearchHit,
 } from "@comms-hub/contracts";
 
+import { formatChannelLabel } from "../components/comms/channelMeta.ts";
+
 /* The shared components take the owner's types. These functions fill them from what a contractor's API returns. */
 
 const NO_CAPABILITIES: AdapterCapabilities = {
@@ -32,6 +34,7 @@ const NO_CAPABILITIES: AdapterCapabilities = {
 export function toChannelHealth({ channel, status }: ContractorThreadsResponse["channels"][number]): AdapterHealth {
   return {
     channel,
+    displayName: formatChannelLabel(channel),
     status,
     hostAffinity: "cloud",
     allowSends: false,

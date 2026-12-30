@@ -138,6 +138,8 @@ export function useInbox(client: ContractorClient, track: Track) {
 interface ConversationProblem {
   readonly threadId: string;
   readonly error: Error;
+  /** Someone asked for more messages, so the answer is shown whatever it is. */
+  readonly asked: boolean;
 }
 
 export function useConversation(client: ContractorClient, track: Track, threadId: string | null) {
@@ -161,7 +163,7 @@ export function useConversation(client: ContractorClient, track: Track, threadId
         });
         setProblem(null);
       } catch (error) {
-        if (request === latest.current) setProblem({ threadId, error: toError(error) });
+        if (request === latest.current) setProblem({ threadId, error: toError(error), asked: false });
       } finally {
         if (request === latest.current) busy.current = false;
       }
@@ -184,20 +186,21 @@ export function useConversation(client: ContractorClient, track: Track, threadId
       });
       setProblem(null);
     } catch (error) {
-      setProblem({ threadId, error: toError(error) });
+      setProblem({ threadId, error: toError(error), asked: true });
     } finally {
       setLoadingMore(false);
     }
   }, [client, track, threadId, more]);
 
   const refresh = useCallback(() => void load(false), [load]);
-  const error = problem?.threadId === threadId ? problem.error : null;
+  const shown = problem?.threadId === threadId ? problem : null;
+  // The status pill already shows a lost connection, so messages that are on the screen need no second notice.
+  const hidden = page && !shown?.asked && shown?.error instanceof ContractorApiError && shown.error.kind === "offline";
   return {
     page,
-    loading: !page && !error,
+    loading: !page && !shown,
     loadingMore,
-    // The status pill already shows a lost connection, so messages that are on the screen need no second notice.
-    error: page && !loadingMore && error instanceof ContractorApiError && error.kind === "offline" ? null : error,
+    error: hidden ? null : shown?.error ?? null,
     loadMore,
     refresh,
   };
