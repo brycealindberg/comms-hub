@@ -142,9 +142,12 @@ export async function approveContractorDraft(
     ...(answered && { replyToId: answered.messageId, replyMode: "reply" as const }),
   }, id, answered?.address);
   if (prepared.verdict.hardBlocked) return { draft: toPublic(hub, draft), prepared };
-  // In report mode the policy sends without asking. A message the contractor had not seen needs a yes there too.
-  const isRaceConfirmed = (confirmations as GateApprovals | undefined)?.raceOk === true;
-  if (prepared.verdict.requiredConfirmations.includes("raceOk") && !isRaceConfirmed) {
+  // In report mode the policy sends without asking. A message the contractor had not seen needs a yes there too, and so does
+  // everything in a reply that the owner did not read.
+  const given = confirmations as GateApprovals | undefined;
+  const mustAsk = prepared.verdict.requiredConfirmations.some((check) =>
+    (check === "raceOk" || source === SENT_BY_CONTRACTOR) && !given?.[check]);
+  if (mustAsk) {
     retirePrepared(hub, prepared.draftId);
     return { draft: toPublic(hub, draft), prepared };
   }

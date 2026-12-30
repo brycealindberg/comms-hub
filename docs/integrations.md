@@ -159,7 +159,7 @@ A contractor can withdraw a draft until you approve or reject it, and can have a
 
 Turn on **Send without approval** for a person under **People & access**, or set `canSend` with `PATCH /api/contractors/{personId}`. Their page then has a **Send** button, and a reply goes out at once, as you, in every conversation you share with them. Drafts that already wait are not sent by this.
 
-Every normal send check still runs. The person can confirm a newer message, a repeated text, a price or the writing style. They are also asked when their own first name is in the text. Anything else, such as do-not-contact or a VIP hold, waits for you under **Drafts to approve**. For email they see the one address that the reply goes to.
+Every normal send check still runs. The person can confirm a newer message, a repeated text, a price or the writing style. They are also asked when their own name is in the text. Anything else, such as do-not-contact or a VIP hold, waits for you under **Drafts to approve**. For email they see the one address that the reply goes to.
 
 You find what they sent under **Sent without approval** on their page in **People & access**, and in the conversation. Their AI app can still only save drafts. See [ADR 0004](adr/0004-contractor-direct-send.md).
 

@@ -243,6 +243,8 @@ export interface ContractorDraftsResponse {
 export interface SaveContractorDraftRequest {
   readonly text: string;
   readonly clientRequestId: string;
+  /** The newest message on the screen, or null when there was none. A newer one makes the race check ask. */
+  readonly lastShownMessageId?: string | null;
 }
 
 export interface ContractorDraftViewResponse {

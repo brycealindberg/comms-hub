@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 
 import { ContractorApiError, toError } from "./client";
-import { GoesOnlyTo } from "./draftState";
+import { draftStateLabel, GoesOnlyTo } from "./draftState";
 import { beginSave, endSave, failSave, getUnsent, setUnsent, subscribeUnsent } from "./unsent";
 
 /** Give it the conversation's id as `key`. */
@@ -33,8 +33,9 @@ export function DraftComposer({
   onFocused: () => void;
   onSave: (threadId: string, request: { text: string; clientRequestId: string }) => Promise<ContractorDraftView>;
   onSaved: (draft: ContractorDraftView) => void;
-  /** Sends the saved draft and says whether it went out. Null for someone whose drafts wait for the owner. */
-  onSend: ((draft: ContractorDraftView) => Promise<boolean>) | null;
+  /** Sends the saved draft and returns it as it is then, or null without an answer. Null for someone whose drafts wait for
+   * the owner. */
+  onSend: ((draft: ContractorDraftView) => Promise<ContractorDraftView | null>) | null;
 }) {
   const { text, saving = false, error } = useSyncExternalStore(
     subscribeUnsent,
@@ -76,7 +77,8 @@ export function DraftComposer({
     try {
       const draft = await onSave(threadId, request);
       if (onSend) {
-        setSavedNote(await onSend(draft) ? "Sent." : "");
+        const after = await onSend(draft);
+        setSavedNote(after ? `${draftStateLabel(after, true)}.` : "");
       } else {
         setSavedNote(`Saved. ${ownerName} reviews it before it goes out.`);
         onSaved(draft);

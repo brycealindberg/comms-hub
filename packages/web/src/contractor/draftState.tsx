@@ -19,14 +19,12 @@ const STATES: Readonly<
   withdrawn: { label: "Withdrawn", variant: "secondary" },
 };
 
+export const draftStateLabel = (draft: ContractorDraftView, canSend: boolean): string =>
+  draft.state === "waiting" && canSend ? "Not sent yet"
+    : draft.state === "approved" && draft.sentByMe ? "On its way" : STATES[draft.state].label;
+
 export function DraftStateBadge({ draft, canSend }: { draft: ContractorDraftView; canSend: boolean }) {
-  const { label, variant } = STATES[draft.state];
-  return (
-    <Badge variant={variant}>
-      {draft.state === "waiting" && canSend ? "Not sent yet"
-        : draft.state === "approved" && draft.sentByMe ? "On its way" : label}
-    </Badge>
-  );
+  return <Badge variant={STATES[draft.state].variant}>{draftStateLabel(draft, canSend)}</Badge>;
 }
 
 export function GoesOnlyTo({ replyTo }: { replyTo: NonNullable<ContractorThreadView["replyTo"]> }) {

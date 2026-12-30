@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type {
   ChannelId,
   ContractorDraftView,
@@ -78,7 +78,8 @@ interface InboxState {
   readonly error: Error | null;
 }
 
-export function useInbox(client: ContractorClient, track: Track) {
+/** While `keepOpen` is true, a newer page waits. */
+export function useInbox(client: ContractorClient, track: Track, keepOpen: RefObject<boolean>) {
   const [state, setState] = useState<InboxState>({ me: null, lists: null, drafts: [], error: null });
   const latest = useRef(0);
   const busy = useRef(false);
@@ -97,7 +98,7 @@ export function useInbox(client: ContractorClient, track: Track) {
         personId.current ??= me.id;
         pageVersion.current ??= version;
         // Someone else signed in, in another tab, so nothing that is open here is theirs. Or the hub has a newer page.
-        if (personId.current !== me.id || (pageVersion.current !== version && !isTyping())) {
+        if (personId.current !== me.id || (pageVersion.current !== version && !isTyping() && !keepOpen.current)) {
           window.location.reload();
           return;
         }
@@ -115,7 +116,7 @@ export function useInbox(client: ContractorClient, track: Track) {
       busy.current = false;
       setState(update);
     },
-    [client, track],
+    [client, track, keepOpen],
   );
   usePolling(load, LISTS_POLL_MS);
 

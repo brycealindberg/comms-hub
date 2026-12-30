@@ -16,6 +16,8 @@ export type SendStop =
       readonly confirmed: readonly ContractorSendCheck[];
     }
   | { readonly kind: "owner" }
+  /** It can have gone out. */
+  | { readonly kind: "no-answer" }
   | { readonly kind: "error"; readonly message: string };
 
 const checkText = (check: ContractorSendCheck, ownerName: string): string => ({
@@ -54,12 +56,15 @@ export function SendDialog({
         <DialogHeader>
           <DialogTitle>
             {shown?.kind === "confirm" ? "Check this before it goes out"
-              : shown?.kind === "owner" ? `${ownerName} has to send this one` : "It did not go through"}
+              : shown?.kind === "owner" ? `${ownerName} has to send this one`
+              : shown?.kind === "no-answer" ? "It may have gone out" : "It did not go out"}
           </DialogTitle>
           <DialogDescription className="break-words">
             {shown?.kind === "confirm" ? "It has not been sent yet."
               : shown?.kind === "owner" ? `One of the send checks needs ${ownerName}. Your reply is saved and waits for them.`
-              : `${shown?.message} Your reply is kept under Drafts.`}
+              : shown?.kind === "no-answer"
+                ? "The hub did not answer. Look at this reply under Drafts before you write it again."
+              : shown?.message}
           </DialogDescription>
         </DialogHeader>
         {shown?.kind === "confirm" && (

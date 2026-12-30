@@ -32,7 +32,7 @@ import { useTheme } from "@/hooks/use-theme";
 import { cn } from "@/lib/utils";
 
 import { draftsInConversation, firstView, toChannelHealth, toHeaderThread, toMessage, toThread } from "./adapt";
-import { toError, type ContractorClient } from "./client";
+import { ContractorApiError, toError, type ContractorClient } from "./client";
 import { ConnectView } from "./ConnectView";
 import { DraftComposer } from "./DraftComposer";
 import { DraftsView } from "./DraftsView";
@@ -124,7 +124,9 @@ function Workspace({
   track: Track;
   connection: ReturnType<typeof useConnection>["state"];
 }) {
-  const { me, lists, drafts, error, refresh, putDraft, markRead } = useInbox(client, track);
+  // A reload during a send, or with its question open, would hide what became of the reply.
+  const sending = useRef(false);
+  const { me, lists, drafts, error, refresh, putDraft, markRead } = useInbox(client, track, sending);
   const { theme, toggle: toggleTheme } = useTheme();
   const [useHits] = useState(() => createSearchHook(client, track));
 
@@ -141,6 +143,10 @@ function Workspace({
   const [focusThreadId, setFocusThreadId] = useState<string | null>(null);
 
   const [sendStop, setSendStop] = useState<SendStop | null>(null);
+  const showStop = useCallback((stop: SendStop | null) => {
+    sending.current = stop !== null;
+    setSendStop(stop);
+  }, []);
 
   const ownerName = me?.ownerName ?? NO_ACCOUNT_NAME;
   const personId = me?.id;
@@ -256,8 +262,9 @@ function Workspace({
   );
 
   const saveDraft = useCallback(
-    (id: string, request: { text: string; clientRequestId: string }) => track(client.saveDraft(id, request)),
-    [client, track],
+    (id: string, request: { text: string; clientRequestId: string }) =>
+      track(client.saveDraft(id, { ...request, lastShownMessageId: lastShownId ?? null })),
+    [client, track, lastShownId],
   );
   const withdrawDraft = useCallback(
     async (draft: ContractorDraftView) => {
@@ -288,23 +295,26 @@ function Workspace({
       recipient = replyToOf(draft.threadId)?.address ?? undefined,
       confirmed: readonly ContractorSendCheck[] = [],
     ) => {
+      sending.current = true;
       try {
         const answer = await track(client.sendDraft(draft.id, { threadId: draft.threadId, recipient, confirmed }));
         putDraft(answer.draft);
         refreshConversation();
-        setSendStop(
+        showStop(
           answer.needsOwner ? { kind: "owner" }
-            : answer.confirm.length > 0 ? { kind: "confirm", draft, recipient, checks: answer.confirm, confirmed } : null,
+            : answer.confirm.length > 0 ? { kind: "confirm", draft, recipient, checks: answer.confirm, confirmed }
+            : answer.draft.failed ? { kind: "error", message: "The channel did not take it." } : null,
         );
-        return answer.draft.state !== "waiting";
+        return answer.draft;
       } catch (err) {
-        // Without an answer it can have gone out, so the card needs the new state.
-        refresh();
-        setSendStop({ kind: "error", message: toError(err).message });
-        return false;
+        // The card is the only place that shows what became of it, and it needs the new state.
+        putDraft(draft);
+        showStop(err instanceof ContractorApiError && err.kind === "offline"
+          ? { kind: "no-answer" } : { kind: "error", message: toError(err).message });
+        return null;
       }
     },
-    [client, track, putDraft, refresh, refreshConversation, replyToOf],
+    [client, track, putDraft, refreshConversation, replyToOf, showStop],
   );
   const onSend = me?.canSend ? sendDraft : null;
 
@@ -559,7 +569,7 @@ function Workspace({
       <SendDialog
         stop={sendStop}
         ownerName={ownerName}
-        onClose={() => setSendStop(null)}
+        onClose={() => showStop(null)}
         onConfirm={({ draft, recipient, checks, confirmed }) => sendDraft(draft, recipient, [...confirmed, ...checks])}
       />
     </div>

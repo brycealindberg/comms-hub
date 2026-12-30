@@ -14,6 +14,7 @@ import {
   type ContractorSendCheck,
   type ContractorThreadsResponse,
   type ContractorThreadView,
+  type SaveContractorDraftRequest,
   type SendContractorDraftRequest,
   type SendContractorDraftResponse,
 } from "@comms-hub/contracts";
@@ -35,12 +36,16 @@ const MAX_QUERY_CHARS = 200;
 /** Checking a match means formatting the message, so a very common word stops here. */
 const MAX_CHECKED_MATCHES = 1_000;
 const SEND_CHECKS = ["raceOk", "resendOk", "moneyOk", "overrideReason"] as const;
+/** Makes the race check ask, whatever the conversation holds now. */
+const NEVER_THE_HEAD = -1;
 /** The hub's own words can hold an address. */
 const SEND_REFUSALS: Readonly<Record<string, string>> = {
   draft_thread_changed: "This draft now belongs to another conversation. Open it there and check it again",
   draft_recipient_changed: "This reply would now go to someone else. Check who it goes to, then send it again",
 };
 const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+const wordsOf = (text: string) => text.toLowerCase().split(/[^\p{L}]+/u);
 
 /** The only errors a contractor sees. Any other error becomes a plain 500. */
 export class Refusal extends Error {
@@ -272,7 +277,7 @@ export function createContractorWorkspace(hub: CommsHub) {
 
     saveDraft(
       person: ContractorPersonRecord, threadId: unknown,
-      { text, clientRequestId }: { readonly text?: unknown; readonly clientRequestId?: unknown },
+      { text, clientRequestId, lastShownMessageId }: Partial<Record<keyof SaveContractorDraftRequest, unknown>>,
     ): ContractorDraftViewResponse & { readonly created: boolean } {
       if (typeof text !== "string" || !text.trim()) throw new Refusal(400, "invalid_text", "Write a reply first");
       if (text.length > MAX_CONTRACTOR_DRAFT_CHARS) throw draftTooLong();
@@ -286,14 +291,16 @@ export function createContractorWorkspace(hub: CommsHub) {
         throw new Refusal(409, "no_recipient",
           "This email conversation has no email from one other person that a reply could go to");
       }
+      const latestId = latestMessage(allowed)?.id ?? null;
+      const sawLatest = lastShownMessageId === undefined || lastShownMessageId === latestId;
       const saved = store.addContractorDraft({
         personId: person.id,
         personName: person.name,
         threadId: thread.id,
         text,
         textHash: computeTextHash(text),
-        sinceMessageId: latestMessage(allowed)?.id ?? null,
-        threadHead: store.threadHeadSeq(thread.id),
+        sinceMessageId: latestId,
+        threadHead: sawLatest ? store.threadHeadSeq(thread.id) : NEVER_THE_HEAD,
         clientRequestId,
         createdAt: hub.nowFn(),
       }, MAX_WAITING_DRAFTS);
@@ -320,12 +327,13 @@ export function createContractorWorkspace(hub: CommsHub) {
       { threadId, recipient, confirmed }: Partial<Record<keyof SendContractorDraftRequest, unknown>>,
     ): Promise<SendContractorDraftResponse> {
       if (!person.canSend) throw new Refusal(403, "sending_off", `${ownerName} approves your replies before they go out`);
-      const { id, text } = requireOwnDraft(person, draftId);
+      const { id, text, state } = requireOwnDraft(person, draftId);
       const isConfirmed = (check: ContractorSendCheck) => Array.isArray(confirmed) && confirmed.includes(check);
       const answer = (confirm: readonly ContractorSendCheck[] = [], needsOwner = false) =>
         ({ draft: draftView(store.getContractorDraft(id)!), confirm, needsOwner });
-      const firstName = person.name.split(" ")[0]!.toLowerCase();
-      if (text.toLowerCase().split(/[^\p{L}]+/u).includes(firstName) && !isConfirmed("ownName")) return answer(["ownName"]);
+      const inText = new Set(wordsOf(text));
+      const isNamed = wordsOf(person.name).some((word) => word.length > 1 && inText.has(word));
+      if (state === "pending" && isNamed && !isConfirmed("ownName")) return answer(["ownName"]);
       try {
         const { prepared } = await approveContractorDraft(hub, id, {
           threadId, text, recipient, clientRequestId: randomUUID(),
