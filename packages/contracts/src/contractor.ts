@@ -19,10 +19,12 @@ export interface ContractorPerson {
   readonly email: string;
   /** While this is false the hub refuses every request from this person. */
   readonly enabled: boolean;
-  /** Lets the person connect their own AI tools over MCP. They read what the page shows, and only save drafts. */
+  /** Lets the person connect their own AI tools over MCP. They read what the page shows and save drafts. */
   readonly mcpEnabled: boolean;
   /** Lets the person send their replies from the page without the owner's approval. */
   readonly canSend: boolean;
+  /** Lets the person's AI tools send too. Only true while `mcpEnabled` and `canSend` are. */
+  readonly aiCanSend: boolean;
   readonly createdAt: number;
   readonly lastSeenAt: number | null;
   readonly grants: readonly ContractorGrant[];
@@ -55,6 +57,8 @@ export type ContractorChangeKind =
   | "mcp_off"
   | "send_on"
   | "send_off"
+  | "ai_send_on"
+  | "ai_send_off"
   | "thread_added"
   | "thread_removed"
   | "thread_date_changed";
@@ -94,7 +98,9 @@ export interface UpdateContractorRequest {
   readonly email?: string;
   readonly enabled?: boolean;
   readonly mcpEnabled?: boolean;
+  /** Turning this or `mcpEnabled` off also turns `aiCanSend` off. */
   readonly canSend?: boolean;
+  readonly aiCanSend?: boolean;
 }
 
 export interface ContractorGrantChange {
@@ -141,6 +147,8 @@ export interface ContractorMe {
   readonly mcpUrl: string | null;
   /** This person's replies go out without the owner's approval. */
   readonly canSend: boolean;
+  /** Their AI tools can send too. */
+  readonly aiCanSend: boolean;
 }
 
 export interface ContractorMeResponse extends ContractorMe {

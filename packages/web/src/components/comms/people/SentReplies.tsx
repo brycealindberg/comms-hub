@@ -58,6 +58,7 @@ export function SentReplies({ personId }: { personId: string }) {
             <span className="flex min-w-0 flex-col items-start gap-1">
               <span className="font-medium break-words">{draft.threadTitle}</span>
               <span dir="auto" className="break-words whitespace-pre-wrap [overflow-wrap:anywhere]">{draft.sentText}</span>
+              {draft.sentByAiTool && <Badge variant="outline">With their AI tool</Badge>}
               <Outcome delivery={draft.delivery} />
             </span>
           </li>

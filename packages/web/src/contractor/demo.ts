@@ -172,10 +172,12 @@ export class DemoContractorClient implements ContractorClient {
   private list = demoDrafts();
   private readonly mcpUrl: string | null;
   private readonly canSend: boolean;
+  private readonly aiCanSend: boolean;
 
-  constructor(mcpUrl: string | null = "https://hub.example.com/mcp", canSend = false) {
+  constructor(mcpUrl: string | null = "https://hub.example.com/mcp", canSend = false, aiCanSend = false) {
     this.mcpUrl = mcpUrl;
     this.canSend = canSend;
+    this.aiCanSend = aiCanSend;
   }
 
   private messagesOf(thread: DemoThread): ContractorMessageView[] {
@@ -211,7 +213,8 @@ export class DemoContractorClient implements ContractorClient {
 
   async me(): Promise<ContractorMeResponse> {
     return {
-      id: "alex", name: "Alex Morgan", ownerName: OWNER, mcpUrl: this.mcpUrl, canSend: this.canSend, pageVersion: "demo",
+      id: "alex", name: "Alex Morgan", ownerName: OWNER, mcpUrl: this.mcpUrl, canSend: this.canSend, aiCanSend: this.aiCanSend,
+      pageVersion: "demo",
     };
   }
 

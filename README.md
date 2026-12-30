@@ -37,7 +37,7 @@ Use **Channels & Bridges → Webhooks** to [subscribe to incoming messages](docs
 
 ### Work with contractors
 
-Give a contractor their own page, and tools for their AI app, with only the conversations you choose. They write drafts, and nothing is sent until you approve it, or you let a person you trust send on their own. See [Contractor access](docs/integrations.md#contractor-access) for the setup, including [MCP with Cloudflare Access](docs/integrations.md#connect-a-contractors-ai-app).
+Give a contractor their own page, and tools for their AI app, with only the conversations you choose. They write drafts, and nothing is sent until you approve it, or you let a person you trust, and their AI app, send on their own. See [Contractor access](docs/integrations.md#contractor-access) for the setup, including [MCP with Cloudflare Access](docs/integrations.md#connect-a-contractors-ai-app).
 
 ### Build a custom dashboard or frontend
 

@@ -169,6 +169,10 @@ export function describeChange(group: readonly ContractorChange[]): string {
       return `Sending without approval was turned on for ${name}`;
     case "send_off":
       return `Sending without approval was turned off for ${name}`;
+    case "ai_send_on":
+      return `Sending with AI tools was turned on for ${name}`;
+    case "ai_send_off":
+      return `Sending with AI tools was turned off for ${name}`;
     case "thread_added":
       return `${name} can see ${chats}${start}`;
     case "thread_removed":
