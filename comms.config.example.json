@@ -5,7 +5,7 @@
     "Sync speed: pollIntervalMs is per channel. Lower is fresher and makes more upstream requests.",
     "Auth: bearerTokenEnv guards the API, webhookSecretEnv guards inbound POST /api/webhooks/:channel, edgeTokenEnv guards edge workers.",
     "Outbound webhooks are added at runtime through the dashboard or POST /api/webhooks. See docs/integrations.md.",
-    "contractorAccess: a second listener where contractors read chosen threads and save drafts for your approval. Needs its own Cloudflare Access application. See docs/integrations.md."
+    "contractorAccess: a second listener where contractors read chosen conversations and save drafts for your approval. Needs its own Cloudflare Access application. publicUrl is the address they open. You add people in the web app. See docs/integrations.md."
   ],
   "ownerNames": ["Alex"],
   "mentionHandles": ["alex"],
@@ -34,14 +34,7 @@
       "teamDomain": "",
       "audience": ""
     },
-    "people": [
-      {
-        "id": "sam",
-        "name": "Sam Example",
-        "email": "sam@example.com",
-        "threads": [{ "id": "th_example", "visibleFrom": "2026-01-31T00:00:00Z" }]
-      }
-    ]
+    "publicUrl": "https://contractors.example.com"
   },
   "policy": {
     "mode": "enforce",

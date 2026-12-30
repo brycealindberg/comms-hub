@@ -614,11 +614,13 @@ export const CONTRACTOR_CHANNELS: readonly ChannelId[] = ["whatsapp", "slack", "
 
 export const CONTRACTOR_DRAFT_NOT_SENT = "Not sent. The contractor's draft is still waiting for approval";
 
+const DATED_SQL = "(m.channel <> 'imessage' OR json_extract(m.extra_json, '$.dated') = 1)";
+
 /** Every id that a message prepared at or before `visibleFrom` can be stored under. */
-const earlierSentIdsSql = (threadId: string, visibleFrom: string) => `(
+const EARLIER_SENT_IDS_SQL = `(
   SELECT sent.value FROM outbox o,
     json_each(json_array(o.external_message_id, 'local_' || o.client_request_id, 'local_' || o.draft_id)) sent
-  WHERE o.thread_id = ${threadId} AND o.created_at <= ${visibleFrom} AND sent.value IS NOT NULL)`;
+  WHERE o.thread_id = :threadId AND o.created_at <= :visibleFrom AND sent.value IS NOT NULL)`;
 
 /**
  * WARNING: A stored date can be later than the real one. It can be rounded up to the next millisecond, so a message dated
@@ -626,12 +628,11 @@ const earlierSentIdsSql = (threadId: string, visibleFrom: string) => `(
  * dated counts. A sent message can have the time its report was written, so its draft must be newer than `visibleFrom` too.
  * The Mac can report a sent message by either of its two ids.
  */
-const visibleMessageSql = (threadId: string, visibleFrom: string, after = visibleFrom) => `
-  m.thread_id = ${threadId} AND m.ts > ${after}
-  AND (m.channel <> 'imessage' OR json_extract(m.extra_json, '$.dated') = 1)
-  AND m.external_id NOT IN ${earlierSentIdsSql(threadId, visibleFrom)}
-  AND COALESCE(m.sent_external_id, m.external_id) NOT IN ${earlierSentIdsSql(threadId, visibleFrom)}`;
-const VISIBLE_MESSAGE_SQL = visibleMessageSql(":threadId", ":visibleFrom");
+const visibleMessageSql = (after = ":visibleFrom") => `
+  m.thread_id = :threadId AND m.ts > ${after} AND ${DATED_SQL}
+  AND m.external_id NOT IN ${EARLIER_SENT_IDS_SQL}
+  AND (m.sent_external_id IS NULL OR m.sent_external_id NOT IN ${EARLIER_SENT_IDS_SQL})`;
+const VISIBLE_MESSAGE_SQL = visibleMessageSql();
 
 const GRANTED_SQL = `contractor_grants g
   JOIN contractor_people p ON p.id = g.person_id AND p.enabled = 1 AND p.removed_at IS NULL`;
@@ -3249,28 +3250,31 @@ export class SqliteStore {
   }
 
   /**
-   * The person's visible messages whose stored text holds every word, newest first.
+   * The person's visible messages among the newest `limit` whose stored text holds every word, newest first.
    * WARNING: The stored text still holds ids and older quotes. The caller must check each match against the text it shows.
    */
   *searchVisibleMessages(
-    personId: string, words: string, channel: ChannelId | null,
+    personId: string, words: string, channel: ChannelId | null, limit: number,
   ): Generator<{ readonly thread: CommsThread; readonly message: CommsMessage }> {
     const threads = new Map<string, CommsThread>();
+    // A common word matches very many messages, so the full check runs only for those that are read.
     const rows = this.db.prepare(`
-      SELECT m.* FROM messages_fts
+      SELECT m.id, m.thread_id, g.visible_from FROM messages_fts
       JOIN messages m ON m.id = messages_fts.message_id
-      JOIN ${GRANTED_SQL} ON g.thread_id = m.thread_id AND g.person_id = :personId
-      WHERE messages_fts MATCH :match AND m.deleted = 0 AND m.channel = COALESCE(:channel, m.channel)
-        AND m.channel IN (SELECT value FROM json_each(:channels)) AND ${visibleMessageSql("g.thread_id", "g.visible_from")}
-      ORDER BY m.ts DESC, m.id DESC
-    `).iterate({
-      personId, match: `{text transcripts} : (${buildFtsQuery(words)})`, channel, channels: JSON.stringify(CONTRACTOR_CHANNELS),
-    });
-    for (const row of rows as Iterable<SqlRow>) {
+      JOIN ${GRANTED_SQL}
+      WHERE messages_fts MATCH :match AND g.person_id = :personId AND g.thread_id = m.thread_id AND m.ts > g.visible_from
+        AND ${DATED_SQL} AND m.deleted = 0 AND m.channel = COALESCE(:channel, m.channel)
+        AND m.channel IN (SELECT value FROM json_each(:channels))
+      ORDER BY m.ts DESC, m.id DESC LIMIT :limit
+    `).all({
+      personId, match: `{text transcripts} : (${buildFtsQuery(words)})`, channel, channels: JSON.stringify(CONTRACTOR_CHANNELS), limit,
+    }) as SqlRow[];
+    for (const row of rows) {
       const id = String(row.thread_id);
       const thread = threads.get(id) ?? this.getThread(id)!;
       threads.set(id, thread);
-      yield { thread, message: this.mapMessageRow(row, thread) };
+      const message = this.getVisibleMessage(thread, Number(row.visible_from), String(row.id));
+      if (message) yield { thread, message };
     }
   }
 
@@ -3280,7 +3284,7 @@ export class SqliteStore {
       .get(personId, threadId) as SqlRow | undefined;
     const row = this.db.prepare(`
       SELECT COUNT(*) AS count FROM messages m
-      WHERE ${visibleMessageSql(":threadId", ":visibleFrom", "MAX(:visibleFrom, :readTs)")} AND m.is_from_me = 0
+      WHERE ${visibleMessageSql("MAX(:visibleFrom, :readTs)")} AND m.is_from_me = 0
     `).get({ threadId, visibleFrom, readTs: read ? Number(read.read_ts) : createdAt }) as SqlRow;
     return Number(row.count);
   }

@@ -103,14 +103,16 @@ curl -H "Authorization: Bearer $COMMS_HUB_TOKEN" http://127.0.0.1:4740/api/opena
 
 Let a contractor read chosen conversations and write replies that you approve before anything is sent. It is off by default.
 
-It works for WhatsApp, Slack, Upwork and iMessage. Email is left out: an email repeats older text that a start date cannot hide, and a reply can go to someone other than the person the contractor answers. A listed thread from any other channel stays hidden, and the hub logs a warning when it starts.
+It works for WhatsApp, Slack, Upwork and iMessage. Email is left out: an email repeats older text that a start date cannot hide, and a reply can go to someone other than the person the contractor answers. A conversation from any other channel cannot be shared.
 
-It runs on its own port with its own short list of routes, so nothing else in the hub can be reached there. A contractor sees only the threads you list, only from the date you set, and can only save drafts. Your bearer token, Tailscale login and own Cloudflare login do not work on that port, and a contractor's login does not work on yours. Do not list your own email as a contractor, because that blocks your Cloudflare login too.
+It runs on its own port with its own short list of routes, so nothing else in the hub can be reached there. A contractor sees only the conversations you share, only from the date you set, and can only save drafts. Your bearer token, Tailscale login and own Cloudflare login do not work on that port, and a contractor's login does not work on yours. Do not add your own email as a contractor. That blocks your Cloudflare login, also after you remove it.
 
 Update the Mac and Upwork workers together with the hub before you turn this on. iMessages stored before that stay hidden until they are imported again.
 
+### Set it up
+
 1. In Cloudflare Access, create a **separate** application for the contractor page and allow only the contractors' emails. It must not share an audience tag with your own application, and the hub refuses to start if it does.
-2. Fill in `contractorAccess` in your config. `GET /api/threads` lists the thread ids:
+2. Fill in `contractorAccess` in your config. `publicUrl` is the address the contractors open:
 
    ```json
    "contractorAccess": {
@@ -118,27 +120,49 @@ Update the Mac and Upwork workers together with the hub before you turn this on.
      "host": "127.0.0.1",
      "port": 4742,
      "cloudflareAccess": { "teamDomain": "example.cloudflareaccess.com", "audience": "<CONTRACTOR_APP_AUDIENCE>" },
-     "people": [
-       {
-         "id": "sam",
-         "name": "Sam Example",
-         "email": "sam@example.com",
-         "threads": [{ "id": "th_example", "visibleFrom": "2026-01-31T00:00:00Z" }]
-       }
-     ]
+     "publicUrl": "https://contractors.example.com"
    }
    ```
 
-3. Point the tunnel for the contractor hostname at port 4742, and keep the public `Host` header. Saving a draft is refused when the header is rewritten.
-4. Restart the hub. Config changes, removing a person included, apply after a restart.
+3. Point the tunnel for that hostname at port 4742, and keep the public `Host` header. Saving a draft is refused when the header is rewritten.
+4. Build the page with `npm run web:build`, then restart the hub. The hub reads the built files once, at start.
 
 With Docker, set `host` to `0.0.0.0` and also publish the port: `"127.0.0.1:4742:4742"`. The compose file publishes only 4740.
 
-`visibleFrom` is required for every thread. Only messages sent after it are shown. Older ones, their files and quotes of them stay hidden, and so does an iMessage without a known date. A reply you prepared before that date but sent after it can stay hidden too. Pick a date after any password or private detail in the chat. Names and titles that are only a phone number, an email address or an internal id are hidden, but anything a person typed in a visible message is shown. A Slack reply thread is a thread of its own, so list it too if the contractor needs it.
+### Choose who sees what
+
+Add people under **People & access** in the web app, and choose their conversations and a start date for each. A change applies to their next request, without a restart. You can also turn a person off, which keeps their list, or remove them. Each change is in the history. A new person also needs their email in the Cloudflare Access policy.
+
+Only messages sent after the start date are shown. Older ones, their files and quotes of them stay hidden, and so does an iMessage without a known date. A reply you prepared before that date but sent after it can stay hidden too. Pick a date after any password or private detail in the chat. Names and titles that are only a phone number, an email address or an internal id are hidden, but anything a person typed in a visible message is shown. A Slack reply thread is a conversation of its own, so share it too if the contractor needs it.
+
+Over REST, use `GET` and `POST /api/contractors`, `PATCH` and `DELETE /api/contractors/{personId}`, `PUT /api/contractors/{personId}/grants`, and `GET /api/contractor-threads` to find conversations. There are no MCP tools for this.
+
+Earlier versions kept this list in the config, as `contractorAccess.people`. The hub copies that list into its database once, on the first start with no people stored, and does not read it again.
+
+### Approve drafts
 
 Drafts wait under **Drafts to approve** in the web app. You can edit the text, then approve or reject it. Approving runs every normal send check, and a message that arrived after the draft was written needs your confirmation. Over REST, use `GET /api/contractor-drafts?state=pending` and `POST /api/contractor-drafts/{id}/approve` or `/reject`. An approval must name the `threadId` you saw, and it is refused if the draft has moved to another conversation. Anyone who holds your hub login, your agents included, can approve a draft.
 
-To turn it off, set `enabled` to `false` and restart. Saved drafts stay in the database. You can still read them at `/?view=drafts` or over REST, but not approve or reject them.
+A contractor can withdraw a draft until you approve or reject it, and can have at most 100 drafts waiting.
+
+### Connect a contractor's AI app
+
+A contractor can use the same conversations from an AI app that supports MCP, at `<publicUrl>/mcp`. The app can list, read and search their conversations, and save, list and withdraw their drafts. It cannot send or approve anything.
+
+1. In the contractor application in Cloudflare Access, open **Advanced settings**, turn on [Managed OAuth](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/managed-oauth/) and save. Its settings decide which apps may connect: allow localhost and loopback clients for apps on a computer, and add the redirect address of each web app you allow.
+2. The contractor adds the address to their app and signs in with the same email as on the page. In Claude Code, for example:
+
+   ```bash
+   claude mcp add --transport http comms-hub https://contractors.example.com/mcp
+   ```
+
+Cloudflare signs the person in and passes the hub the same signed login as for the page, so the same limits apply. The hub stores no token for this. To stop it for one person, turn MCP off under **People & access**.
+
+The AI app sends what it reads to its own provider, as with anything the contractor copies there.
+
+### Turn it off
+
+Set `enabled` to `false` and restart. People, their lists and saved drafts stay in the database. You can still read the drafts at `/?view=drafts` or over REST, but not approve or reject them, and contractors' Cloudflare logins still do not work on your own address.
 
 ## Webhooks
 

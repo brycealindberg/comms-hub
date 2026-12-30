@@ -28,7 +28,7 @@ const plainMention = (mention: string) => (mention.startsWith("#") ? "#channel" 
 export type Names = Readonly<Record<string, string>>;
 
 /**
- * Slack writes mentions and links as `<target|label>`. Names are filled in here, before the text is formatted, because
+ * Slack writes mentions and links as `<target|label>`. Names replace the ids here, before the text is formatted, because
  * inside code the formatter turns a mention into text that no longer shows it was one.
  */
 function plainSlackTokens(text: string, names: Names): string {
@@ -37,7 +37,8 @@ function plainSlackTokens(text: string, names: Names): string {
     if (!mention) return SLACK_ID_ONLY_RE.test(label.trim()) ? `<${target}>` : token;
     const sign = mention[1] ?? "@";
     const name = (label || names[target.slice(mention[0].length)] || "").trim().replace(/^[#@]/, "");
-    return !name || isRawAddress(name) || SLACK_ID_ONLY_RE.test(name) ? plainMention(sign) : sign + name;
+    return !name || isRawAddress(name) || SLACK_ID_ONLY_RE.test(name) ? plainMention(sign)
+      : `<${sign}known|${name.replace(/[<>]/g, "")}>`;
   });
 }
 

@@ -136,7 +136,7 @@ test("a file is served only through a message that holds it, and only as a safe 
 });
 
 test("an allowed thread that was merged into one that is not listed is refused, and the other way around it opens", async (t) => {
-  const { hub, share, raw, get, saveDraft, pageDir } = await setup(t, {
+  const { hub, client, share, raw, get, saveDraft, pageDir } = await setup(t, {
     onSend: () => ({ outcome: "sent", externalMessageId: "first", externalThreadId: "hidden-room", recipientIds: ["1@lid"], ts: NOW }),
   });
   const existing = receive(hub, "hidden-room", { text: "Older chat", ts: NOW - 1, sender: "1@lid", senderId: "1@lid" }, { title: "1@lid", handles: ["1@lid"] });
@@ -163,11 +163,15 @@ test("an allowed thread that was merged into one that is not listed is refused, 
   createContractorServer(hub, { fetchImpl, pageDir });
   assert.deepEqual(warn.mock.calls.map(({ arguments: [text] }) => String(text).split(", because ")[1]), [`it was merged into ${existing.threadId}`]);
 
+  const { threads } = await client.listContractors();
+  assert.deepEqual(new Map(threads.map(({ id, blocked }) => [id, blocked])), new Map([[from, "missing"], [existing.threadId, null]]));
   assert.deepEqual((await get("/api/threads", KIM)).body.threads.map((thread: Json) => thread.id), [existing.threadId]);
   for (const id of [from, existing.threadId]) {
     const { messages } = (await get(`/api/threads/${id}/messages`, KIM)).body;
     assert.deepEqual(messages.map((message: Json) => message.text), ["Older chat", "Hi Ana"]);
   }
+  share(person("kim", [from, existing.threadId]));
+  assert.deepEqual((await get("/api/threads", KIM)).body.threads.map((thread: Json) => thread.id), [existing.threadId]);
 });
 
 test("a message at or before visibleFrom does not exist, and one a millisecond after it does", async (t) => {
@@ -266,6 +270,8 @@ test("a message the hub sent counts only if it was also prepared after visibleFr
     assert.deepEqual(page.body.messages.map((message: Json) => message.text).sort(), ["Answer", ...others, "Prepared after it"]);
     assert.deepEqual(page.body.messages.at(-1).quote, { id: null, sender: null, text: null });
     assert.deepEqual((await get(`/api/threads/${threadId}/messages?before=${old}`)).body, { messages: [], more: null });
+    const found = async (q: string) => (await get(`/api/search?channel=${channel}&q=${q}`)).body.hits.map((hit: Json) => hit.snippet);
+    assert.deepEqual([await found("prepared"), await found(MARKER)], [["Prepared after it"], []]);
   }
 });
 
