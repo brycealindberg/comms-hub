@@ -560,17 +560,22 @@ CREATE INDEX IF NOT EXISTS idx_contractor_sends_draft ON contractor_sends(contra
 
 export const CONTRACTOR_DRAFT_NOT_SENT = "Not sent. The contractor's draft is still waiting for approval";
 
+/** Every id that a message prepared at or before `visibleFrom` can be stored under. */
+const EARLIER_SENT_IDS_SQL = `(
+  SELECT sent.value FROM outbox o,
+    json_each(json_array(o.external_message_id, 'local_' || o.client_request_id, 'local_' || o.draft_id)) sent
+  WHERE o.thread_id = :threadId AND o.created_at <= :visibleFrom AND sent.value IS NOT NULL)`;
+
 /**
  * WARNING: A stored date can be later than the real one. It can be rounded up to the next millisecond, so a message dated
  * exactly at `visibleFrom` does not count. An iMessage without a date has the time of its import, so only one marked as
  * dated counts. A sent message can have the time its report was written, so its draft must be newer than `visibleFrom` too.
+ * The Mac can report a sent message by either of its two ids.
  */
 const VISIBLE_MESSAGE_SQL = `thread_id = :threadId AND ts > :visibleFrom
   AND (channel <> 'imessage' OR json_extract(extra_json, '$.dated') = 1)
-  AND COALESCE(sent_external_id, external_id) NOT IN (
-    SELECT sent.value FROM outbox o,
-      json_each(json_array(o.external_message_id, 'local_' || o.client_request_id, 'local_' || o.draft_id)) sent
-    WHERE o.thread_id = :threadId AND o.created_at <= :visibleFrom AND sent.value IS NOT NULL)`;
+  AND external_id NOT IN ${EARLIER_SENT_IDS_SQL}
+  AND COALESCE(sent_external_id, external_id) NOT IN ${EARLIER_SENT_IDS_SQL}`;
 
 /** A prepared first message has a thread before the chat exists. It stays out of lists until the message is sent. */
 const LISTED_SQL = "(t.new_chat_address IS NULL OR t.last_message_at > 0)";

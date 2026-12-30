@@ -240,6 +240,8 @@ test("a message the hub sent counts only if it was also prepared after visibleFr
       await sendMine(`${MARKER} listed first`, FLOOR, "listed-first");
       await sendMine(`${MARKER} listed later`, FLOOR, "listed-later");
       syncFromMac(`${MARKER} listed later`, "listed-later", "7002");
+      await sendMine(`${MARKER} reported by row`, FLOOR, "7005");
+      syncFromMac(`${MARKER} reported by row`, "listed-by-row", "7005");
       syncFromMac("From the phone", "phone", "7003");
     }
     const old = await sendMine(`${MARKER} with an id`, FLOOR, "old");
