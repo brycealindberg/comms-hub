@@ -244,7 +244,7 @@ test("sharing takes over what Gmail has: what is gone there goes, and a new emai
   assert.equal(stored(hub, elsewhere).some(({ deleted }) => deleted), false);
 });
 
-test("emails that sharing adds are history: nobody is told about them, and a new one is left to the next sync", async (t) => {
+for (const lastSyncAt of [NOW, null]) test(`emails that sharing adds are history, except a new one, last sync ${lastSyncAt}`, async (t) => {
   let answer: readonly CommsMessage[] = [];
   const { hub, client, share, get } = await setup(t, { onHistory: () => answer });
   const { threadId } = receiveMail(hub, { externalId: "m1", text: "Known", ts: EARLIER - 9 });
@@ -259,21 +259,27 @@ test("emails that sharing adds are history: nobody is told about them, and a new
   ];
   answer = answer.map((message) => message.externalId === "draft" ? { ...message, isFromMe: true } : message);
   share(person("sam", []));
+  const health = hub.store.listChannelHealth().find(({ channel }) => channel === "gmail")!;
+  hub.store.upsertChannelHealth({ ...health, lastSyncAt });
   const received = () => database(hub).prepare("SELECT count(*) AS n FROM inbound_receipts").get()!.n;
   const receivedBefore = received();
   const events: string[] = [];
-  const live = hub.broker.subscribe(undefined, ({ kind }) => void events.push(kind));
+  const live = hub.broker.subscribe(undefined, (event) => {
+    if (event.kind === "message.created") events.push(`new ${event.message.text}`);
+    else if (/^(message|thread)/.test(event.kind)) events.push(event.kind);
+  });
   await client.updateContractorGrants("sam", { set: [{ threadId, visibleFrom: 0 }] });
-  assert.deepEqual([events.filter((kind) => /^(message|thread)/.test(kind)), received()], [["message.updated", "thread.updated"], receivedBefore]);
-  assert.equal(hub.store.getThread(threadId)!.unreadCount, 0, "the owner has read all of them in Gmail");
-  const texts = async () => (await get(`/api/threads/${threadId}/messages`)).body.messages
+  assert.deepEqual(events, ["new just-now", "message.updated", "thread.updated"]);
+  assert.equal(received(), Number(receivedBefore) + 1);
+  assert.equal(hub.store.getThread(threadId)!.unreadCount, 1, "the owner has read all others in Gmail");
+  const texts = (await get(`/api/threads/${threadId}/messages`)).body.messages
     .filter((message: Json) => !message.deleted).map((message: Json) => message.text);
-  assert.deepEqual(await texts(), ["Known", "read"]);
+  assert.deepEqual(texts, ["Known", "read", "just-now"]);
 
-  receiveMail(hub, { externalId: "just-now", text: "just-now", ts: NOW - 1000 });
+  receiveMail(hub, { externalId: "just-now", text: "just-now", ts: NOW - 1000, labelIds: ["INBOX", "UNREAD"] });
   live.unsubscribe();
-  assert.ok(events.includes("message.created"));
-  assert.deepEqual([received(), await texts()], [Number(receivedBefore) + 1, ["Known", "read", "just-now"]]);
+  assert.deepEqual([events.filter((event) => event.startsWith("new")), received()], [["new just-now"], Number(receivedBefore) + 1],
+    "the sync that lists it later does not report it again");
 });
 
 test("an email that cannot be read whole is not shared, and nothing changes", async (t) => {
@@ -640,8 +646,8 @@ test("a rule for the address and a rule for the conversation both count, and the
   assert.deepEqual(await severities(rules(ben), true, (hub) => hub.store.upsertContact({
     id: "ct_ana", displayName: "Ana", doNotContact: true, identities: [{ channel: "gmail", handle: "ana@example.test" }],
   })), ["hard_block"]);
-  // The address is only noted. The person in the conversation is blocked.
-  assert.deepEqual(await severities(rules({ ...ben, mode: "log" }, { name: "Ana", handles: ["ana@example.test"] }), false),
+  // The address is only noted. The same person is blocked under the address in the conversation.
+  assert.deepEqual(await severities(rules({ ...ben, mode: "log" }, { ...ben, handles: ["ana@example.test"] }), false),
     ["advisory", "hard_block"]);
   assert.equal(await severities(rules({ ...ben, mode: "log" }), false), undefined);
 });

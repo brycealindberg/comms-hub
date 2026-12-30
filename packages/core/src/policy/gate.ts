@@ -517,7 +517,9 @@ export class PolicyGate {
     if (recipientHit) findings.push(recipientHit);
     // WARNING: Only a block makes the other check unnecessary. A note must never stand in for a block.
     const threadHit = recipientHit?.severity === "hard_block" ? null : this.findDoNotContact(thread);
-    if (threadHit && threadHit.message !== recipientHit?.message) findings.push(threadHit);
+    // The same person can have a note for one address and a block for another, with the same words.
+    const isSameHit = threadHit?.severity === recipientHit?.severity && threadHit?.message === recipientHit?.message;
+    if (threadHit && !isSameHit) findings.push(threadHit);
 
     const contacts = [...person ? this.store.findContactsForThread(person) : [], ...this.store.findContactsForThread(thread)];
     const vipContact = contacts.find((c) => c.vipHold);

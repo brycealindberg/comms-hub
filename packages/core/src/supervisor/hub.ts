@@ -105,7 +105,7 @@ const MIN_POLL_GAP_MS = 250;
 const EMAILS_READ_AT_ONCE = 5;
 const EMAIL_READ_ATTEMPTS = 3;
 const SHARED_EMAIL_RETRY_MS = 60_000;
-/** An email can reach Gmail's list of changes a little after its own date. */
+/** The last sync can have missed an email from just before it, because Gmail lists a change a little after its date. */
 const NEW_EMAIL_MS = 5 * 60_000;
 const SYNC_NOW_TIMEOUT_MS = 25_000;
 
@@ -1174,14 +1174,18 @@ export class CommsHub {
       // WARNING: What is gone is deleted for the owner too, so an answer about something else must not count.
       if (listed.length > 0 && gone.length === listed.length) throw new Error("Gmail returned none of the emails the hub holds");
       const known = new Set(held.map(({ externalId }) => externalId));
-      const syncedAt = this.store.listChannelHealth().find((health) => health.channel === channel)?.lastSyncAt ?? Infinity;
-      // The next sync reports a new email. Adding it here would keep the owner from being told about it.
-      const kept = messages.filter(({ externalId, ts }) => known.has(externalId) || ts <= syncedAt - NEW_EMAIL_MS);
-      this.takeOverEmail(thread, {
+      const syncedAt = this.store.listChannelHealth().find((health) => health.channel === channel)?.lastSyncAt ?? this.nowFn();
+      const isNew = ({ externalId, ts }: CommsMessage) => !known.has(externalId) && ts > syncedAt - NEW_EMAIL_MS;
+      const upsert: InboundThreadUpsert = {
         externalId: externalThreadId, accountId, title: found.title, isGroup: found.isGroup,
         participantHandles: found.participantHandles ?? [],
-        unreadCount: kept.filter(({ extra }) => Array.isArray(extra?.labelIds) && extra.labelIds.includes("UNREAD")).length,
-      }, kept, known, gone);
+        unreadCount: messages.filter(({ extra }) => Array.isArray(extra?.labelIds) && extra.labelIds.includes("UNREAD")).length,
+      };
+      // Not left to the next sync, because one that starts again after a gap does not list every conversation.
+      for (const message of messages.filter(isNew)) {
+        this.ingestInboundEvent({ kind: "message.upserted", channel, accountId, message, thread: upsert });
+      }
+      this.takeOverEmail(thread, upsert, messages.filter((message) => !isNew(message)), known, gone);
       return;
     }
     throw new Error("The conversation kept changing while it was read");
