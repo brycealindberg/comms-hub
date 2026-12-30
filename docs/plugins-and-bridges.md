@@ -43,6 +43,10 @@ Sends stay off until `allowSends` is `true`, and group sends need `allowGroupSen
 
 The hub keeps rooms whose `m.bridge` state names `protocolId`, which defaults to the channel id. User ids that match `botPattern` are left out of the participant list. Sends need the bridge bot in the management room and a bridge delivery receipt, the same as WhatsApp over Matrix.
 
+### Bridge login in channel health
+
+A Matrix channel shows `degraded` when its bridge reports that the login is out, even if Matrix itself still syncs. The hub reads this from the notices that mautrix bridges post in the management room, so keep `bridge_status_notices` at `errors` (the default) or `all`. With `none` the hub cannot see a logout. The channel shows `connected` again after the bridge reports that it is connected, or when a newer message from someone else arrives.
+
 ### New WhatsApp chats over Matrix
 
 Since v26.08 the bridge names direct chats by a hidden id (`@lid`), not by the phone number. So the hub first asks the bridge, in the management room, which id the number has (`resolve-identifier`). It then opens the chat (`start-chat`), and sends only if the new room belongs to exactly that id.
