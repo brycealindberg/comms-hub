@@ -31,7 +31,7 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sh
 import { useTheme } from "@/hooks/use-theme";
 import { cn } from "@/lib/utils";
 
-import { draftsInConversation, toChannelHealth, toHeaderThread, toMessage, toThread } from "./adapt";
+import { draftsInConversation, firstView, toChannelHealth, toHeaderThread, toMessage, toThread } from "./adapt";
 import type { ContractorClient } from "./client";
 import { ConnectView } from "./ConnectView";
 import { DraftComposer } from "./DraftComposer";
@@ -57,7 +57,7 @@ function initialLocation() {
   const params = new URLSearchParams(window.location.search);
   const clientId = params.get("client");
   const view = VIEWS.find((item) => item.view === params.get("view"))?.view;
-  return { view: view ?? (clientId ? "clients" : "needs-reply"), clientId, threadId: params.get("thread") } as const;
+  return { view: view ?? (clientId ? "clients" : null), clientId, threadId: params.get("thread") } as const;
 }
 
 const WIDE = window.matchMedia("(min-width: 64rem)");
@@ -128,7 +128,8 @@ function Workspace({
   const [useHits] = useState(() => createSearchHook(client, track));
 
   const [start] = useState(initialLocation);
-  const [activeView, setActiveView] = useState<View>(start.view);
+  const [chosenView, setActiveView] = useState<View | null>(start.view);
+  const activeView = chosenView ?? "needs-reply";
   const [selectedClientId, setSelectedClientId] = useState<string | null>(start.clientId);
   const [selectedChannel, setSelectedChannel] = useState<string | null>(null);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(start.threadId);
@@ -151,6 +152,8 @@ function Workspace({
     () => threads.filter((thread) => thread.needsReply).sort(compareThreadsByDecisionPriority),
     [threads],
   );
+  // Chosen once, when the first list arrives, so a later poll cannot switch the view.
+  if (lists && !chosenView) setActiveView(firstView(threads));
   const waitingCount = useMemo(() => drafts.filter((draft) => draft.state === "waiting").length, [drafts]);
 
   const visibleThreads = useMemo(

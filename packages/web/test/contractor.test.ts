@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 
-import type { ContractorDraftView, ContractorMessageView } from "@comms-hub/contracts";
+import type { ContractorDraftView, ContractorMessageView, ContractorThreadView } from "@comms-hub/contracts";
 
-import { draftsInConversation, keepIfSame, mergeEarlier, mergeLatest, toMessage, toSearchHit } from "../src/contractor/adapt.ts";
+import { draftsInConversation, firstView, keepIfSame, mergeEarlier, mergeLatest, toMessage, toSearchHit, toThread } from "../src/contractor/adapt.ts";
 import { ContractorApiError, HttpContractorClient } from "../src/contractor/client.ts";
 import { beginSave, endSave, failSave, getUnsent, restoreText, setUnsent, unsentKey } from "../src/contractor/unsent.ts";
 
@@ -168,4 +168,15 @@ test("each kind of failure is told apart", async () => {
   assert.equal((await failure(() => { throw new TypeError("failed"); })).kind, "offline");
   const refused = await failure(() => Response.json({ message: "Too long" }, { status: 400 }));
   assert.deepEqual([refused.kind, refused.message], ["refused", "Too long"]);
+});
+
+test("a visit starts on the conversations that need a reply, or on all of them when none does", () => {
+  const thread = (id: string, needsReply: boolean) => toThread({
+    id, title: id, channel: "slack", clientId: null, clientName: null, isGroup: false, lastMessageAt: 1,
+    lastMessagePreview: "Hi", lastMessageSender: "Ada", lastMessageFromOwner: false, needsReply, decision: null,
+    unreadCount: 0, waitingDraftCount: 0, replyTo: null,
+  } satisfies ContractorThreadView);
+  assert.equal(firstView([thread("a", false), thread("b", true)]), "needs-reply");
+  assert.equal(firstView([thread("a", false), thread("b", false)]), "all");
+  assert.equal(firstView([]), "all");
 });
