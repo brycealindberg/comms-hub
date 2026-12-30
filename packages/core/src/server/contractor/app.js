@@ -239,7 +239,8 @@ $("form").addEventListener("submit", async (event) => {
 
 window.addEventListener("hashchange", open);
 window.addEventListener("beforeunload", (event) => {
-  if ($("text").value.trim()) event.preventDefault();
+  const isElsewhere = [...unsaved].some(([id, { text }]) => id !== openId && text.trim());
+  if (isElsewhere || $("text").value.trim()) event.preventDefault();
 });
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) refresh();

@@ -14,6 +14,8 @@ interface State {
 export function useContractorDrafts() {
   const { client } = useCommsHub();
   const [state, setState] = useState<State>({ enabled: false, drafts: [], loading: true, error: null });
+  /** The owner's edits by draft and conversation. They live here so that opening a conversation does not drop them. */
+  const [edits] = useState(() => new Map<string, string>());
   const latest = useRef(0);
 
   const refresh = useCallback(async () => {
@@ -42,5 +44,5 @@ export function useContractorDrafts() {
     return () => clearInterval(timer);
   }, [polling, refresh]);
 
-  return { ...state, refresh };
+  return { ...state, edits, refresh };
 }

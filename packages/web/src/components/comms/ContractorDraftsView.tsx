@@ -50,6 +50,7 @@ interface Notice {
 export interface ContractorDraftsViewProps {
   enabled: boolean;
   drafts: readonly ContractorDraft[];
+  edits: Map<string, string>;
   threads: readonly CommsThread[];
   loading: boolean;
   error: Error | null;
@@ -168,17 +169,21 @@ const RELOAD_CODES: readonly string[] = ["draft_already_decided", "draft_thread_
 
 function DraftCard({
   draft,
+  edited,
+  onEdit,
   canOpen,
   onOpen,
   onDecided,
 }: {
   draft: ContractorDraft;
+  edited: string | undefined;
+  onEdit: (text: string) => void;
   canOpen: boolean;
   onOpen: () => void;
   onDecided: (notice: Notice) => Promise<void>;
 }) {
   const { client } = useCommsHub();
-  const [text, setText] = useState(draft.text);
+  const [text, setText] = useState(edited ?? draft.text);
   const [delivery, setDelivery] = useState(draft.delivery);
   const [review, setReview] = useState<{ prepared: PrepareMessageResponse; text: string } | null>(null);
   const [rejecting, setRejecting] = useState(false);
@@ -267,7 +272,10 @@ function DraftCard({
               dir="auto"
               value={text}
               disabled={busy !== null}
-              onChange={(event) => setText(event.target.value)}
+              onChange={(event) => {
+                setText(event.target.value);
+                onEdit(event.target.value);
+              }}
             />
           </Field>
           {delivery?.state === "failed_before_send" && (
@@ -326,6 +334,7 @@ function DraftCard({
 export function ContractorDraftsView({
   enabled,
   drafts,
+  edits,
   threads,
   loading,
   error,
@@ -364,18 +373,23 @@ export function ContractorDraftsView({
           {loading ? (
             <Skeleton className="h-64" />
           ) : (
-            drafts.map((draft) => (
-              <DraftCard
-                key={`${draft.id}:${draft.threadId}`}
-                draft={draft}
-                canOpen={threads.some((thread) => thread.id === draft.threadId)}
-                onOpen={() => onSelectThread(draft.threadId)}
-                onDecided={async (next) => {
-                  setNotice(next);
-                  await onRefresh();
-                }}
-              />
-            ))
+            drafts.map((draft) => {
+              const key = `${draft.id}:${draft.threadId}`;
+              return (
+                <DraftCard
+                  key={key}
+                  draft={draft}
+                  edited={edits.get(key)}
+                  onEdit={(text) => edits.set(key, text)}
+                  canOpen={threads.some((thread) => thread.id === draft.threadId)}
+                  onOpen={() => onSelectThread(draft.threadId)}
+                  onDecided={async (next) => {
+                    setNotice(next);
+                    await onRefresh();
+                  }}
+                />
+              );
+            })
           )}
           {!loading && !error && drafts.length === 0 && (
             <Empty>

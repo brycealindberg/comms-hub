@@ -1155,7 +1155,7 @@ export class SlackAdapter implements ChannelAdapter {
       const result: AdapterSendResult = {
         outcome: "sent",
         externalMessageId: String(externalMessageId),
-        ts: parseSlackTsMs(ts) || Date.now(),
+        ts: parseSlackTsMs(ts) || undefined,
       };
       if (cacheSuccess) {
         this.idempotencyCache.set(clientRequestId, { payloadHash, result });

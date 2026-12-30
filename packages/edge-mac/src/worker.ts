@@ -639,7 +639,7 @@ export class MacEdgeWorker {
       outcome: result.outcome,
       externalMessageId: result.externalMessageId ?? null,
       error: result.error ?? null,
-      ts: result.ts ?? this.now(),
+      ts: result.ts,
     };
   }
 
