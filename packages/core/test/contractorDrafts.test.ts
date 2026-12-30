@@ -156,18 +156,20 @@ test("a hard block returns the verdict, sends nothing and leaves the draft pendi
   assert.deepEqual([sent, outboxRows(hub)], [[], ["denied"]]);
 });
 
-test("a newer message makes the race check ask, and the confirmed approval sends", async (t) => {
-  const { hub, client, sent, draftId, threadId, text, stored } = await withDraft(t);
-  receive(hub, "ana", { text: "Never mind, it is cancelled", ts: NOW });
-  const request = { threadId, text, clientRequestId: randomUUID() };
-  const asked = await client.approveContractorDraft(draftId, request);
-  assert.deepEqual(asked.prepared?.verdict.requiredConfirmations, ["raceOk"]);
-  assert.deepEqual([asked.draft.state, asked.draft.delivery, stored().state], ["pending", null, "pending"]);
-  assert.deepEqual([sent, outboxRows(hub)], [[], ["denied"]], "the message that was not sent must not stay ready to send");
+test("a newer message makes the race check ask, also in report mode, and the confirmed approval sends", async (t) => {
+  for (const mode of ["enforce", "report"] as const) {
+    const { hub, client, sent, draftId, threadId, text, stored } = await withDraft(t, { config: { policy: { mode } } });
+    receive(hub, "ana", { text: "Never mind, it is cancelled", ts: NOW });
+    const request = { threadId, text, clientRequestId: randomUUID() };
+    const asked = await client.approveContractorDraft(draftId, request);
+    assert.deepEqual([asked.prepared?.verdict.mode, asked.prepared?.verdict.requiredConfirmations], [mode, ["raceOk"]]);
+    assert.deepEqual([asked.draft.state, asked.draft.delivery, stored().state], ["pending", null, "pending"]);
+    assert.deepEqual([sent, outboxRows(hub)], [[], ["denied"]], "the message that was not sent must not stay ready to send");
 
-  const confirmed = await client.approveContractorDraft(draftId, { ...request, confirmations: { raceOk: true } });
-  assert.deepEqual([confirmed.prepared, confirmed.draft.state], [null, "approved"]);
-  assert.equal(sent.length, 1);
+    const confirmed = await client.approveContractorDraft(draftId, { ...request, confirmations: { raceOk: true } });
+    assert.deepEqual([confirmed.prepared, confirmed.draft.state], [null, "approved"]);
+    assert.equal(sent.length, 1);
+  }
 });
 
 test("a message that arrives late asks too, although its date is older than the newest one or equal to it", async (t) => {
@@ -359,7 +361,13 @@ test("a late report about an earlier attempt stops the newer one", async (t) => 
 
   for (const outcome of ["uncertain", "sent"] as const) {
     const waiting = await retried(`waiting ${outcome}`);
+    const updates: unknown[] = [];
+    const { unsubscribe } = hub.broker.subscribe(undefined, (event) => {
+      if (event.kind === "outbox.updated") updates.push([event.outbox.draftId, event.outbox.state]);
+    });
     report(waiting.first, outcome);
+    unsubscribe();
+    assert.deepEqual(updates, [[waiting.first, outcome], [waiting.second, "denied"]], "the owner's app must not keep it as queued");
     assert.deepEqual(pull(), [], "the second attempt had not started, so it must not go out");
     assert.equal(hub.store.getOutboxByDraftId(waiting.second)!.state, "denied");
     hub.store.releaseContractorDraft(waiting.id, waiting.first);

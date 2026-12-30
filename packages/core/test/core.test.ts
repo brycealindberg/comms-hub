@@ -1200,21 +1200,90 @@ test("once a send is reported as sent, later reports leave the message and its s
   assert.equal(hub.search({ q: "almost" }).hits.length, 1);
 });
 
-test("a sent report whose message could not be stored is not stored either, so it can be reported again", async t => {
+test("a sent message that could not be stored is stored and announced once, when it is reported again", async t => {
   const hub = createMemoryHub({ config: { channels: { imessage: { enabled: true, allowSends: true } } } });
   t.after(() => hub.stop());
   const { thread } = hub.ingestInboundEvent(makeInboundMsg({ channel: "imessage" }));
   const { draftId, textHash } = await hub.prepareMessage({ threadId: thread!.id, text: "On my way" });
   await hub.sendMessage({ draftId, textHash, clientRequestId: randomUUID() });
   hub.pullEdgeOutbox({ edgeId: "mac-edge" });
+  const events: CommsHubEvent[] = [];
+  hub.broker.subscribe(undefined, (event) => events.push(event));
+  const announced = () => events.flatMap(event => event.kind === "message.created" ? [event.message.externalId] : []);
+  const mine = () => hub.getThreadMessages(thread!.id).messages.filter(m => m.isFromMe).map(m => m.externalId);
   const db = (hub.store as unknown as { db: import("node:sqlite").DatabaseSync }).db;
   const report = () => hub.ackEdgeOutbox({ edgeId: "mac-edge", draftId, outcome: "sent", externalMessageId: "sent-1" });
+
   db.exec("CREATE TRIGGER disk_full BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'disk full'); END");
   assert.throws(report, /disk full/);
-  assert.equal(hub.store.getOutboxByDraftId(draftId)!.state, "dispatching");
+  assert.deepEqual([hub.store.getOutboxByDraftId(draftId)!.state, mine(), announced()], ["sent", [], []]);
   db.exec("DROP TRIGGER disk_full");
   assert.equal(report().outbox.state, "sent");
-  assert.equal(hub.getThreadMessages(thread!.id).messages.filter(m => m.isFromMe).length, 1);
+  report();
+  assert.deepEqual([mine(), announced()], [["sent-1"], ["sent-1"]]);
+  assert.equal(events.filter(event => event.kind === "outbox.updated").length, 1);
+});
+
+test("a sent message never gets a later date than its real one, also when the channel reports none", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_760_000_000_000 });
+  const wait = (ms: number) => t.mock.timers.tick(ms);
+  const send = { enabled: true, allowSends: true };
+  const hub = createMemoryHub({ config: { channels: { whatsapp: send, imessage: send } } });
+  t.after(() => hub.stop());
+  const mine = (channel: string, id: string, ts: number) => makeInboundMsg({ channel, isFromMe: true, msgExternalId: id, text: id, ts });
+  const { adapter } = makeFakeCloudAdapter({ onSend: ({ text }) => {
+    if (text === "synced first") hub.ingestInboundEvent(mine("whatsapp", text, Date.now() + 1_000));
+    wait(30_000);
+    return { outcome: "sent", externalMessageId: text };
+  } });
+  hub.registerAdapter(adapter);
+  const start = async (channel: string, text: string) => {
+    const { thread } = hub.ingestInboundEvent(makeInboundMsg({ channel, ts: Date.now() - 1_000 }));
+    const preparedAt = Date.now();
+    const { draftId, textHash } = await hub.prepareMessage({ threadId: thread!.id, text });
+    wait(5_000);
+    const sentAt = Date.now();
+    await hub.sendMessage({ draftId, textHash, clientRequestId: randomUUID(), confirmations: { resendOk: true, raceOk: true } });
+    const stored = () => hub.getThreadMessages(thread!.id).messages.filter(m => m.text === text).map(m => m.ts);
+    return { draftId, preparedAt, sentAt, stored };
+  };
+
+  const synced = await start("whatsapp", "synced first");
+  assert.deepEqual(synced.stored(), [synced.sentAt + 1_000]);
+  const unsynced = await start("whatsapp", "not synced yet");
+  assert.deepEqual(unsynced.stored(), [unsynced.sentAt]);
+
+  const claim = async (text: string) => {
+    const sent = await start("imessage", text);
+    wait(5_000);
+    const claimedAt = Date.now();
+    assert.equal(hub.pullEdgeOutbox({ edgeId: "mac-edge" }).items.length, 1);
+    wait(5_000);
+    const report = (outcome: "sent" | "uncertain", over: object = {}) =>
+      hub.ackEdgeOutbox({ edgeId: "mac-edge", draftId: sent.draftId, outcome, externalMessageId: text, ...over });
+    return { ...sent, claimedAt, report };
+  };
+  const undated = await claim("no date");
+  undated.report("sent");
+  assert.deepEqual(undated.stored(), [undated.claimedAt]);
+
+  const unclear = await claim("unclear at first");
+  unclear.report("uncertain");
+  wait(60_000);
+  unclear.report("sent");
+  assert.deepEqual(unclear.stored(), [unclear.preparedAt]);
+
+  // The Mac lists a message under a row number, and reports the send under another id.
+  const listed = await claim("listed first");
+  const { message } = mine("imessage", "7001", listed.claimedAt + 10) as Extract<InboundEvent, { kind: "message.upserted" }>;
+  const stored = hub.ingestInboundEvent({
+    ...makeInboundMsg({ channel: "imessage" }), message: { ...message, text: "listed first" }, sentExternalId: "listed first",
+  } as InboundEvent);
+  const id = hub.getThreadMessages(stored.thread!.id).messages.find(m => m.externalId === "7001")!.id;
+  hub.store.applyMessageEdit(id, "Edited since", Date.now());
+  listed.report("sent", { ts: Date.now() });
+  assert.deepEqual(listed.stored(), []);
+  assert.deepEqual([hub.store.getMessageById(id)?.text, hub.store.getMessageById(id)?.ts], ["Edited since", listed.claimedAt + 10]);
 });
 
 test("after a transaction that could not be committed, the next one still works as one", t => {

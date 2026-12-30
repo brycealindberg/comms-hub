@@ -3,6 +3,7 @@ import type {
   ApproveContractorDraftResponse,
   ContractorDraft,
   ContractorDraftState,
+  GateApprovals,
   GateVerdict,
   ListContractorDraftsResponse,
   RejectContractorDraftRequest,
@@ -116,6 +117,12 @@ export async function approveContractorDraft(
     threadId: draft.threadId, text, sinceMessageId: (isUnchanged && draft.sinceMessageId) || SAW_NO_MESSAGE, source: "contractor",
   }, id);
   if (prepared.verdict.hardBlocked) return { draft: toPublic(hub, draft), prepared };
+  // In report mode the policy sends without asking. A message the contractor had not seen needs the owner's yes there too.
+  const isRaceConfirmed = (confirmations as GateApprovals | undefined)?.raceOk === true;
+  if (prepared.verdict.requiredConfirmations.includes("raceOk") && !isRaceConfirmed) {
+    retirePrepared(hub, prepared.draftId);
+    return { draft: toPublic(hub, draft), prepared };
+  }
 
   let claimed = false;
   try {

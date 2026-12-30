@@ -1689,28 +1689,39 @@ export class CommsHub {
       error: result.error ?? null,
       now: this.nowFn(),
     })!;
-    this.broker.publish({ kind: "outbox.updated", outbox: finalOutbox });
+    this.publishSendResult(finalOutbox);
 
     if (result.outcome === "sent" && replyMode !== "forward_draft") {
       if (result.externalThreadId || result.recipientIds) this.store.adoptNewChat(draft.threadId, result);
       // WARNING: A sync during the send may have joined this chat to the channel's own. Read it again.
       const current = this.store.getThread(draft.threadId) ?? thread;
-      this.recordSentOutboundMessage(draft, current, result.externalMessageId ?? null, result.ts, preview?.attachment);
+      this.recordSentOutboundMessage(draft, current, { ...result, startedAt: now }, preview?.attachment);
     }
 
     return { outbox: finalOutbox, deduplicated: false };
   }
 
+  private publishSendResult(outbox: OutboxRecord): void {
+    this.broker.publish({ kind: "outbox.updated", outbox });
+    for (const stopped of this.store.listAttemptsStoppedBy(outbox)) {
+      this.broker.publish({ kind: "outbox.updated", outbox: stopped });
+    }
+  }
+
+  /** `startedAt` is the date to use when the channel reports none. It must not be later than the real send. */
   private recordSentOutboundMessage(
     draft: InternalOutboxRecord,
     thread: CommsThread,
-    externalMessageId: string | null,
-    ts?: number,
+    { externalMessageId, ts, startedAt }: Pick<AdapterSendResult, "ts"> & {
+      readonly externalMessageId?: string | null; readonly startedAt: number;
+    },
     audio?: CommsAttachment,
   ): void {
     const files = draft.attachmentIds.filter((id) => id !== audio?.id)
       .flatMap((id) => this.store.getAttachment(id) ?? []).map(toAttachment);
     const extId = externalMessageId ?? `local_${draft.clientRequestId ?? draft.draftId}`;
+    // A sync can store the channel's own copy first. That one has the exact date, and any edits and reactions since.
+    if (this.store.findExternalMessage(draft.channel, draft.accountId, extId)) return;
     this.ingestInboundEvent({
       kind: "message.upserted",
       channel: draft.channel,
@@ -1729,7 +1740,7 @@ export class CommsHub {
         sender: "Me",
         senderId: "me",
         isFromMe: true,
-        ts: ts ?? this.nowFn(),
+        ts: ts ?? startedAt,
         text: draft.text,
         subject: draft.subject,
         replyTo: draft.replyToExternalId ? { id: draft.replyToExternalId } : null,
@@ -1959,18 +1970,23 @@ export class CommsHub {
 
     // Workers repeat a report when they miss the answer, sometimes much later. Once a message counts as sent, that stands.
     const isKnown = existing.state === "sent";
-    const updated = this.store.inTransaction(() => {
-      const outbox = this.store.updateOutbox(req.draftId, isKnown ? { now: existing.updatedAt } : {
-        state: req.outcome,
-        externalMessageId: req.externalMessageId ?? null,
-        error: req.error ?? null,
-        now: this.nowFn(),
-      })!;
-      const thread = !isKnown && req.outcome === "sent" ? this.store.getThread(existing.threadId) : null;
-      if (thread) this.recordSentOutboundMessage(existing, thread, req.externalMessageId ?? null, req.ts);
-      return outbox;
-    });
-    this.broker.publish({ kind: "outbox.updated", outbox: updated });
+    const updated = isKnown ? toPublicOutbox(existing) : this.store.updateOutbox(req.draftId, {
+      state: req.outcome,
+      externalMessageId: req.externalMessageId ?? null,
+      error: req.error ?? null,
+      now: this.nowFn(),
+    })!;
+    if (!isKnown) this.publishSendResult(updated);
+
+    // Also for a repeated report, because storing the message can have failed the first time.
+    const thread = req.outcome === "sent" ? this.store.getThread(existing.threadId) : null;
+    if (thread) {
+      this.recordSentOutboundMessage(existing, thread, {
+        externalMessageId: updated.externalMessageId,
+        ts: req.ts,
+        startedAt: existing.state === "dispatching" ? existing.updatedAt : existing.createdAt,
+      });
+    }
 
     return { outbox: updated };
   }

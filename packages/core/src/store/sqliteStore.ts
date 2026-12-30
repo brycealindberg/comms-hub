@@ -2331,7 +2331,7 @@ export class SqliteStore {
     return listed;
   }
 
-  private findExternalMessage(channel: ChannelId, accountId: string, externalId: string): SqlRow | undefined {
+  findExternalMessage(channel: ChannelId, accountId: string, externalId: string): SqlRow | undefined {
     return this.db
       .prepare("SELECT id, thread_id FROM messages WHERE channel = ? AND account_id = ? AND external_id = ?")
       .get(channel, accountId, externalId) as SqlRow | undefined;
@@ -3254,6 +3254,18 @@ export class SqliteStore {
       UPDATE contractor_drafts SET reported = ?, state = 'approved', reason = NULL, outbox_draft_id = ?, sent_text = ?,
         decided_at = COALESCE(decided_at, ?) WHERE id = ?
     `).run(reported, attempt.draftId, attempt.text, now, draft.id);
+  }
+
+  /** The other attempts at the same contractor draft that `markContractorDraftSent` stopped when `outbox` was stored. */
+  listAttemptsStoppedBy(outbox: OutboxRecord): OutboxRecord[] {
+    if (outbox.state !== "sent" && outbox.state !== "uncertain") return [];
+    const rows = this.db.prepare(`
+      SELECT * FROM outbox WHERE state = 'denied' AND updated_at = ? AND draft_id IN (
+        SELECT other.outbox_draft_id FROM contractor_sends AS other
+        JOIN contractor_sends AS this ON this.contractor_draft_id = other.contractor_draft_id
+        WHERE this.outbox_draft_id = ?)
+    `).all(outbox.updatedAt, outbox.draftId) as SqlRow[];
+    return rows.map((row) => this.mapPublicOutbox(row));
   }
 
   /**

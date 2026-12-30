@@ -221,7 +221,8 @@ $("form").addEventListener("submit", async (event) => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ text, clientRequestId: requestId }),
     });
-    unsaved.delete(id);
+    // Someone who went on typing and opened another chat meanwhile has newer text here.
+    if (unsaved.get(id)?.requestId === requestId) unsaved.delete(id);
     if (id === openId) {
       if ($("text").value === text) $("text").value = "";
       $("status").textContent = "Saved. It is waiting for approval and has not been sent.";
