@@ -3259,8 +3259,8 @@ export class SqliteStore {
     const rows = this.db.prepare(`
       SELECT m.* FROM messages_fts
       JOIN messages m ON m.id = messages_fts.message_id
-      JOIN ${GRANTED_SQL} ON g.thread_id = m.thread_id AND g.person_id = :personId
-      WHERE messages_fts MATCH :match AND m.deleted = 0 AND m.channel = COALESCE(:channel, m.channel)
+      JOIN ${GRANTED_SQL}
+      WHERE messages_fts MATCH :match AND g.thread_id = m.thread_id AND g.person_id = :personId AND m.deleted = 0 AND m.channel = COALESCE(:channel, m.channel)
         AND m.channel IN (SELECT value FROM json_each(:channels)) AND ${visibleMessageSql("g.thread_id", "g.visible_from")}
       ORDER BY m.ts DESC, m.id DESC
     `).iterate({
