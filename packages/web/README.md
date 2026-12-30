@@ -12,12 +12,23 @@ npm install
 npm run dev            # http://localhost:5173, /api proxied to the dashboard
 npm run typecheck
 npm run build          # writes dist/
+npm run build:contractor  # writes dist-contractor/
 npm run preview
 ```
 
 - **Live hub:** `/api` is proxied to `COMMS_DASHBOARD_URL` (default `http://127.0.0.1:4741`). The proxy turns off buffering for `text/event-stream`, so `/api/events` streams cleanly.
 - **Offline demo:** open `http://localhost:5173/?demo=1`. This uses `src/lib/demoClient.ts`, an in-memory `CommsHubClient` with fully fictional data and no network calls (see below).
 - **Theme:** `?theme=dark` or `?theme=light` forces a theme for deterministic screenshots. Otherwise the saved choice in `localStorage` (`comms-hub-theme`) applies, then the OS preference.
+
+## The contractor's app (`src/contractor/`)
+
+A contractor gets the same app with only the conversations that were shared with them (see [ADR 0003](../../docs/adr/0003-contractor-workspace.md)). It is a second Vite entry, `contractor.html`, built from the same components.
+
+- **Try it:** `http://localhost:5173/contractor.html?demo=1` on the dev server. The demo is in `src/contractor/demo.ts` and is not part of a build.
+- **Build:** `npm run build:contractor` writes `dist-contractor/` with an `index.html`. The hub serves that folder on the contractor listener, and the Docker image builds it.
+- **Data:** `client.ts` calls the contractor's API and `adapt.ts` turns its answers into the types the shared components take. There is no event stream: lists load every 10 seconds, the open conversation every 5, and nothing while the tab is hidden.
+- **Content security policy:** no inline scripts, no `<style>` elements and no other origins. Styles that Base UI would add in a `<style>` element are in `contractor.css`.
+- **Imports:** import shared components from their own files, not from `components/comms/index.ts`. The index puts the owner's views in this build too.
 
 ## Theming
 
@@ -90,6 +101,7 @@ Badges and alerts also have `success`, `warning` and `danger` variants, which us
 - **Noise threads:** a newsletter and an OTP.
 - **Voice note:** includes a Whisper transcript.
 - **Contractor drafts:** two replies wait under "Drafts to approve".
+- **People & access:** `?demo=1&view=people` opens four made-up people in different states. Add `&fail=save` to make every save there fail, or `&fail=load` to make the list fail to load.
 - **Outbox:** one item already sits in `queued (Mac Edge)`.
 - **Also seeded:** style profiles, contacts (one do-not-contact, one VIP hold), a digest and an SSE-style event stream.
 

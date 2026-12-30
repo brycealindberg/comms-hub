@@ -1,0 +1,41 @@
+# ADR 0003: Contractors Get the Same App, and the Owner Manages Access in It
+
+## Context
+ADR 0002 gave contractors a plain page. Who saw what was a list in the config, so each change needed an edit and a restart. The page also looked nothing like the hub, and contractors could not use their own AI tools with it.
+
+The limits of ADR 0002 stay: a second listener with its own route table, exact conversations with a start date, drafts only, and the owner's approval through the unchanged `prepare` -> `send` gate.
+
+## Decision
+1. **Access lives in the database, and the owner manages it in the hub.**
+   - `contractor_people`, `contractor_grants` and `contractor_changes` replace `contractorAccess.people`. The config list is copied in once, on the first start with an empty table, and is not read again after that.
+   - `contractor_emails` keeps every email that a contractor ever had. None of them can sign in to the owner's hub with Cloudflare Access, also after the person got another email. The hub does not start when a contractor's email is in `auth.tailscaleAllowedLogins`.
+   - Each request reads the current rows, so a change applies at once, without a restart. A request that waits for its body or for a file is checked again after that.
+   - A start date is a time or `now`, which is the hub's clock. A change can carry the start date that the owner saw (`expected`). If it changed since then, the hub answers `409 grant_changed`, so an old window cannot undo a newer change.
+   - A person can be turned off without losing their list. A person who is off, or was removed, is refused on both listeners.
+   - Access is still by exact conversation. A client's conversations can be added together, but a conversation that appears later is only suggested to the owner. It is never shared by itself.
+   - Each change is written to the history in the same transaction.
+   - Owner routes: `GET /api/contractors`, `GET /api/contractor-threads`, `POST /api/contractors`, `PATCH` and `DELETE /api/contractors/:id`, `PUT /api/contractors/:id/grants`. There is no MCP tool for any of them.
+2. **The contractor's page is built from the hub's own components.** It is a second entry in `packages/web` with its own build folder, `packages/web/dist-contractor`. The listener serves only the files in that folder, from a list made at start. Without a build it answers 503 for the page, and the API still works.
+3. **The contractor's API stays separate** and returns the `Contractor*View` types in `packages/contracts/src/contractor.ts`, built field by field:
+
+   | Route | Result |
+   | --- | --- |
+   | `GET /api/me` | `ContractorMe` |
+   | `GET /api/threads` | `ContractorThreadsResponse` |
+   | `GET /api/threads/:id/messages?limit&before` | `ContractorMessagesResponse` |
+   | `POST /api/threads/:id/read` | `{ ok: true }`, for this person only. The body names the last message that was shown |
+   | `POST /api/threads/:id/drafts` | `ContractorDraftViewResponse` |
+   | `GET /api/drafts` | `ContractorDraftsResponse`: every draft that waits, and the newest 200 others |
+   | `DELETE /api/drafts/:id` | `ContractorDraftViewResponse`. Only a draft that still waits can be withdrawn |
+   | `GET /api/search?q&channel&limit` | `ContractorSearchResponse` |
+   | `GET /api/attachments/:id` | the file |
+   | `POST /mcp` | MCP over Streamable HTTP |
+
+   The page asks for new data every few seconds. There is no event stream, so no event can carry something a contractor may not see.
+4. **MCP uses the same login and the same limits.** Cloudflare Access managed OAuth signs the person in and passes the hub the same signed login as the page. The tools are `comms_list_threads`, `comms_read_thread`, `comms_search`, `comms_save_draft`, `comms_list_drafts` and `comms_withdraw_draft`. They call the same functions as the routes above. There is no tool that sends or approves. The owner can turn MCP off for one person.
+
+## Consequences
+- An earlier version of the hub reads the config list again. After a rollback, access is what the config says. It shows a withdrawn draft to the contractor as approved, but it cannot send it.
+- Adding a person needs one step outside the hub: their email must also be allowed in the Cloudflare Access policy.
+- An owner who adds their own email as a contractor can no longer use their Cloudflare login for the hub, also after removing that person again. Their bearer token and Tailscale login still work.
+- Search checks the newest 1,000 matches. An older message with only very common words may not be found.

@@ -18,7 +18,10 @@ import type {
   CommsThread,
   ContactIdentity,
   ContactRole,
+  ContractorChange,
   ContractorDraftState,
+  ContractorGrant,
+  ContractorPerson,
   DecisionAction,
   DecisionFeedbackRecord,
   DecisionOwner,
@@ -31,6 +34,7 @@ import type {
   GateVerdict,
   HostAffinity,
   InboundEvent,
+  ListContractorThreadOptionsQuery,
   ListThreadsQuery,
   ListThreadsResponse,
   NoiseKind,
@@ -57,7 +61,7 @@ import type {
 } from "@comms-hub/contracts";
 import { formatMessage, formatMessagePlainText, formatMessagePreview, stripInvisiblePreheaderNoise, truncatePreview } from "@comms-hub/contracts";
 import { normalizeEmail, normalizePhoneE164 } from "@comms-hub/adapter-sdk";
-import type { ClientConfig } from "../config.ts";
+import type { ClientConfig, ContractorPersonConfig } from "../config.ts";
 import { HubError } from "../errors.ts";
 import {
   AUTOMATED_BILLING_REASON, automatedBiller, BILLING_RULE_VERSION, isPersonContact, URGENT_BILLING_REASON,
@@ -85,6 +89,12 @@ export interface ContractorDraftRecord {
   readonly reason: string | null;
   readonly createdAt: number;
   readonly decidedAt: number | null;
+}
+
+export type ContractorPersonRecord = Omit<ContractorPerson, "grants">;
+
+export interface ContractorGrantRecord extends ContractorGrant {
+  readonly createdAt: number;
 }
 
 export interface StoredAttachmentRecord {
@@ -556,9 +566,59 @@ CREATE TABLE IF NOT EXISTS contractor_sends (
   contractor_draft_id TEXT NOT NULL REFERENCES contractor_drafts(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_contractor_sends_draft ON contractor_sends(contractor_draft_id);
+
+CREATE TABLE IF NOT EXISTS contractor_people (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  email TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  mcp_enabled INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  last_seen_at INTEGER,
+  removed_at INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_contractor_people_email ON contractor_people(email) WHERE removed_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS contractor_emails (
+  email TEXT PRIMARY KEY
+);
+
+CREATE TABLE IF NOT EXISTS contractor_grants (
+  person_id TEXT NOT NULL REFERENCES contractor_people(id) ON DELETE CASCADE,
+  thread_id TEXT NOT NULL,
+  visible_from INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (person_id, thread_id)
+);
+
+CREATE TABLE IF NOT EXISTS contractor_reads (
+  person_id TEXT NOT NULL REFERENCES contractor_people(id) ON DELETE CASCADE,
+  thread_id TEXT NOT NULL,
+  read_ts INTEGER NOT NULL,
+  PRIMARY KEY (person_id, thread_id)
+);
+
+CREATE TABLE IF NOT EXISTS contractor_changes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at INTEGER NOT NULL,
+  person_id TEXT NOT NULL,
+  person_name TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  thread_id TEXT,
+  thread_title TEXT,
+  visible_from INTEGER
+);
 `;
 
+/**
+ * WARNING: Do not add email. A reply there goes to whoever the newest mail in the thread names, an unsent draft or a
+ * forward included, and an email repeats older text that no date limit can hide.
+ */
+export const CONTRACTOR_CHANNELS: readonly ChannelId[] = ["whatsapp", "slack", "upwork", "imessage"];
+
 export const CONTRACTOR_DRAFT_NOT_SENT = "Not sent. The contractor's draft is still waiting for approval";
+
+const DATED_SQL = "(m.channel <> 'imessage' OR json_extract(m.extra_json, '$.dated') = 1)";
 
 /** Every id that a message prepared at or before `visibleFrom` can be stored under. */
 const EARLIER_SENT_IDS_SQL = `(
@@ -572,10 +632,20 @@ const EARLIER_SENT_IDS_SQL = `(
  * dated counts. A sent message can have the time its report was written, so its draft must be newer than `visibleFrom` too.
  * The Mac can report a sent message by either of its two ids.
  */
-const VISIBLE_MESSAGE_SQL = `thread_id = :threadId AND ts > :visibleFrom
-  AND (channel <> 'imessage' OR json_extract(extra_json, '$.dated') = 1)
-  AND external_id NOT IN ${EARLIER_SENT_IDS_SQL}
-  AND COALESCE(sent_external_id, external_id) NOT IN ${EARLIER_SENT_IDS_SQL}`;
+const visibleMessageSql = (after = ":visibleFrom") => `
+  m.thread_id = :threadId AND m.ts > ${after} AND ${DATED_SQL}
+  AND m.external_id NOT IN ${EARLIER_SENT_IDS_SQL}
+  AND (m.sent_external_id IS NULL OR m.sent_external_id NOT IN ${EARLIER_SENT_IDS_SQL})`;
+const VISIBLE_MESSAGE_SQL = visibleMessageSql();
+
+const GRANTED_SQL = `contractor_grants g
+  JOIN contractor_people p ON p.id = g.person_id AND p.enabled = 1 AND p.removed_at IS NULL`;
+
+const MAX_DRAFT_HISTORY = 200;
+
+/** What the contractor sees as waiting. A send that failed before it left puts the draft back. */
+const WAITING_DRAFT_SQL = `(d.state = 'pending' OR (d.state = 'approved' AND d.reported IS NULL
+  AND d.outbox_draft_id IN (SELECT draft_id FROM outbox WHERE state = 'failed_before_send')))`;
 
 /** A prepared first message has a thread before the chat exists. It stays out of lists until the message is sent. */
 const LISTED_SQL = "(t.new_chat_address IS NULL OR t.last_message_at > 0)";
@@ -811,6 +881,7 @@ export class SqliteStore {
     this.db.exec("PRAGMA cache_size = -32000;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec(SCHEMA_SQL);
+    this.db.exec("INSERT OR IGNORE INTO contractor_emails (email) SELECT email FROM contractor_people");
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('outbound_webhooks') WHERE name = 'options_json'").get()) {
       this.db.exec("ALTER TABLE outbound_webhooks ADD COLUMN options_json TEXT NOT NULL DEFAULT '{}'");
     }
@@ -3168,11 +3239,11 @@ export class SqliteStore {
   ): { readonly messages: readonly CommsMessage[]; readonly more: boolean } {
     const scope = { threadId: thread.id, visibleFrom };
     const before = opts.before === undefined ? null
-      : this.db.prepare(`SELECT ts, id FROM messages WHERE id = ? AND ${VISIBLE_MESSAGE_SQL}`)
+      : this.db.prepare(`SELECT ts, id FROM messages m WHERE id = ? AND ${VISIBLE_MESSAGE_SQL}`)
         .get(scope, opts.before) as SqlRow | undefined;
     if (before === undefined) return { messages: [], more: false };
     const rows = this.db.prepare(`
-      SELECT * FROM messages WHERE ${VISIBLE_MESSAGE_SQL} ${before ? "AND (ts, id) < (?, ?)" : ""}
+      SELECT * FROM messages m WHERE ${VISIBLE_MESSAGE_SQL} ${before ? "AND (ts, id) < (?, ?)" : ""}
       ORDER BY ts DESC, id DESC LIMIT ?
     `).all(scope, ...(before ? [Number(before.ts), String(before.id)] : []), opts.limit + 1) as SqlRow[];
     const page = rows.slice(0, opts.limit).reverse();
@@ -3180,9 +3251,56 @@ export class SqliteStore {
   }
 
   getVisibleMessage(thread: CommsThread, visibleFrom: number, idOrExternalId: string): CommsMessage | null {
-    const row = this.db.prepare(`SELECT * FROM messages WHERE (id = ? OR external_id = ?) AND ${VISIBLE_MESSAGE_SQL}`)
+    const row = this.db.prepare(`SELECT * FROM messages m WHERE (id = ? OR external_id = ?) AND ${VISIBLE_MESSAGE_SQL}`)
       .get({ threadId: thread.id, visibleFrom }, idOrExternalId, idOrExternalId) as SqlRow | undefined;
     return row ? this.mapMessageRow(row, thread) : null;
+  }
+
+  /**
+   * The person's visible messages among the newest `limit` whose stored text holds every word, newest first.
+   * WARNING: The stored text still holds ids and older quotes. The caller must check each match against the text it shows.
+   */
+  *searchVisibleMessages(
+    personId: string, words: string, channel: ChannelId | null, limit: number,
+  ): Generator<{ readonly thread: CommsThread; readonly message: CommsMessage }> {
+    const threads = new Map<string, CommsThread>();
+    // A common word matches very many messages, so the full check runs only for those that are read.
+    const rows = this.db.prepare(`
+      SELECT m.id, m.thread_id, g.visible_from FROM messages_fts
+      JOIN messages m ON m.id = messages_fts.message_id
+      JOIN ${GRANTED_SQL}
+      WHERE messages_fts MATCH :match AND g.person_id = :personId AND g.thread_id = m.thread_id AND m.ts > g.visible_from
+        AND ${DATED_SQL} AND m.deleted = 0 AND m.channel = COALESCE(:channel, m.channel)
+        AND m.channel IN (SELECT value FROM json_each(:channels))
+      ORDER BY m.ts DESC, m.id DESC LIMIT :limit
+    `).all({
+      personId, match: `{text transcripts} : (${buildFtsQuery(words)})`, channel, channels: JSON.stringify(CONTRACTOR_CHANNELS), limit,
+    }) as SqlRow[];
+    for (const row of rows) {
+      const id = String(row.thread_id);
+      const thread = threads.get(id) ?? this.getThread(id)!;
+      threads.set(id, thread);
+      const message = this.getVisibleMessage(thread, Number(row.visible_from), String(row.id));
+      if (message) yield { thread, message };
+    }
+  }
+
+  /** Visible messages from other people that came after this person last opened the chat, or after it was shared. */
+  countUnreadForContractor(personId: string, { threadId, visibleFrom, createdAt }: ContractorGrantRecord): number {
+    const read = this.db.prepare("SELECT read_ts FROM contractor_reads WHERE person_id = ? AND thread_id = ?")
+      .get(personId, threadId) as SqlRow | undefined;
+    const row = this.db.prepare(`
+      SELECT COUNT(*) AS count FROM messages m
+      WHERE ${visibleMessageSql("MAX(:visibleFrom, :readTs)")} AND m.is_from_me = 0
+    `).get({ threadId, visibleFrom, readTs: read ? Number(read.read_ts) : createdAt }) as SqlRow;
+    return Number(row.count);
+  }
+
+  markReadByContractor(personId: string, threadId: string, readTs: number): void {
+    this.db.prepare(`
+      INSERT INTO contractor_reads (person_id, thread_id, read_ts) VALUES (?, ?, ?)
+      ON CONFLICT (person_id, thread_id) DO UPDATE SET read_ts = MAX(read_ts, excluded.read_ts)
+    `).run(personId, threadId, readTs);
   }
 
   private mapContractorDraft(row: SqlRow): ContractorDraftRecord {
@@ -3207,20 +3325,40 @@ export class SqliteStore {
     };
   }
 
-  /** Saves a draft once per person and request id. A repeat returns the draft saved first. */
+  /**
+   * Saves a draft once per person and request id. A repeat returns the draft saved first. Null means the person already has
+   * `maxWaiting` drafts that wait.
+   */
   addContractorDraft(input: Pick<ContractorDraftRecord,
     "personId" | "personName" | "threadId" | "text" | "textHash" | "sinceMessageId" | "threadHead" | "clientRequestId" |
-    "createdAt">,
-  ): { readonly draft: ContractorDraftRecord; readonly created: boolean } {
-    const added = this.db.prepare(`
-      INSERT INTO contractor_drafts
-        (id, person_id, person_name, thread_id, text, text_hash, since_message_id, thread_head, client_request_id, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (person_id, client_request_id) DO NOTHING
-    `).run(`cd_${randomUUID()}`, input.personId, input.personName, input.threadId, input.text,
-      input.textHash, input.sinceMessageId, input.threadHead, input.clientRequestId, input.createdAt);
-    const row = this.db.prepare("SELECT * FROM contractor_drafts WHERE person_id = ? AND client_request_id = ?")
-      .get(input.personId, input.clientRequestId) as SqlRow;
-    return { draft: this.mapContractorDraft(row), created: Number(added.changes) > 0 };
+    "createdAt">, maxWaiting: number,
+  ): { readonly draft: ContractorDraftRecord; readonly created: boolean } | null {
+    return this.withTransaction(() => {
+      const saved = () => this.db.prepare("SELECT * FROM contractor_drafts WHERE person_id = ? AND client_request_id = ?")
+        .get(input.personId, input.clientRequestId) as SqlRow | undefined;
+      const first = saved();
+      if (first) return { draft: this.mapContractorDraft(first), created: false };
+      const waiting = this.db.prepare(`SELECT COUNT(*) AS count FROM contractor_drafts d WHERE d.person_id = ? AND ${WAITING_DRAFT_SQL}`)
+        .get(input.personId) as SqlRow;
+      if (Number(waiting.count) >= maxWaiting) return null;
+      this.db.prepare(`
+        INSERT INTO contractor_drafts
+          (id, person_id, person_name, thread_id, text, text_hash, since_message_id, thread_head, client_request_id, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(`cd_${randomUUID()}`, input.personId, input.personName, input.threadId, input.text,
+        input.textHash, input.sinceMessageId, input.threadHead, input.clientRequestId, input.createdAt);
+      return { draft: this.mapContractorDraft(saved()!), created: true };
+    });
+  }
+
+  /** How many of the person's drafts wait, by conversation. */
+  countWaitingContractorDrafts(personId: string): ReadonlyMap<string, number> {
+    const rows = this.db.prepare(`
+      SELECT d.thread_id, COUNT(*) AS count FROM contractor_drafts d
+      JOIN contractor_grants g ON g.person_id = d.person_id AND g.thread_id = d.thread_id AND d.created_at >= g.visible_from
+      WHERE d.person_id = ? AND ${WAITING_DRAFT_SQL} GROUP BY d.thread_id
+    `).all(personId) as SqlRow[];
+    return new Map(rows.map((row) => [String(row.thread_id), Number(row.count)]));
   }
 
   getContractorDraft(id: string): ContractorDraftRecord | null {
@@ -3231,8 +3369,21 @@ export class SqliteStore {
   listContractorDrafts(filter: { readonly state?: ContractorDraftState; readonly personId?: string } = {}): ContractorDraftRecord[] {
     const rows = this.db.prepare(`
       SELECT * FROM contractor_drafts WHERE state = COALESCE(?, state) AND person_id = COALESCE(?, person_id)
-      ORDER BY created_at DESC, id DESC LIMIT 200
-    `).all(filter.state ?? null, filter.personId ?? null) as SqlRow[];
+      ORDER BY created_at DESC, id DESC LIMIT ?
+    `).all(filter.state ?? null, filter.personId ?? null, filter.state === "pending" ? -1 : MAX_DRAFT_HISTORY) as SqlRow[];
+    return rows.map((row) => this.mapContractorDraft(row));
+  }
+
+  /** The person's drafts in conversations they can open: each one that waits, and the newest others. */
+  listVisibleContractorDrafts(personId: string): ContractorDraftRecord[] {
+    const rows = this.db.prepare(`
+      WITH visible AS (
+        SELECT d.*, ${WAITING_DRAFT_SQL} AS waiting FROM contractor_drafts d JOIN ${GRANTED_SQL}
+        WHERE d.person_id = ? AND g.person_id = d.person_id AND g.thread_id = d.thread_id AND d.created_at >= g.visible_from)
+      SELECT * FROM visible WHERE waiting
+        OR id IN (SELECT id FROM visible WHERE NOT waiting ORDER BY created_at DESC, id DESC LIMIT ${MAX_DRAFT_HISTORY})
+      ORDER BY created_at DESC, id DESC
+    `).all(personId) as SqlRow[];
     return rows.map((row) => this.mapContractorDraft(row));
   }
 
@@ -3321,6 +3472,207 @@ export class SqliteStore {
     return Number(this.db.prepare(`
       UPDATE contractor_drafts SET state = 'rejected', reason = ?, decided_at = ? WHERE id = ? AND state = 'pending'
     `).run(reason, now, id).changes) > 0;
+  }
+
+  /**
+   * WARNING: Like the claim of an approval, this is one conditional update, so a draft is either sent or withdrawn.
+   * An attempt that may still go out also stops it.
+   */
+  withdrawContractorDraft(id: string, personId: string, now: number): boolean {
+    this.releaseFailedContractorDrafts();
+    return Number(this.db.prepare(`
+      UPDATE contractor_drafts SET state = 'withdrawn', decided_at = ?
+      WHERE id = ? AND person_id = ? AND state = 'pending' AND reported IS NULL AND NOT EXISTS (
+        SELECT 1 FROM contractor_sends s JOIN outbox o ON o.draft_id = s.outbox_draft_id
+        WHERE s.contractor_draft_id = contractor_drafts.id AND o.state IN ('queued', 'dispatching', 'uncertain', 'sent'))
+    `).run(now, id, personId).changes) > 0;
+  }
+
+  private mapContractorPerson(row: SqlRow): ContractorPersonRecord {
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      email: String(row.email),
+      enabled: Number(row.enabled) === 1,
+      mcpEnabled: Number(row.mcp_enabled) === 1,
+      createdAt: Number(row.created_at),
+      lastSeenAt: row.last_seen_at === null ? null : Number(row.last_seen_at),
+    };
+  }
+
+  /** Copies the config's list once. A removed person still counts, so nobody comes back after a restart. */
+  seedContractorPeople(people: readonly ContractorPersonConfig[], now: number): void {
+    this.withTransaction(() => {
+      if (this.db.prepare("SELECT 1 FROM contractor_people LIMIT 1").get()) return;
+      for (const { threads, ...person } of people) {
+        this.addContractorPerson(person, now);
+        this.updateContractorGrants(person.id, threads.map(({ id, visibleFrom }) =>
+          ({ threadId: id, visibleFrom: Date.parse(visibleFrom) })), [], now);
+      }
+    });
+  }
+
+  /** People who were not removed, by name. */
+  listContractorPeople(): ContractorPersonRecord[] {
+    const rows = this.db.prepare("SELECT * FROM contractor_people WHERE removed_at IS NULL ORDER BY name COLLATE NOCASE, id").all();
+    return rows.map((row) => this.mapContractorPerson(row as SqlRow));
+  }
+
+  getContractorPerson(id: string): ContractorPersonRecord | null {
+    const row = this.db.prepare("SELECT * FROM contractor_people WHERE id = ? AND removed_at IS NULL").get(id);
+    return row ? this.mapContractorPerson(row as SqlRow) : null;
+  }
+
+  findContractorByEmail(email: string): ContractorPersonRecord | null {
+    const row = this.db.prepare("SELECT * FROM contractor_people WHERE email = ? AND removed_at IS NULL").get(email);
+    return row ? this.mapContractorPerson(row as SqlRow) : null;
+  }
+
+  /** Also true for someone who is off or was removed, and for an address they had before. */
+  wasEverContractor(email: string): boolean {
+    return this.db.prepare("SELECT 1 FROM contractor_emails WHERE email = ?").get(email) !== undefined;
+  }
+
+  private rememberContractorEmail(email: string): void {
+    this.db.prepare("INSERT OR IGNORE INTO contractor_emails (email) VALUES (?)").run(email);
+  }
+
+  addContractorPerson(person: Pick<ContractorPerson, "id" | "name" | "email">, now: number): void {
+    this.withTransaction(() => {
+      this.db.prepare("INSERT INTO contractor_people (id, name, email, created_at) VALUES (?, ?, ?, ?)")
+        .run(person.id, person.name, person.email, now);
+      this.rememberContractorEmail(person.email);
+      this.addContractorChange(person, "person_added", now);
+    });
+  }
+
+  updateContractorPerson(before: ContractorPersonRecord, after: ContractorPersonRecord, now: number): void {
+    this.withTransaction(() => {
+      this.db.prepare("UPDATE contractor_people SET name = ?, email = ?, enabled = ?, mcp_enabled = ? WHERE id = ?")
+        .run(after.name, after.email, Number(after.enabled), Number(after.mcpEnabled), after.id);
+      this.rememberContractorEmail(after.email);
+      if (after.name !== before.name || after.email !== before.email) this.addContractorChange(after, "person_updated", now);
+      if (after.enabled !== before.enabled) this.addContractorChange(after, after.enabled ? "access_on" : "access_off", now);
+      if (after.mcpEnabled !== before.mcpEnabled) this.addContractorChange(after, after.mcpEnabled ? "mcp_on" : "mcp_off", now);
+    });
+  }
+
+  removeContractorPerson(person: ContractorPersonRecord, now: number): void {
+    this.withTransaction(() => {
+      this.db.prepare("UPDATE contractor_people SET removed_at = ? WHERE id = ?").run(now, person.id);
+      this.db.prepare("DELETE FROM contractor_grants WHERE person_id = ?").run(person.id);
+      this.db.prepare("DELETE FROM contractor_reads WHERE person_id = ?").run(person.id);
+      this.addContractorChange(person, "person_removed", now);
+    });
+  }
+
+  setContractorSeen(id: string, now: number): void {
+    this.db.prepare("UPDATE contractor_people SET last_seen_at = ? WHERE id = ?").run(now, id);
+  }
+
+  listContractorGrants(personId: string): ContractorGrantRecord[] {
+    const rows = this.db.prepare("SELECT * FROM contractor_grants WHERE person_id = ? ORDER BY created_at, thread_id")
+      .all(personId) as SqlRow[];
+    return rows.map((row) => ({
+      threadId: String(row.thread_id), visibleFrom: Number(row.visible_from), createdAt: Number(row.created_at),
+    }));
+  }
+
+  /** WARNING: This is the access check of a request that can have waited for its body, so it reads the person again too. */
+  contractorVisibleFrom(personId: string, threadId: string): number | null {
+    const row = this.db.prepare(`
+      SELECT g.visible_from FROM ${GRANTED_SQL} WHERE g.person_id = ? AND g.thread_id = ?
+    `).get(personId, threadId) as SqlRow | undefined;
+    return row ? Number(row.visible_from) : null;
+  }
+
+  updateContractorGrants(
+    personId: string, set: readonly ContractorGrant[], remove: readonly string[], now: number,
+  ): void {
+    this.withTransaction(() => {
+      const person = this.getContractorPerson(personId)!;
+      const before = new Map(this.listContractorGrants(personId).map(({ threadId, visibleFrom }) => [threadId, visibleFrom]));
+      for (const { threadId, visibleFrom } of set) {
+        const earlier = before.get(threadId);
+        if (earlier === visibleFrom) continue;
+        this.db.prepare(`
+          INSERT INTO contractor_grants (person_id, thread_id, visible_from, created_at) VALUES (?, ?, ?, ?)
+          ON CONFLICT (person_id, thread_id) DO UPDATE SET visible_from = excluded.visible_from
+        `).run(personId, threadId, visibleFrom, now);
+        this.addContractorChange(person, earlier === undefined ? "thread_added" : "thread_date_changed", now, threadId, visibleFrom);
+      }
+      for (const threadId of remove) {
+        if (!before.has(threadId)) continue;
+        this.db.prepare("DELETE FROM contractor_grants WHERE person_id = ? AND thread_id = ?").run(personId, threadId);
+        this.db.prepare("DELETE FROM contractor_reads WHERE person_id = ? AND thread_id = ?").run(personId, threadId);
+        this.addContractorChange(person, "thread_removed", now, threadId);
+      }
+    });
+  }
+
+  private addContractorChange(
+    person: Pick<ContractorPerson, "id" | "name">, kind: ContractorChange["kind"], now: number,
+    threadId: string | null = null, visibleFrom: number | null = null,
+  ): void {
+    this.db.prepare(`
+      INSERT INTO contractor_changes (at, person_id, person_name, kind, thread_id, thread_title, visible_from)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(now, person.id, person.name, kind, threadId,
+      threadId && (this.getThread(threadId)?.title ?? this.lastSharedTitle(threadId)), visibleFrom);
+  }
+
+  listContractorChanges(limit: number): ContractorChange[] {
+    const rows = this.db.prepare("SELECT * FROM contractor_changes ORDER BY id DESC LIMIT ?").all(limit) as SqlRow[];
+    return rows.map((row) => ({
+      id: String(row.id),
+      at: Number(row.at),
+      personId: String(row.person_id),
+      personName: String(row.person_name),
+      kind: String(row.kind) as ContractorChange["kind"],
+      threadId: row.thread_id === null ? null : String(row.thread_id),
+      threadTitle: row.thread_title === null ? null : String(row.thread_title),
+      visibleFrom: row.visible_from === null ? null : Number(row.visible_from),
+    }));
+  }
+
+  /** What a conversation was called when it was last shared, for one that is gone. */
+  lastSharedTitle(threadId: string): string | null {
+    const row = this.db.prepare(`
+      SELECT thread_title FROM contractor_changes WHERE thread_id = ? AND thread_title IS NOT NULL ORDER BY id DESC LIMIT 1
+    `).get(threadId) as SqlRow | undefined;
+    return row ? String(row.thread_title) : null;
+  }
+
+  /** Conversations for the owner to share, newest first. `q` also finds the people in them by saved contact name. */
+  findThreadsToShare(
+    query: ListContractorThreadOptionsQuery, limit: number,
+  ): { readonly threads: readonly CommsThread[]; readonly nextCursor: string | null } {
+    const cursor = query.cursor ? decodeThreadCursor(query.cursor) : null;
+    const q = query.q?.trim().toLowerCase();
+    const rows = this.db.prepare(`
+      SELECT t.*, c.name AS client_name FROM threads t LEFT JOIN clients c ON c.id = t.client_id
+      WHERE ${LISTED_SQL} AND t.channel = COALESCE(:channel, t.channel) AND t.client_id = COALESCE(:clientId, t.client_id)
+        AND (:ts IS NULL OR (t.last_message_at, t.id) < (:ts, :id))
+      ORDER BY t.last_message_at DESC, t.id DESC
+    `).iterate({
+      channel: query.channel ?? null, clientId: query.clientId ?? null, ts: cursor?.ts ?? null, id: cursor?.id ?? null,
+    }) as Iterable<SqlRow>;
+    const threads: CommsThread[] = [];
+    for (const row of rows) {
+      if (q && !this.isShareMatch(row, q)) continue;
+      threads.push(this.mapThreadRow(row));
+      if (threads.length > limit) break;
+    }
+    const page = threads.slice(0, limit);
+    const last = threads.length > limit ? page.at(-1) : undefined;
+    return { threads: page, nextCursor: last ? encodeThreadCursor(last.lastMessageAt, last.id) : null };
+  }
+
+  private isShareMatch(row: SqlRow, q: string): boolean {
+    const has = (value: unknown) => typeof value === "string" && value.toLowerCase().includes(q);
+    const handles = [String(row.external_id), ...safeJsonParse<string[]>(row.participant_handles_json, [])];
+    return has(row.title) || has(row.client_name) || has(row.last_message_sender) || handles.some(has) ||
+      handles.some((handle) => has(this.contactName(String(row.channel), [handle])));
   }
 
   /** The changed message, or null when it already had exactly these reactions. */

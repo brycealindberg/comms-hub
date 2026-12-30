@@ -590,13 +590,13 @@ function makeError(id: JsonRpcId, code: number, message: string, data?: unknown)
   };
 }
 
-function toolOk(payload: unknown): McpToolCallResult {
+export function toolOk(payload: unknown): McpToolCallResult {
   return {
     content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
   };
 }
 
-function toolErr(payload: unknown): McpToolCallResult {
+export function toolErr(payload: unknown): McpToolCallResult {
   return {
     content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
     isError: true,
@@ -609,12 +609,24 @@ export interface McpServerOptions {
   readonly singleToolPage?: boolean;
 }
 
-export class CommsHubMcpServer {
-  private readonly client: McpHubBackend;
+/** What a server offers. Without `resources` the resource methods do not exist. */
+export interface McpToolSet {
+  readonly tools: readonly McpToolDefinition[];
+  /** Listed on a second page. */
+  readonly moreTools?: readonly McpToolDefinition[];
+  readonly instructions?: string;
+  readonly resources?: readonly { readonly uri: string }[];
+  readResource?(uri: string, signal?: AbortSignal): Promise<unknown>;
+  callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<McpToolCallResult>;
+}
+
+/** The JSON-RPC part of an MCP server, for any set of tools. */
+export class McpJsonRpcServer {
+  private readonly toolSet: McpToolSet;
   private readonly opts: McpServerOptions;
 
-  constructor(client: McpHubBackend, opts: McpServerOptions = {}) {
-    this.client = client;
+  constructor(toolSet: McpToolSet, opts: McpServerOptions = {}) {
+    this.toolSet = toolSet;
     this.opts = opts;
   }
 
@@ -675,6 +687,11 @@ export class CommsHubMcpServer {
       return null;
     }
 
+    const { tools, moreTools = [], resources, instructions } = this.toolSet;
+    if (!resources && req.method.startsWith("resources/")) {
+      return makeError(id, -32601, `Method not found: ${req.method}`);
+    }
+
     switch (req.method) {
       case "initialize": {
         const params = isRecord(req.params) ? req.params : {};
@@ -686,12 +703,13 @@ export class CommsHubMcpServer {
           protocolVersion,
           capabilities: {
             tools: { listChanged: false },
-            resources: { subscribe: false, listChanged: false },
+            ...(resources && { resources: { subscribe: false, listChanged: false } }),
           },
           serverInfo: {
             name: this.opts.serverName ?? MCP_SERVER_NAME,
             version: MCP_SERVER_VERSION,
           },
+          ...(instructions && { instructions }),
         });
       }
 
@@ -701,23 +719,25 @@ export class CommsHubMcpServer {
 
       case "tools/list": {
         const cursor = isRecord(req.params) ? req.params.cursor : undefined;
-        if (cursor === undefined && this.opts.singleToolPage) return makeSuccess(id, { tools: MCP_TOOLS });
-        if (cursor === undefined) return makeSuccess(id, { tools: BASE_TOOLS, nextCursor: "extensions" });
-        if (cursor !== "extensions") return makeError(id, -32602, "Unknown tools cursor");
-        return makeSuccess(id, { tools: MORE_TOOLS });
+        if (cursor === undefined && (this.opts.singleToolPage || moreTools.length === 0)) {
+          return makeSuccess(id, { tools: [...tools, ...moreTools] });
+        }
+        if (cursor === undefined) return makeSuccess(id, { tools, nextCursor: "extensions" });
+        if (cursor !== "extensions" || moreTools.length === 0) return makeError(id, -32602, "Unknown tools cursor");
+        return makeSuccess(id, { tools: moreTools });
       }
 
       case "resources/list":
-        return makeSuccess(id, { resources: MCP_RESOURCES });
+        return makeSuccess(id, { resources });
 
       case "resources/read": {
         const uri = isRecord(req.params) ? req.params.uri : undefined;
         if (typeof uri !== "string") return makeError(id, -32602, "Invalid params: expected resource uri");
-        if (!MCP_RESOURCES.some((r) => r.uri === uri)) {
+        if (!resources?.some((r) => r.uri === uri)) {
           return makeError(id, -32002, "Resource not found", { uri });
         }
         try {
-          const text = JSON.stringify(await this.readResource(uri, signal), null, 2);
+          const text = JSON.stringify(await this.toolSet.readResource?.(uri, signal), null, 2);
           return makeSuccess(id, { contents: [{ uri, mimeType: JSON_MIME, text }] });
         } catch (err) {
           return makeError(id, -32603, err instanceof Error ? err.message : String(err), { uri });
@@ -734,11 +754,11 @@ export class CommsHubMcpServer {
           return makeError(id, -32602, "Invalid params: tool arguments must be an object");
         }
         const args: Record<string, unknown> = rawArgs ?? {};
-        const exists = MCP_TOOLS.some((tool) => tool.name === toolName);
+        const exists = [...tools, ...moreTools].some((tool) => tool.name === toolName);
         if (!exists) {
           return makeError(id, -32602, `Unknown tool: ${toolName}`);
         }
-        const result = await this.callTool(toolName, args, signal);
+        const result = await this.toolSet.callTool(toolName, args, signal);
         return makeSuccess(id, result);
       }
 
@@ -746,8 +766,19 @@ export class CommsHubMcpServer {
         return makeError(id, -32601, `Method not found: ${req.method}`);
     }
   }
+}
 
-  private readResource(uri: string, signal?: AbortSignal): Promise<unknown> {
+class HubToolSet implements McpToolSet {
+  readonly tools = BASE_TOOLS;
+  readonly moreTools = MORE_TOOLS;
+  readonly resources = MCP_RESOURCES;
+  private readonly client: McpHubBackend;
+
+  constructor(client: McpHubBackend) {
+    this.client = client;
+  }
+
+  readResource(uri: string, signal?: AbortSignal): Promise<unknown> {
     switch (uri) {
       case "comms://health": return this.client.health(signal);
       case "comms://digest": return this.client.digest({}, signal);
@@ -756,7 +787,7 @@ export class CommsHubMcpServer {
     }
   }
 
-  private async callTool(
+  async callTool(
     name: string,
     args: Record<string, unknown>,
     signal?: AbortSignal,
@@ -981,6 +1012,12 @@ export class CommsHubMcpServer {
         error: err instanceof Error ? err.message : String(err),
       });
     }
+  }
+}
+
+export class CommsHubMcpServer extends McpJsonRpcServer {
+  constructor(client: McpHubBackend, opts: McpServerOptions = {}) {
+    super(new HubToolSet(client), opts);
   }
 }
 

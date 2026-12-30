@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { CommsHubApiError, type ContractorDraft } from "@comms-hub/contracts";
 import { useCommsHub } from "@comms-hub/react";
 
-const POLL_MS = 30_000;
+import { useHubRefresh } from "@/hooks/use-hub-refresh";
 
 interface State {
   readonly enabled: boolean;
@@ -33,16 +33,7 @@ export function useContractorDrafts() {
     if (request === latest.current) setState((old) => ({ ...old, ...next, loading: false }));
   }, [client]);
 
-  useEffect(() => {
-    void refresh();
-  }, [refresh]);
-
-  const polling = state.enabled || state.error !== null;
-  useEffect(() => {
-    if (!polling) return;
-    const timer = setInterval(() => void refresh(), POLL_MS);
-    return () => clearInterval(timer);
-  }, [polling, refresh]);
+  useHubRefresh(refresh, state.enabled || state.error !== null);
 
   return { ...state, edits, refresh };
 }

@@ -14,7 +14,7 @@ const shadcnRules = {
 };
 
 export default defineConfig(
-  { ignores: ["dist", "node_modules"] },
+  { ignores: ["dist", "dist-contractor", "node_modules"] },
   rootConfig,
   {
     files: ["src/**/*.{js,jsx,ts,tsx}"],
