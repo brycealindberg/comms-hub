@@ -169,21 +169,25 @@ export function PersonPage({
   const clientIds = groups.map(({ id }) => id).filter((id) => id !== UNSORTED);
   const { suggestions, failed, refresh, ignore } = useClientSuggestions(person.id, clientIds);
   const shared = new Set(person.grants.map(({ threadId }) => threadId));
+  // Taken away from another window while its start date is being changed.
+  if (dialog !== null && typeof dialog === "object" && !shared.has(dialog.grant.threadId)) setDialog(null);
   const fresh = suggestions
     .filter((option) => clientIds.includes(option.clientId) && option.blocked === null && !shared.has(option.id))
     .sort((a, b) => b.lastMessageAt - a.lastMessageAt);
 
-  const save = (work: Promise<void>) => void work.catch((err: unknown) => notify(notSaved(err)));
+  const save = (work: Promise<void>, saved?: Parameters<Notify>[0]) =>
+    void work.then(() => saved && notify(saved), (err: unknown) => notify(notSaved(err)));
 
   const takeAway = (taken: readonly SharedThread[], what: string) => {
     const back = taken.filter(({ option }) => option.blocked === null);
-    notify({
+    save(store.updateGrants(person.id, { remove: taken.map(({ grant }) => grant.threadId) }), {
       tone: "success",
       text: `${person.name} can no longer see ${what}.`,
       undo: back.length === 0 ? undefined : () =>
-        save(store.updateGrants(person.id, { set: back.map(({ grant }) => grant) }, back.map(({ option }) => option))),
+        save(store.updateGrants(
+          person.id, { set: back.map(({ grant }) => ({ ...grant, expected: null })) }, back.map(({ option }) => option),
+        )),
     });
-    save(store.updateGrants(person.id, { remove: taken.map(({ grant }) => grant.threadId) }));
   };
 
   return (
@@ -385,10 +389,14 @@ export function PersonPage({
                                 size="sm"
                                 aria-label={`Add ${option.title}`}
                                 onClick={() => {
-                                  notify({ tone: "success", text: `${person.name} can see ${option.title} from now on.` });
-                                  save(store.updateGrants(
-                                    person.id, { set: [{ threadId: option.id, visibleFrom: Date.now() }] }, [option],
-                                  ));
+                                  save(
+                                    store.updateGrants(
+                                      person.id,
+                                      { set: [{ threadId: option.id, visibleFrom: "now", expected: null }] },
+                                      [option],
+                                    ),
+                                    { tone: "success", text: `${person.name} can see ${option.title} from now on.` },
+                                  );
                                 }}
                               >
                                 Add
@@ -423,7 +431,7 @@ export function PersonPage({
           onClose={() => setDialog(null)}
           onAdd={async (options, visibleFrom) => {
             await store.updateGrants(
-              person.id, { set: options.map(({ id }) => ({ threadId: id, visibleFrom })) }, options,
+              person.id, { set: options.map(({ id }) => ({ threadId: id, visibleFrom, expected: null })) }, options,
             );
             setDialog(null);
             notify({ tone: "success", text: `${count(options.length, "conversation")} added for ${person.name}.` });
@@ -459,7 +467,9 @@ export function PersonPage({
           onSave={(visibleFrom) => {
             const { grant, option } = dialog;
             setDialog(null);
-            save(store.updateGrants(person.id, { set: [{ threadId: grant.threadId, visibleFrom }] }, [option]));
+            save(store.updateGrants(
+              person.id, { set: [{ threadId: grant.threadId, visibleFrom, expected: grant.visibleFrom }] }, [option],
+            ));
           }}
         />
       )}

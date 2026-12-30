@@ -1,4 +1,4 @@
-import type { ContractorGrant, ContractorPerson } from "@comms-hub/contracts";
+import type { ContractorGrant, ContractorGrantChange, ContractorPerson } from "@comms-hub/contracts";
 import { useId, useState, type FormEvent } from "react";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -14,7 +14,7 @@ import {
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 
-import { errorText, startToTime, toDateInput, type StartValue } from "./peopleMeta";
+import { errorText, toDateInput, toVisibleFrom, type StartValue } from "./peopleMeta";
 import { StartDateField } from "./StartDateField";
 
 function useBusy() {
@@ -159,14 +159,14 @@ export function StartDateDialog({
 }: {
   title: string;
   grant: ContractorGrant;
-  onSave: (visibleFrom: number) => void;
+  onSave: (visibleFrom: ContractorGrantChange["visibleFrom"]) => void;
   onClose: () => void;
 }) {
-  const [start, setStart] = useState<StartValue>(
-    grant.visibleFrom === 0
-      ? { choice: "all", date: "" }
-      : { choice: "date", date: toDateInput(grant.visibleFrom) },
-  );
+  const [start, setStart] = useState<StartValue>({
+    choice: "keep",
+    date: grant.visibleFrom === 0 ? "" : toDateInput(grant.visibleFrom),
+  });
+  const visibleFrom = toVisibleFrom(start);
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent>
@@ -174,18 +174,12 @@ export function StartDateDialog({
           <DialogTitle>Change start date</DialogTitle>
           <DialogDescription>{title}</DialogDescription>
         </DialogHeader>
-        <StartDateField value={start} onChange={setStart} />
+        <StartDateField value={start} current={grant.visibleFrom} onChange={setStart} />
         <DialogFooter>
           <Button variant="outline" onClick={onClose}>
             Cancel
           </Button>
-          <Button
-            disabled={startToTime(start) === null}
-            onClick={() => {
-              const time = startToTime(start);
-              if (time !== null) onSave(time);
-            }}
-          >
+          <Button disabled={visibleFrom === null} onClick={() => visibleFrom !== null && onSave(visibleFrom)}>
             Save
           </Button>
         </DialogFooter>

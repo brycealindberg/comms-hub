@@ -120,17 +120,27 @@ test("a draft is refused when access ends while its text is still on the way", a
   const { hub, baseUrl, sameOrigin, share, threadId } = await withDraft(t);
   const { store } = hub;
   const { hostname, port } = new URL(baseUrl);
-  const body = JSON.stringify({ text: "Too late", clientRequestId: randomUUID() });
+  const draft = { text: "Too late", clientRequestId: randomUUID() };
+  const page = { path: `/api/threads/${threadId}/drafts`, body: JSON.stringify(draft) };
+  const tool = { path: "/mcp", body: JSON.stringify({
+    jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "comms_save_draft", arguments: { threadId, ...draft } },
+  }) };
   const sam = store.getContractorPerson("sam")!;
-  const off = { ...sam, enabled: false };
-  for (const [end, undo] of [
-    [() => share(person("sam", [])), () => share(person("sam", [threadId]))],
-    [() => store.updateContractorPerson(sam, off, NOW), () => store.updateContractorPerson(off, sam, NOW)],
-    [() => store.removeContractorPerson(sam, NOW), () => {}],
+  const change = (part: Partial<typeof sam>) => {
+    const changed = { ...sam, ...part };
+    return [() => store.updateContractorPerson(sam, changed, NOW), () => store.updateContractorPerson(changed, sam, NOW)] as const;
+  };
+  for (const [{ path, body }, expected, end, undo] of [
+    [page, 404, () => share(person("sam", [])), () => share(person("sam", [threadId]))],
+    [page, 401, ...change({ enabled: false })],
+    [page, 401, ...change({ email: "someone.else@example.test" })],
+    [tool, 401, ...change({ email: "someone.else@example.test" })],
+    [tool, 403, ...change({ mcpEnabled: false })],
+    [page, 401, () => store.removeContractorPerson(sam, NOW), () => {}],
   ] as const) {
     const status = await new Promise<number | undefined>((resolve, reject) => {
       const req = httpRequest({
-        hostname, port, method: "POST", path: `/api/threads/${threadId}/drafts`, agent: false,
+        hostname, port, method: "POST", path, agent: false,
         headers: { ...SAM, ...sameOrigin, "content-length": Buffer.byteLength(body) },
       }, (res) => resolve(res.resume().statusCode));
       req.on("error", reject).flushHeaders();
@@ -143,7 +153,7 @@ test("a draft is refused when access ends while its text is still on the way", a
         return store.findContractorByEmail(email);
       });
     });
-    assert.equal(status, 404, String(end));
+    assert.equal(status, expected, `${path} ${String(end)}`);
     undo();
   }
   assert.equal(store.listContractorDrafts().length, 1);
@@ -652,6 +662,29 @@ test("one person can have 100 drafts waiting, and withdrawing one makes room", a
   assert.equal((await withdraw(again.body.draft.id)).status, 200);
   assert.equal((await saveDraft(threadId, next)).status, 201);
   assert.equal(hub.store.listContractorDrafts({ personId: "sam" }).length, 101);
+});
+
+test("a draft that waits stays on both lists, however many newer ones there are", async (t) => {
+  const { hub, get, client, share, threadId, draftId } = await withDraft(t);
+  const gone = receive(hub, "gone", { text: "Hello" }).threadId;
+  const add = (thread: string, personId: string, createdAt: number) => hub.store.addContractorDraft({
+    personId, personName: personId, threadId: thread, text: "Hi", textHash: "", sinceMessageId: null, threadHead: 0,
+    clientRequestId: randomUUID(), createdAt,
+  }, 100)!.draft.id;
+  const decided = Array.from({ length: 402 }, (_, i) => {
+    // The newest 201 are in a conversation that Sam cannot open any more.
+    const id = add(i < 201 ? threadId : gone, "sam", NOW + 1 + i);
+    hub.store.withdrawContractorDraft(id, "sam", NOW);
+    return id;
+  });
+  share(person("kim", [threadId]), person("lou", [threadId]), person("max", [threadId]));
+  for (const id of ["kim", "lou", "max"]) for (let i = 0; i < 70; i += 1) add(threadId, id, NOW + 1);
+
+  const own = (await get("/api/drafts")).body.drafts.map(({ id }: { id: string }) => id);
+  assert.deepEqual(own, [...decided.slice(1, 201).reverse(), draftId], "newest first, with the 200 newest that were decided");
+  const waiting = (await client.listContractorDrafts({ state: "pending" })).drafts;
+  assert.deepEqual([waiting.length, waiting.at(-1)?.id], [211, draftId]);
+  assert.equal((await client.listContractorDrafts()).drafts.length, 200);
 });
 
 test("bad approvals change nothing, and only JSON is accepted so another site cannot approve", async (t) => {

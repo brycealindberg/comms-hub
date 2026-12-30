@@ -452,6 +452,11 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
       return;
     }
 
+    // A Cloudflare Access login travels in a cookie, so another site must not be able to change anything with it.
+    if (method !== "GET" && method !== "HEAD" && getHeader(req, "sec-fetch-site") === "cross-site") {
+      throw new HubError(403, "cross_origin", "Another site cannot change anything in the hub");
+    }
+
     if (path === "/api/mcp" || path === "/mcp") {
       req.setTimeout(0);
       res.setTimeout(0);

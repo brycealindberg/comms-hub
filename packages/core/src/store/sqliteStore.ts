@@ -579,6 +579,10 @@ CREATE TABLE IF NOT EXISTS contractor_people (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_contractor_people_email ON contractor_people(email) WHERE removed_at IS NULL;
 
+CREATE TABLE IF NOT EXISTS contractor_emails (
+  email TEXT PRIMARY KEY
+);
+
 CREATE TABLE IF NOT EXISTS contractor_grants (
   person_id TEXT NOT NULL REFERENCES contractor_people(id) ON DELETE CASCADE,
   thread_id TEXT NOT NULL,
@@ -636,6 +640,8 @@ const VISIBLE_MESSAGE_SQL = visibleMessageSql();
 
 const GRANTED_SQL = `contractor_grants g
   JOIN contractor_people p ON p.id = g.person_id AND p.enabled = 1 AND p.removed_at IS NULL`;
+
+const MAX_DRAFT_HISTORY = 200;
 
 /** What the contractor sees as waiting. A send that failed before it left puts the draft back. */
 const WAITING_DRAFT_SQL = `(d.state = 'pending' OR (d.state = 'approved' AND d.reported IS NULL
@@ -3362,8 +3368,21 @@ export class SqliteStore {
   listContractorDrafts(filter: { readonly state?: ContractorDraftState; readonly personId?: string } = {}): ContractorDraftRecord[] {
     const rows = this.db.prepare(`
       SELECT * FROM contractor_drafts WHERE state = COALESCE(?, state) AND person_id = COALESCE(?, person_id)
-      ORDER BY created_at DESC, id DESC LIMIT 200
-    `).all(filter.state ?? null, filter.personId ?? null) as SqlRow[];
+      ORDER BY created_at DESC, id DESC LIMIT ?
+    `).all(filter.state ?? null, filter.personId ?? null, filter.state === "pending" ? -1 : MAX_DRAFT_HISTORY) as SqlRow[];
+    return rows.map((row) => this.mapContractorDraft(row));
+  }
+
+  /** The person's drafts in conversations they can open: each one that waits, and the newest others. */
+  listVisibleContractorDrafts(personId: string): ContractorDraftRecord[] {
+    const rows = this.db.prepare(`
+      WITH visible AS (
+        SELECT d.*, ${WAITING_DRAFT_SQL} AS waiting FROM contractor_drafts d JOIN ${GRANTED_SQL}
+        WHERE d.person_id = ? AND g.person_id = d.person_id AND g.thread_id = d.thread_id AND d.created_at >= g.visible_from)
+      SELECT * FROM visible WHERE waiting
+        OR id IN (SELECT id FROM visible WHERE NOT waiting ORDER BY created_at DESC, id DESC LIMIT ${MAX_DRAFT_HISTORY})
+      ORDER BY created_at DESC, id DESC
+    `).all(personId) as SqlRow[];
     return rows.map((row) => this.mapContractorDraft(row));
   }
 
@@ -3508,15 +3527,20 @@ export class SqliteStore {
     return row ? this.mapContractorPerson(row as SqlRow) : null;
   }
 
-  /** Also true for someone who is off or was removed. */
+  /** Also true for someone who is off or was removed, and for an address they had before. */
   wasEverContractor(email: string): boolean {
-    return this.db.prepare("SELECT 1 FROM contractor_people WHERE email = ?").get(email) !== undefined;
+    return this.db.prepare("SELECT 1 FROM contractor_emails WHERE email = ?").get(email) !== undefined;
+  }
+
+  private rememberContractorEmail(email: string): void {
+    this.db.prepare("INSERT OR IGNORE INTO contractor_emails (email) VALUES (?)").run(email);
   }
 
   addContractorPerson(person: Pick<ContractorPerson, "id" | "name" | "email">, now: number): void {
     this.withTransaction(() => {
       this.db.prepare("INSERT INTO contractor_people (id, name, email, created_at) VALUES (?, ?, ?, ?)")
         .run(person.id, person.name, person.email, now);
+      this.rememberContractorEmail(person.email);
       this.addContractorChange(person, "person_added", now);
     });
   }
@@ -3525,6 +3549,7 @@ export class SqliteStore {
     this.withTransaction(() => {
       this.db.prepare("UPDATE contractor_people SET name = ?, email = ?, enabled = ?, mcp_enabled = ? WHERE id = ?")
         .run(after.name, after.email, Number(after.enabled), Number(after.mcpEnabled), after.id);
+      this.rememberContractorEmail(after.email);
       if (after.name !== before.name || after.email !== before.email) this.addContractorChange(after, "person_updated", now);
       if (after.enabled !== before.enabled) this.addContractorChange(after, after.enabled ? "access_on" : "access_off", now);
       if (after.mcpEnabled !== before.mcpEnabled) this.addContractorChange(after, after.mcpEnabled ? "mcp_on" : "mcp_off", now);

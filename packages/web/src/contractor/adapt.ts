@@ -147,28 +147,34 @@ export function toSearchHit(hit: ContractorSearchHit, query: string): SearchHit 
   };
 }
 
-/** Puts the newest page after the earlier messages that were already loaded. */
+/**
+ * Puts the newest page after the earlier messages that were already loaded. A page without more before it is everything
+ * this person can see. After a change of their start date the earlier messages can be hidden now, so they are dropped.
+ */
 export function mergeLatest(
   current: ContractorMessagesResponse | undefined,
   page: ContractorMessagesResponse,
 ): ContractorMessagesResponse {
   const first = page.messages[0];
-  if (!current || !first) return page;
+  if (!current || !first || page.more === null || current.visibleFrom !== page.visibleFrom) return page;
   const inPage = new Set(page.messages.map(({ id }) => id));
   // Without a shared message there is a gap, and joining the two would hide the messages in between.
   if (!current.messages.some(({ id }) => inPage.has(id))) return page;
   const start = current.messages.findIndex(({ id }) => id === first.id);
   const earlier = (start >= 0 ? current.messages.slice(0, start) : current.messages.filter((m) => m.sentAt < first.sentAt))
     .filter(({ id }) => !inPage.has(id));
-  return earlier.length ? { messages: [...earlier, ...page.messages], more: current.more } : page;
+  return earlier.length ? { ...page, messages: [...earlier, ...page.messages], more: current.more } : page;
 }
 
+/** Puts the page from before `before` in front. It is dropped when the messages changed in the meantime and it no longer fits. */
 export function mergeEarlier(
   current: ContractorMessagesResponse,
   page: ContractorMessagesResponse,
+  before: string,
 ): ContractorMessagesResponse {
+  if (current.more !== before || current.visibleFrom !== page.visibleFrom) return current;
   const known = new Set(current.messages.map(({ id }) => id));
-  return { messages: [...page.messages.filter(({ id }) => !known.has(id)), ...current.messages], more: page.more };
+  return { ...page, messages: [...page.messages.filter(({ id }) => !known.has(id)), ...current.messages] };
 }
 
 /** Keeps the old value when nothing changed, so polling does not redraw or scroll. */

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ClientRoute, CommsThread, ContractorDraftView } from "@comms-hub/contracts";
 import {
   BriefcaseIcon,
@@ -38,7 +38,7 @@ import { DraftComposer } from "./DraftComposer";
 import { DraftsView } from "./DraftsView";
 import { createSearchHook, useConnection, useConversation, useInbox, type Track } from "./hooks";
 import { PendingDrafts } from "./PendingDrafts";
-import { restoreText } from "./unsent";
+import { restoreText, unsentKey } from "./unsent";
 
 type View = "needs-reply" | "all" | "clients" | "drafts" | "connect";
 
@@ -139,6 +139,7 @@ function Workspace({
   const [focusThreadId, setFocusThreadId] = useState<string | null>(null);
 
   const ownerName = me?.ownerName ?? NO_ACCOUNT_NAME;
+  const personId = me?.id;
   const threads = useMemo(() => (lists?.threads ?? []).map(toThread), [lists]);
   const channels = useMemo(() => (lists?.channels ?? []).map(toChannelHealth), [lists]);
   const clients = useMemo<ClientRoute[]>(() => {
@@ -191,11 +192,18 @@ function Workspace({
   const tabShown = useSyncExternalStore(subscribeShown, () => !document.hidden);
   const reading = tabShown && inboxShown && (wide || mobilePane === "thread") && !!conversation.page;
   const unreadCount = selectedThread?.unreadCount ?? 0;
+  const lastShownId = conversation.page?.messages.at(-1)?.id;
+  const markedId = useRef<string | null>(null);
   useEffect(() => {
-    if (!reading || !threadId || unreadCount === 0 || connection !== "open") return;
-    // A failure only leaves the number in the list. The next change tries again.
-    markRead(threadId).catch(() => {});
-  }, [reading, threadId, unreadCount, connection, markRead]);
+    if (!reading || !threadId || !lastShownId || unreadCount === 0 || connection !== "open") return;
+    // The count can include a message that is not on the screen yet, so the same last message is marked only once.
+    if (markedId.current === lastShownId) return;
+    markedId.current = lastShownId;
+    markRead(threadId, lastShownId).catch(() => {
+      // A failure only leaves the number in the list. The next change tries again.
+      markedId.current = null;
+    });
+  }, [reading, threadId, lastShownId, unreadCount, connection, markRead]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -259,11 +267,11 @@ function Workspace({
   const editDraft = useCallback(
     async (draft: ContractorDraftView) => {
       await withdrawDraft(draft);
-      restoreText(draft.threadId, draft.text);
+      if (personId) restoreText(unsentKey(personId, draft.threadId), draft.text);
       openThread(draft.threadId);
       setFocusThreadId(draft.threadId);
     },
-    [withdrawDraft, openThread],
+    [withdrawDraft, openThread, personId],
   );
 
   const pendingDrafts = useMemo(
@@ -465,10 +473,11 @@ function Workspace({
                 highlightMessageId={highlightMessageId}
                 className="min-h-0 flex-1"
                 composerSlot={
-                  threadId && (
+                  threadId && personId && (
                     <DraftComposer
                       key={threadId}
                       threadId={threadId}
+                      textKey={unsentKey(personId, threadId)}
                       ownerName={ownerName}
                       focus={focusThreadId === threadId}
                       onFocused={clearFocus}

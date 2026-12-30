@@ -7,6 +7,7 @@ import type {
   ContractorMessagesResponse,
   ContractorSearchResponse,
   ContractorThreadsResponse,
+  MarkContractorReadRequest,
   SaveContractorDraftRequest,
 } from "@comms-hub/contracts";
 
@@ -21,7 +22,8 @@ export interface ContractorClient {
   me(): Promise<ContractorMe>;
   threads(): Promise<ContractorThreadsResponse>;
   messages(threadId: string, before?: string): Promise<ContractorMessagesResponse>;
-  markRead(threadId: string): Promise<void>;
+  /** Marks everything up to this message as read. */
+  markRead(threadId: string, messageId: string): Promise<void>;
   drafts(): Promise<ContractorDraftsResponse>;
   saveDraft(threadId: string, request: SaveContractorDraftRequest): Promise<ContractorDraftView>;
   withdrawDraft(draftId: string): Promise<ContractorDraftView>;
@@ -74,6 +76,8 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 const at = (id: string) => encodeURIComponent(id);
+const postJson = (body: object): RequestInit =>
+  ({ method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
 
 export class HttpContractorClient implements ContractorClient {
   me() {
@@ -89,8 +93,9 @@ export class HttpContractorClient implements ContractorClient {
     return request<ContractorMessagesResponse>(`/api/threads/${at(threadId)}/messages${query}`);
   }
 
-  async markRead(threadId: string) {
-    await request(`/api/threads/${at(threadId)}/read`, { method: "POST" });
+  async markRead(threadId: string, messageId: string) {
+    const body: MarkContractorReadRequest = { messageId };
+    await request(`/api/threads/${at(threadId)}/read`, postJson(body));
   }
 
   drafts() {
@@ -98,11 +103,7 @@ export class HttpContractorClient implements ContractorClient {
   }
 
   async saveDraft(threadId: string, body: SaveContractorDraftRequest) {
-    const { draft } = await request<ContractorDraftViewResponse>(`/api/threads/${at(threadId)}/drafts`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    });
+    const { draft } = await request<ContractorDraftViewResponse>(`/api/threads/${at(threadId)}/drafts`, postJson(body));
     return draft;
   }
 

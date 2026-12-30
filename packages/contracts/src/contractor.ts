@@ -88,9 +88,17 @@ export interface UpdateContractorRequest {
   readonly mcpEnabled?: boolean;
 }
 
+export interface ContractorGrantChange {
+  readonly threadId: string;
+  /** `now` is the hub's own time when it stores the change. */
+  readonly visibleFrom: number | "now";
+  /** The start this change was based on, or null for a conversation that was not shared. If it is another one, nothing is stored. */
+  readonly expected?: number | null;
+}
+
 /** Adds or changes the conversations in `set` and takes away the ones in `remove`, all or nothing. */
 export interface UpdateContractorGrantsRequest {
-  readonly set?: readonly ContractorGrant[];
+  readonly set?: readonly ContractorGrantChange[];
   readonly remove?: readonly string[];
 }
 
@@ -115,6 +123,8 @@ export interface ListContractorThreadOptionsResponse {
 /* What a contractor's own page and tools receive. No field may hold a channel id, address or owner note. */
 
 export interface ContractorMe {
+  /** The same for every login of this person, so the page can keep one person's unsaved text from another. */
+  readonly id: string;
   readonly name: string;
   readonly ownerName: string;
   /** The address for MCP clients, or null when this person may not use it. */
@@ -174,6 +184,13 @@ export interface ContractorMessageView {
 export interface ContractorMessagesResponse {
   readonly messages: readonly ContractorMessageView[];
   readonly more: string | null;
+  /** The start of what this person can see. Pages with different starts do not belong together. */
+  readonly visibleFrom: number;
+}
+
+/** Marks everything up to this message as read. */
+export interface MarkContractorReadRequest {
+  readonly messageId: string;
 }
 
 export type ContractorDraftViewState = "waiting" | "approved" | "sent" | "not_approved" | "withdrawn";

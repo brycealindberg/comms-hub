@@ -80,6 +80,7 @@ export function useInbox(client: ContractorClient, track: Track) {
   const [state, setState] = useState<InboxState>({ me: null, lists: null, drafts: [], error: null });
   const latest = useRef(0);
   const busy = useRef(false);
+  const personId = useRef<string | null>(null);
 
   const load = useCallback(
     async (isPoll: boolean) => {
@@ -89,6 +90,12 @@ export function useInbox(client: ContractorClient, track: Track) {
       let update: (old: InboxState) => InboxState;
       try {
         const [me, lists, { drafts }] = await track(Promise.all([client.me(), client.threads(), client.drafts()]));
+        if (personId.current !== null && personId.current !== me.id) {
+          // Someone else signed in, in another tab. Nothing that is open here is theirs.
+          window.location.reload();
+          return;
+        }
+        personId.current = me.id;
         update = (old) => keepIfSame(old, {
           me: keepIfSame(old.me, me),
           lists: keepIfSame(old.lists, lists),
@@ -118,15 +125,8 @@ export function useInbox(client: ContractorClient, track: Track) {
   );
 
   const markRead = useCallback(
-    async (threadId: string) => {
-      await track(client.markRead(threadId));
-      setState((old) => old.lists ? {
-        ...old,
-        lists: {
-          ...old.lists,
-          threads: old.lists.threads.map((thread) => thread.id === threadId ? { ...thread, unreadCount: 0 } : thread),
-        },
-      } : old);
+    async (threadId: string, messageId: string) => {
+      await track(client.markRead(threadId, messageId));
       refresh();
     },
     [client, track, refresh],
@@ -163,7 +163,10 @@ export function useConversation(client: ContractorClient, track: Track, threadId
         });
         setProblem(null);
       } catch (error) {
-        if (request === latest.current) setProblem({ threadId, error: toError(error), asked: false });
+        if (request !== latest.current) return;
+        setProblem({ threadId, error: toError(error), asked: false });
+        // It is not shared any more, so what was loaded must not stay or come back later.
+        if (error instanceof ContractorApiError && error.status === 404) setPages(({ [threadId]: _, ...others }) => others);
       } finally {
         if (request === latest.current) busy.current = false;
       }
@@ -182,7 +185,7 @@ export function useConversation(client: ContractorClient, track: Track, threadId
       const earlier = await track(client.messages(threadId, more));
       setPages((old) => {
         const current = old[threadId];
-        return current ? { ...old, [threadId]: mergeEarlier(current, earlier) } : old;
+        return current ? { ...old, [threadId]: mergeEarlier(current, earlier, more) } : old;
       });
       setProblem(null);
     } catch (error) {

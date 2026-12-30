@@ -1,4 +1,4 @@
-import type { ClientRoute, ContractorPerson, ContractorThreadOption } from "@comms-hub/contracts";
+import type { ClientRoute, ContractorGrantChange, ContractorPerson, ContractorThreadOption } from "@comms-hub/contracts";
 import { AlertTriangleIcon, SearchIcon } from "lucide-react";
 import { useState } from "react";
 
@@ -14,7 +14,7 @@ import { useThreadOptions } from "@/hooks/use-thread-options";
 import { cn } from "@/lib/utils";
 
 import { formatChannelLabel } from "../channelMeta";
-import { UNSORTED, blockReason, clientLabel, count, errorText, startToTime, type StartValue } from "./peopleMeta";
+import { UNSORTED, blockReason, clientLabel, count, errorText, toVisibleFrom, type StartValue } from "./peopleMeta";
 import { StartDateField } from "./StartDateField";
 import { ThreadOptionText } from "./ThreadOptionText";
 
@@ -22,7 +22,7 @@ export interface AddConversationsSheetProps {
   person: ContractorPerson;
   clients: readonly ClientRoute[];
   channels: readonly string[];
-  onAdd: (options: readonly ContractorThreadOption[], visibleFrom: number) => Promise<void>;
+  onAdd: (options: readonly ContractorThreadOption[], visibleFrom: ContractorGrantChange["visibleFrom"]) => Promise<void>;
   onClose: () => void;
 }
 
@@ -49,6 +49,8 @@ export function AddConversationsSheet({ person, clients, channels, onAdd, onClos
   const clientName = clientItems.find(({ value }) => value === clientId)?.label;
   const shared = new Set(person.grants.map(({ threadId }) => threadId));
   const canAdd = (option: ContractorThreadOption) => option.blocked === null && !shared.has(option.id);
+  // One that was shared from another window in the meantime is not added again.
+  const chosen = [...selected.values()].filter(canAdd);
 
   const toggle = (option: ContractorThreadOption, on: boolean) =>
     setSelected((old) => {
@@ -64,12 +66,12 @@ export function AddConversationsSheet({ person, clients, channels, onAdd, onClos
   };
 
   const add = async () => {
-    const visibleFrom = startToTime(start);
-    if (visibleFrom === null || selected.size === 0 || saving) return;
+    const visibleFrom = toVisibleFrom(start);
+    if (visibleFrom === null || chosen.length === 0 || saving) return;
     setSaving(true);
     setSaveError(null);
     try {
-      await onAdd([...selected.values()], visibleFrom);
+      await onAdd(chosen, visibleFrom);
     } catch (err) {
       setSaveError(errorText(err));
       setSaving(false);
@@ -212,19 +214,19 @@ export function AddConversationsSheet({ person, clients, channels, onAdd, onClos
             )}
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               <span className="text-sm tabular-nums" role="status">
-                {selected.size} selected
+                {chosen.length} selected
               </span>
-              {selected.size > 0 && (
+              {chosen.length > 0 && (
                 <Button variant="ghost" size="sm" disabled={saving} onClick={() => setSelected(new Map())}>
                   Clear
                 </Button>
               )}
               <Button
                 className="ml-auto"
-                disabled={saving || selected.size === 0 || startToTime(start) === null}
+                disabled={saving || chosen.length === 0 || toVisibleFrom(start) === null}
                 onClick={() => void add()}
               >
-                {saving ? "Adding…" : selected.size === 0 ? "Add" : `Add ${count(selected.size, "conversation")}`}
+                {saving ? "Adding…" : chosen.length === 0 ? "Add" : `Add ${count(chosen.length, "conversation")}`}
               </Button>
             </div>
           </div>
