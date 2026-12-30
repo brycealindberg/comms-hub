@@ -211,6 +211,7 @@ export class CommsHub {
   private readonly transcribing = new Set<string>();
   private readonly pendingTranscriptions = new Set<Promise<void>>();
   private readonly pendingSends = new Set<Promise<SendMessageResponse>>();
+  private refusesSends = false;
   private readonly adapters = new Map<ChannelId, ChannelAdapter>();
   private readonly pollTimers = new Map<ChannelId, ReturnType<typeof setTimeout>>();
   private readonly realtimeStops: (() => void)[] = [];
@@ -411,8 +412,9 @@ export class CommsHub {
     }
   }
 
-  /** Waits until every send in progress has its result saved. A send that never answers keeps this waiting. */
+  /** Refuses new sends and waits until each one in progress has its result saved, however long that takes. */
   async finishSends(): Promise<void> {
+    this.refusesSends = true;
     await Promise.allSettled(this.pendingSends);
   }
 
@@ -1586,6 +1588,7 @@ export class CommsHub {
   }
 
   async sendMessage(req: SendMessageRequest): Promise<SendMessageResponse> {
+    if (this.refusesSends) throw new HubError(503, "hub_stopping", "The hub is stopping, so nothing was sent");
     const sending = this.sendPreparedMessage(req);
     this.pendingSends.add(sending);
     try {

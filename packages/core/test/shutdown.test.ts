@@ -84,23 +84,29 @@ test("an event stream opened while closing does not hold the server open", async
   assert.equal(await settledWithin(closed, 2_000), true);
 });
 
-test("shutDown saves the result of a send in progress first", async (t) => {
+test("shutDown saves the result of a send in progress first and starts no other", async (t) => {
   let start = () => {};
   const started = new Promise<void>((resolve) => { start = resolve; });
   let deliver = (_result: AdapterSendResult) => {};
   const delivered = new Promise<AdapterSendResult>((resolve) => { deliver = resolve; });
-  const { hub } = await setup(t, {
+  const { hub, sent } = await setup(t, {
     onSend: () => {
       start();
       return delivered;
     },
   });
   const { threadId, messageId } = receive(hub, "ana", { text: "Are we on for Friday?" });
-  const { draftId, textHash } = await hub.prepareMessage({ threadId, text: "Yes, Friday works", sinceMessageId: messageId });
-  const sending = hub.sendMessage({ draftId, textHash, clientRequestId: randomUUID() });
+  const prepare = async (text: string) => {
+    const { draftId, textHash } = await hub.prepareMessage({ threadId, text, sinceMessageId: messageId });
+    return { draftId, textHash, clientRequestId: randomUUID() };
+  };
+  const next = await prepare("See you there");
+  const sending = hub.sendMessage(await prepare("Yes, Friday works"));
   await started;
   const stopped = shutDown([], hub, 2_000);
   assert.equal(await settledWithin(stopped, 50), false, "stopped before the send had a result");
+  await assert.rejects(hub.sendMessage(next), { code: "hub_stopping" });
+  assert.equal(sent.length, 1);
 
   deliver({ outcome: "sent", externalMessageId: "sent-1", ts: NOW });
   assert.equal((await sending).outbox.state, "sent");
