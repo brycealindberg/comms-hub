@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import {
   CommsHubApiError,
   CommsHubClient,
@@ -607,6 +607,150 @@ test("PolicyGate: money lock, exact textHash mismatch, duplicate send (24h & 10m
   assert.equal(errPrep.verdict.allow, false);
   assert.equal(errPrep.verdict.hardBlocked, true);
   assert.ok(errPrep.verdict.findings.some((f) => f.severity === "error" && f.stage === "gate_error"));
+});
+
+const delivered = (externalMessageId: string, channel = "whatsapp"): InboundEvent => ({
+  kind: "message.delivered", channel, accountId: "default", externalThreadId: "!room1:wa", externalMessageId,
+});
+
+async function sendUnconfirmed(t: TestContext, ids: string[], opts: {
+  duringSend?: (hub: ReturnType<typeof createMemoryHub>) => void;
+  dbPath?: string;
+} = {}) {
+  const hub = createMemoryHub({ config: {
+    channels: { whatsapp: { enabled: true, allowSends: true } }, server: { dbPath: opts.dbPath ?? ":memory:" },
+  } });
+  t.after(() => hub.stop());
+  hub.registerAdapter(makeFakeCloudAdapter({
+    onSend: async () => {
+      await Promise.resolve();
+      opts.duringSend?.(hub);
+      return {
+        outcome: "uncertain", error: "Bridge did not confirm delivery",
+        pendingDelivery: { unconfirmedIds: ids, externalMessageId: ids.at(-1)! },
+      };
+    },
+  }).adapter);
+  const threadId = hub.ingestInboundEvent(makeInboundMsg()).thread!.id;
+  const events: CommsHubEvent[] = [];
+  hub.broker.subscribe(undefined, (event) => events.push(event));
+  const send = async (text: string) => {
+    const { draftId, textHash } = await hub.prepareMessage({ threadId, text });
+    return (await hub.sendMessage({ draftId, textHash, clientRequestId: randomUUID() })).outbox;
+  };
+  const outbox = await send("On my way");
+  const stored = () => hub.store.getOutboxByDraftId(outbox.draftId)!;
+  const pendingCount = () => hub.store.getThread(threadId)!.pendingOutboxCount;
+  return { hub, threadId, events, outbox, stored, pendingCount };
+}
+
+test("a late bridge confirmation turns an uncertain send into a sent one and announces it", async (t) => {
+  const { hub, threadId, events, outbox, stored, pendingCount } = await sendUnconfirmed(t, ["$one"]);
+  assert.deepEqual([outbox.state, pendingCount()], ["uncertain", 1]);
+  hub.ingestInboundEvent(makeInboundMsg({ msgExternalId: "$one", isFromMe: true, text: "On my way", ts: Date.now() }));
+  assert.deepEqual([stored().state, pendingCount()], ["uncertain", 1], "an echo alone proves nothing");
+  hub.ingestInboundEvent(delivered("$other"));
+  hub.ingestInboundEvent(delivered("$one", "instagram"));
+  assert.equal(stored().state, "uncertain");
+
+  events.length = 0;
+  hub.ingestInboundEvent(delivered("$one"));
+  const sent = stored();
+  assert.deepEqual([sent.state, sent.externalMessageId, sent.error, pendingCount()], ["sent", "$one", null, 0]);
+  assert.deepEqual(events.map((e) => e.kind), ["outbox.updated", "thread.updated"]);
+  const [updated, thread] = events;
+  assert.ok(updated?.kind === "outbox.updated" && thread?.kind === "thread.updated");
+  assert.deepEqual([updated.outbox.state, updated.outbox.externalMessageId], ["sent", "$one"]);
+  assert.deepEqual([thread.thread.id, thread.thread.pendingOutboxCount], [threadId, 0]);
+  assert.equal(hub.getThreadMessages(threadId).messages.filter((m) => m.isFromMe).length, 1);
+
+  events.length = 0;
+  hub.ingestInboundEvent(delivered("$one"));
+  assert.deepEqual(events, [], "a repeated confirmation changes nothing");
+});
+
+test("a confirmed send whose echo never came is stored as a message", async (t) => {
+  const { hub, threadId } = await sendUnconfirmed(t, ["$one"]);
+  hub.ingestInboundEvent(delivered("$one"));
+  const mine = hub.getThreadMessages(threadId).messages.filter((m) => m.isFromMe);
+  assert.deepEqual(mine.map((m) => [m.externalId, m.text]), [["$one", "On my way"]]);
+});
+
+test("a send in several parts stays uncertain until the bridge confirms each one", async (t) => {
+  const { hub, events, stored, pendingCount } = await sendUnconfirmed(t, ["$one", "$two"]);
+  events.length = 0;
+  hub.ingestInboundEvent(delivered("$two"));
+  hub.ingestInboundEvent(delivered("$two"));
+  assert.deepEqual([stored().state, stored().externalMessageId, pendingCount(), events.length], ["uncertain", null, 1, 0]);
+  hub.ingestInboundEvent(delivered("$one"));
+  assert.deepEqual([stored().state, stored().externalMessageId, pendingCount()], ["sent", "$two", 0]);
+});
+
+test("a confirmation that arrives before the uncertain result is saved still counts", async (t) => {
+  const all = await sendUnconfirmed(t, ["$one", "$two"], {
+    duringSend: (hub) => ["$one", "$two"].forEach((id) => hub.ingestInboundEvent(delivered(id))),
+  });
+  assert.deepEqual([all.outbox.state, all.outbox.externalMessageId, all.outbox.error], ["sent", "$two", null]);
+  assert.equal(all.pendingCount(), 0);
+
+  const some = await sendUnconfirmed(t, ["$one", "$two"], { duringSend: (hub) => hub.ingestInboundEvent(delivered("$one")) });
+  assert.equal(some.outbox.state, "uncertain");
+  some.hub.ingestInboundEvent(delivered("$two"));
+  assert.equal(some.stored().state, "sent");
+});
+
+test("a send left uncertain before a hub restart is still confirmed after it", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "hub-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, "hub.sqlite");
+  const { hub, outbox } = await sendUnconfirmed(t, ["$one", "$two"], { dbPath });
+  hub.ingestInboundEvent(delivered("$one"));
+  await hub.stop();
+  const store = new SqliteStore(dbPath);
+  t.after(() => store.close());
+  assert.equal(store.confirmDelivery("whatsapp", "default", "!room1:wa", "$two", Date.now())?.outbox.state, "sent");
+  assert.equal(store.getOutboxByDraftId(outbox.draftId)?.externalMessageId, "$two");
+});
+
+test("a SUCCESS in a different room or account with a colliding id does not reconcile an uncertain send", async (t) => {
+  const { hub, stored, pendingCount } = await sendUnconfirmed(t, ["$one"]);
+  assert.deepEqual([stored().state, pendingCount()], ["uncertain", 1]);
+  hub.ingestInboundEvent({
+    kind: "message.delivered", channel: "whatsapp", accountId: "default",
+    externalThreadId: "!other-room:wa", externalMessageId: "$one",
+  });
+  assert.deepEqual([stored().state, pendingCount()], ["uncertain", 1], "another room's id does not count");
+  hub.ingestInboundEvent({
+    kind: "message.delivered", channel: "whatsapp", accountId: "other-account",
+    externalThreadId: "!room1:wa", externalMessageId: "$one",
+  });
+  assert.deepEqual([stored().state, pendingCount()], ["uncertain", 1], "another account's id does not count");
+  hub.ingestInboundEvent(delivered("$one"));
+  assert.equal(stored().state, "sent", "the real room and account do count");
+});
+
+test("a late confirmation keeps newer inbound messages' unread count", async (t) => {
+  const { hub, threadId, stored } = await sendUnconfirmed(t, ["$one"]);
+  const laterTs = Date.now() + 60_000;
+  hub.ingestInboundEvent(makeInboundMsg({ msgExternalId: "$in1", text: "first new", ts: laterTs }));
+  hub.ingestInboundEvent(makeInboundMsg({ msgExternalId: "$in2", text: "second new", ts: laterTs + 1 }));
+  const before = hub.store.getThread(threadId)!.unreadCount;
+  assert.ok(before >= 2, `expected unread >= 2 before confirmation, got ${before}`);
+  hub.ingestInboundEvent(delivered("$one"));
+  assert.equal(stored().state, "sent");
+  assert.equal(hub.store.getThread(threadId)!.unreadCount, before,
+    "unread is preserved across a late confirmation");
+});
+
+test("an uncertain send never shows the ids it waits for", async (t) => {
+  const { hub, threadId, events, outbox, stored } = await sendUnconfirmed(t, ["$one", "$two"]);
+  const { clientRequestId, draftId, textHash } = outbox;
+  const retried = await hub.sendMessage({ draftId, textHash, clientRequestId: clientRequestId! });
+  assert.deepEqual([retried.deduplicated, retried.outbox.externalMessageId], [true, null]);
+  assert.equal(outbox.externalMessageId, null);
+  const shown = JSON.stringify([outbox, retried, stored(), hub.getThreadMessages(threadId), events]);
+  assert.match(shown, /"uncertain"/);
+  assert.doesNotMatch(shown, /\$one|\$two|pendingDelivery|unconfirmedIds/);
 });
 
 test("Cloud adapter uncertain failure + Mac Edge queued -> pull -> ack lifecycle", async () => {

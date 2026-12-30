@@ -97,6 +97,7 @@ const ONE_REACTION_CHANNELS: ReadonlySet<string> = new Set(["whatsapp", "imessag
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MAC_EDGE_TTL_MS = 60_000;
 const EDGE_BACKFILL_CHUNK = 25;
+const MAX_EARLY_CONFIRMATIONS = 1000;
 const yieldToEventLoop = (): Promise<void> => new Promise<void>(resolve => setImmediate(resolve));
 
 const CUSTOM_EDGE_PREFIX = "edge:";
@@ -186,6 +187,10 @@ export interface CommsHubOptions {
   readonly syncTimeoutMs?: number;
 }
 
+const confirmationKey = (
+  channel: ChannelId, accountId: string, externalThreadId: string, externalMessageId: string,
+): string => `${channel}\n${accountId}\n${externalThreadId}\n${externalMessageId}`;
+
 function toAttachment(rec: StoredAttachmentRecord): CommsAttachment {
   const { id, externalId, name, mime, size, transcript, transcriptStatus } = rec;
   return {
@@ -211,6 +216,8 @@ export class CommsHub {
   private readonly transcribing = new Set<string>();
   private readonly pendingTranscriptions = new Set<Promise<void>>();
   private readonly pendingSends = new Set<Promise<SendMessageResponse>>();
+  /** Confirmations that came while a send was running. Its result may not be saved yet. */
+  private readonly earlyConfirmations = new Set<string>();
   private refusesSends = false;
   private readonly adapters = new Map<ChannelId, ChannelAdapter>();
   private readonly pollTimers = new Map<ChannelId, ReturnType<typeof setTimeout>>();
@@ -743,6 +750,7 @@ export class CommsHub {
   ingestInboundEvent(ev: InboundEvent): {
     thread: CommsThread | null; ingested: boolean; created?: boolean; transcription?: Promise<void>;
   } {
+    if (ev.kind === "message.delivered") return this.confirmDelivery(ev);
     if (this.stt && ev.kind === "message.upserted" && !ev.message.isFromMe) {
       const attachments = ev.message.attachments.map(a => {
         if (a.transcript || !a.mime?.startsWith("audio/")) return a;
@@ -1595,6 +1603,7 @@ export class CommsHub {
       return await sending;
     } finally {
       this.pendingSends.delete(sending);
+      if (this.pendingSends.size === 0) this.earlyConfirmations.clear();
     }
   }
 
@@ -1841,11 +1850,13 @@ export class CommsHub {
         error: err instanceof Error ? err.message : String(err),
       };
     }
+    result = this.applyEarlyConfirmations(draft, result);
 
     const finalOutbox = this.store.updateOutbox(draft.draftId, {
       state: result.outcome,
       externalMessageId: result.externalMessageId ?? null,
       error: result.error ?? null,
+      pendingDelivery: result.pendingDelivery,
       now: this.nowFn(),
     })!;
     this.publishSendResult(finalOutbox);
@@ -1858,6 +1869,42 @@ export class CommsHub {
     }
 
     return { outbox: finalOutbox, deduplicated: false };
+  }
+
+  private applyEarlyConfirmations(
+    draft: InternalOutboxRecord, result: AdapterSendResult,
+  ): AdapterSendResult {
+    if (result.outcome !== "uncertain" || !result.pendingDelivery) return result;
+    const { unconfirmedIds: ids, ...receipt } = result.pendingDelivery;
+    const room = receipt.externalThreadId ?? draft.externalThreadId;
+    const unconfirmedIds = ids.filter((id) =>
+      !this.earlyConfirmations.has(confirmationKey(draft.channel, draft.accountId, room, id)));
+    return unconfirmedIds.length === 0 ? { outcome: "sent", ...receipt }
+      : { ...result, pendingDelivery: { ...receipt, unconfirmedIds } };
+  }
+
+  private confirmDelivery(
+    { channel, accountId, externalThreadId, externalMessageId }: Extract<InboundEvent, { kind: "message.delivered" }>,
+  ): { thread: CommsThread | null; ingested: boolean } {
+    if (this.pendingSends.size > 0) {
+      const [oldest] = this.earlyConfirmations;
+      if (oldest && this.earlyConfirmations.size >= MAX_EARLY_CONFIRMATIONS) this.earlyConfirmations.delete(oldest);
+      this.earlyConfirmations.add(confirmationKey(channel, accountId, externalThreadId, externalMessageId));
+    }
+    const confirmed = this.store.confirmDelivery(channel, accountId, externalThreadId, externalMessageId, this.nowFn());
+    if (!confirmed) return { thread: null, ingested: false };
+    const { draft, outbox, receipt } = confirmed;
+    this.publishSendResult(outbox);
+    if (receipt.externalThreadId || receipt.recipientIds) this.store.adoptNewChat(draft.threadId, receipt);
+    const target = this.store.getThread(draft.threadId);
+    if (!target) return { thread: null, ingested: true };
+    const voice = draft.options.audio && this.store.getAttachment(draft.options.audio.audioAttachmentId);
+    this.recordSentOutboundMessage(draft, target, {
+      externalMessageId: receipt.externalMessageId, startedAt: draft.createdAt,
+    }, voice ? toAttachment(voice) : undefined);
+    const thread = this.store.getThread(target.id)!;
+    this.broker.publish({ kind: "thread.updated", thread });
+    return { thread, ingested: true };
   }
 
   private publishSendResult(outbox: OutboxRecord): void {
@@ -1891,7 +1938,6 @@ export class CommsHub {
         title: thread.title,
         isGroup: thread.isGroup,
         participantHandles: thread.participantHandles,
-        unreadCount: 0,
       },
       message: {
         externalId: extId,
