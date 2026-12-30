@@ -34,6 +34,7 @@ import {
   getHeader,
   parseAddressEmails,
   parseSender,
+  splitAddressList,
   type GmailMessagePart,
   type Rfc2822AttachmentInput,
 } from "./mime.ts";
@@ -202,11 +203,21 @@ interface GmailThreadListResponse {
   readonly nextPageToken?: string;
 }
 
+interface GmailLabelChange {
+  readonly message?: { readonly id: string; readonly threadId: string };
+  readonly labelIds?: readonly string[];
+}
+
+/** Labels of an email that a contractor must never see. The hub has to hear about these as soon as they change. */
+const HIDING_LABELS: readonly string[] = ["DRAFT", "TRASH", "SPAM"];
+
 interface GmailHistoryResponse {
   readonly history?: readonly {
     readonly id?: string;
     readonly messagesAdded?: readonly { readonly message?: { readonly id: string; readonly threadId: string } }[];
     readonly messagesDeleted?: readonly { readonly message?: { readonly id: string; readonly threadId: string } }[];
+    readonly labelsAdded?: readonly GmailLabelChange[];
+    readonly labelsRemoved?: readonly GmailLabelChange[];
   }[];
   readonly historyId?: string;
   readonly nextPageToken?: string;
@@ -331,13 +342,25 @@ function parseMessageTimestamp(msg: GmailMessageResource): number {
   return 0;
 }
 
+/** Who wrote an email and wants the answer, without the account itself. `send` and the hub's preview both use this. */
+function replySenders(
+  account: ResolvedGmailAccount, headers: GmailMessagePart["headers"],
+): { readonly name: string | null; readonly email: string }[] {
+  const selfEmail = normalizeEmail(account.email);
+  const from = getHeader(headers, "From");
+  const replyTo = getHeader(headers, "Reply-To");
+  // A Reply-To often leaves out the name that the From has.
+  const named = [replyTo, from].flatMap(splitAddressList).map(parseSender).filter(({ display, email }) => display !== email);
+  return parseAddressEmails(replyTo ?? from).filter((address) => address !== selfEmail)
+    .map((address) => ({ name: named.find(({ email }) => email === address)?.display ?? null, email: address }));
+}
+
 function buildThreadAndMessages(
   account: ResolvedGmailAccount,
   thread: GmailThreadResource,
 ): {
   readonly threadUpsert: InboundThreadUpsert;
   readonly messages: readonly Omit<CommsMessage, "id" | "threadId">[];
-  readonly maxHistoryId?: string;
 } {
   const selfEmail = normalizeEmail(account.email);
   const rawMessages = [...(thread.messages ?? [])].sort(
@@ -349,12 +372,10 @@ function buildThreadAndMessages(
   let subjectTitle = "";
   let unreadCount = 0;
   let lastMessageAt = 0;
-  let maxHistoryId: string | undefined = thread.historyId;
 
   const mapped: Omit<CommsMessage, "id" | "threadId">[] = [];
 
   for (const raw of rawMessages) {
-    maxHistoryId = compareHistoryIds(maxHistoryId, raw.historyId);
     const headers = raw.payload?.headers;
     const fromRaw = getHeader(headers, "From");
     const toRaw = getHeader(headers, "To");
@@ -421,6 +442,7 @@ function buildThreadAndMessages(
         references: references ?? null,
         to: toEmails,
         cc: ccEmails,
+        replyTo: replySenders(account, headers),
         labelIds: [...labelIds],
         historyId: raw.historyId ?? null,
         snippet: raw.snippet ?? null,
@@ -443,7 +465,7 @@ function buildThreadAndMessages(
     unreadCount,
   };
 
-  return { threadUpsert, messages: mapped, maxHistoryId };
+  return { threadUpsert, messages: mapped };
 }
 
 export class GmailAdapter implements ChannelAdapter {
@@ -879,7 +901,8 @@ export class GmailAdapter implements ChannelAdapter {
     cursorAccounts: Record<string, string>,
   ): AsyncGenerator<InboundEvent> {
     const profile = await this.requestJson<GmailProfileResponse>(account, "/users/me/profile");
-    let highestHistoryId: string | undefined = profile.historyId;
+    // WARNING: The cursor is the history from before the listing, as in the incremental sync.
+    const { historyId } = profile;
 
     const queryParams = new URLSearchParams({
       maxResults: String(this.maxThreadsPerSync),
@@ -909,10 +932,9 @@ export class GmailAdapter implements ChannelAdapter {
         throw err;
       }
       this.threadToAccount.set(thread.id, account.accountId);
-      const { threadUpsert, messages, maxHistoryId } = buildThreadAndMessages(account, thread);
-      highestHistoryId = compareHistoryIds(highestHistoryId, maxHistoryId);
-      if (highestHistoryId) {
-        this.recordCursor(cursorAccounts, account.accountId, highestHistoryId);
+      const { threadUpsert, messages } = buildThreadAndMessages(account, thread);
+      if (historyId) {
+        this.recordCursor(cursorAccounts, account.accountId, historyId);
       }
       const serialized = serializeCursor(cursorAccounts);
 
@@ -928,8 +950,8 @@ export class GmailAdapter implements ChannelAdapter {
       }
     }
 
-    if (highestHistoryId) {
-      this.recordCursor(cursorAccounts, account.accountId, highestHistoryId);
+    if (historyId) {
+      this.recordCursor(cursorAccounts, account.accountId, historyId);
     }
     this.markAccountHealthy(account.accountId, true);
   }
@@ -943,6 +965,17 @@ export class GmailAdapter implements ChannelAdapter {
     let latestHistoryId: string | undefined = startHistoryId;
     const addedThreadIds = new Set<string>();
     const deletedEntries: { externalThreadId: string; externalMessageId: string }[] = [];
+    const labelChanges: Extract<InboundEvent, { kind: "message.labels" }>[] = [];
+    const noteLabels = (change: "added" | "removed", entries: readonly GmailLabelChange[] = []) => {
+      for (const { message, labelIds } of entries) {
+        const labels = labelIds?.filter((label) => HIDING_LABELS.includes(label)) ?? [];
+        if (!message || labels.length === 0) continue;
+        labelChanges.push({
+          kind: "message.labels", channel: "gmail", accountId: account.accountId,
+          externalThreadId: message.threadId, externalMessageId: message.id, [change]: labels,
+        });
+      }
+    };
 
     do {
       const qs = new URLSearchParams({
@@ -950,6 +983,8 @@ export class GmailAdapter implements ChannelAdapter {
         historyTypes: "messageAdded",
       });
       qs.append("historyTypes", "messageDeleted");
+      qs.append("historyTypes", "labelAdded");
+      qs.append("historyTypes", "labelRemoved");
       if (pageToken) {
         qs.set("pageToken", pageToken);
       }
@@ -976,6 +1011,8 @@ export class GmailAdapter implements ChannelAdapter {
             addedThreadIds.add(added.message.threadId);
           }
         }
+        noteLabels("added", entry.labelsAdded);
+        noteLabels("removed", entry.labelsRemoved);
         for (const del of entry.messagesDeleted ?? []) {
           if (del.message?.id && del.message?.threadId) {
             deletedEntries.push({
@@ -993,6 +1030,9 @@ export class GmailAdapter implements ChannelAdapter {
         historyId ? { ...cursorAccounts, [account.accountId]: historyId } : cursorAccounts,
       );
 
+    // First, because an email that is read again below has the labels of this moment, which are newer than these.
+    yield* labelChanges;
+
     for (const threadId of addedThreadIds) {
       let thread: GmailThreadResource;
       try {
@@ -1007,8 +1047,9 @@ export class GmailAdapter implements ChannelAdapter {
         throw err;
       }
       this.threadToAccount.set(thread.id, account.accountId);
-      const { threadUpsert, messages, maxHistoryId } = buildThreadAndMessages(account, thread);
-      latestHistoryId = compareHistoryIds(latestHistoryId, maxHistoryId);
+      // WARNING: The cursor stays at the listed history. This thread can be newer, and a label that changed elsewhere in
+      // between would never be reported again.
+      const { threadUpsert, messages } = buildThreadAndMessages(account, thread);
       const nextCursor = nextCursorFor(latestHistoryId);
       for (const msg of messages) {
         yield {
@@ -1326,18 +1367,16 @@ export class GmailAdapter implements ChannelAdapter {
   }
 
   private replyRecipients(account: ResolvedGmailAccount, headers: ReplyContext["headers"]): string[] {
-    const selfEmail = normalizeEmail(account.email);
-    const candidateFrom = parseAddressEmails(
-      getHeader(headers, "Reply-To") ?? getHeader(headers, "From"),
-    );
-    const externalSenders = candidateFrom.filter((addr) => addr !== selfEmail);
+    const externalSenders = replySenders(account, headers).map(({ email }) => email);
     if (externalSenders.length > 0) {
       return externalSenders;
     }
+    const selfEmail = normalizeEmail(account.email);
     const toRecipients = parseAddressEmails(getHeader(headers, "To")).filter(
       (addr) => addr !== selfEmail,
     );
-    return toRecipients.length === 0 ? candidateFrom : toRecipients;
+    return toRecipients.length > 0 ? toRecipients
+      : parseAddressEmails(getHeader(headers, "Reply-To") ?? getHeader(headers, "From"));
   }
 
   private async loadSendAttachments(
@@ -1490,6 +1529,14 @@ export class GmailAdapter implements ChannelAdapter {
       };
     }
 
+    const { expectedRecipient } = req;
+    if (expectedRecipient !== undefined && (mode !== "reply" || req.cc?.length || !req.replyToExternalId)) {
+      return {
+        outcome: "failed_before_send",
+        error: "A reply with an expected recipient must answer one named email, without copies",
+      };
+    }
+
     let target: ThreadTarget;
     try {
       target = this.resolveThreadTarget(req.accountId, req.externalThreadId);
@@ -1586,6 +1633,15 @@ export class GmailAdapter implements ChannelAdapter {
       return {
         outcome: "failed_before_send",
         error: `Could not resolve recipient for Gmail thread ${req.externalThreadId}`,
+      };
+    }
+
+    // WARNING: This is the last check before the email leaves. The owner approved this one address and no other.
+    if (expectedRecipient !== undefined && (isNewConversation || toRecipients.length !== 1 ||
+        toRecipients[0] !== normalizeEmail(expectedRecipient))) {
+      return {
+        outcome: "failed_before_send",
+        error: `Not sent. The reply would go to ${toRecipients.join(", ")}, and the expected recipient was ${expectedRecipient || "empty"}`,
       };
     }
 

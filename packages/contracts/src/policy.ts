@@ -199,6 +199,12 @@ export interface SendMessageResponse {
 
 export type ContractorDraftState = "pending" | "approved" | "rejected" | "withdrawn";
 
+/** The one person an email reply goes to, taken from the email's Reply-To, or else its From. */
+export interface ContractorDraftRecipient {
+  readonly name: string | null;
+  readonly address: string;
+}
+
 /** A reply written by a contractor. Nothing is sent until the owner approves it. */
 export interface ContractorDraft {
   readonly id: string;
@@ -211,6 +217,11 @@ export interface ContractorDraft {
   readonly state: ContractorDraftState;
   /** The text the owner approved, which can differ from `text`. */
   readonly sentText: string | null;
+  /**
+   * Who a pending email reply goes to right now. A newer email can change it. Null on other channels, after the decision,
+   * and while the conversation has nobody to answer.
+   */
+  readonly recipient: ContractorDraftRecipient | null;
   /** The latest attempt to send it, if there was one. */
   readonly delivery: { readonly state: OutboxState; readonly error: string | null } | null;
   readonly reason: string | null;
@@ -229,6 +240,8 @@ export interface ApproveContractorDraftRequest {
   readonly threadId: string;
   /** The exact text the owner saw or edited. */
   readonly text: string;
+  /** The address the owner saw. Email needs it, and a reply that would now go to another one is not sent. */
+  readonly recipient?: string;
   readonly clientRequestId: string;
   readonly confirmations?: GateApprovals;
   readonly overrideStyleReason?: string;

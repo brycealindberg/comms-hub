@@ -74,6 +74,8 @@ export async function setup(t: TestContext, opts: {
   readonly config?: CommsHubConfigInput;
   readonly onSend?: (req: AdapterSendRequest) => Promise<AdapterSendResult> | AdapterSendResult;
   readonly withoutAdapter?: boolean;
+  /** What the channel holds of a conversation when the hub reads it again. */
+  readonly onHistory?: (externalId: string) => Promise<readonly CommsMessage[]> | readonly CommsMessage[];
 } = {}) {
   const clock = { now: NOW };
   const channels = ["whatsapp", "gmail"];
@@ -107,10 +109,13 @@ export async function setup(t: TestContext, opts: {
         lastError: null, queueDepth: 0, capabilities: CAPS, details: { accountId: "default" },
       }),
       async *syncSince() {},
-      fetchThreadHistory: async (externalId) => ({
-        schema: MSGSCHEMA_VERSION, channel, thread: { externalId, title: externalId, isGroup: false }, messages: [],
-        count: 0, complete: true, truncated: false, more: null,
-      }),
+      fetchThreadHistory: async (externalId) => {
+        const messages = await opts.onHistory?.(externalId) ?? [];
+        return {
+          schema: MSGSCHEMA_VERSION, channel, thread: { externalId, title: externalId, isGroup: false }, messages,
+          count: messages.length, complete: true, truncated: false, more: null,
+        };
+      },
       downloadAttachment: async (file) => ({
         bytes: Buffer.from(`bytes of ${file.name}`), mime: file.mime ?? "application/octet-stream", name: file.name ?? "file",
       }),
@@ -205,6 +210,18 @@ export function receive(hub: CommsHub, room: string, message: MessageInput, over
   const threadId = hub.ingestInboundEvent(event).thread!.id;
   const row = database(hub).prepare("SELECT id FROM messages WHERE thread_id = ? AND external_id = ?").get(threadId, externalId);
   return { threadId, messageId: String(row!.id) };
+}
+
+/** Stores one email the way the Gmail adapter does. `answers` is who a plain reply to it goes to. */
+export function receiveMail(hub: CommsHub, message: MessageInput & {
+  readonly labelIds?: readonly string[];
+  readonly answers?: readonly { readonly name: string | null; readonly email: string }[] | null;
+}, room = "mail", over: { readonly title?: string; readonly isGroup?: boolean } = {}) {
+  const { labelIds = ["INBOX"], answers = [{ name: "Ana Lopez", email: "ana@example.test" }], ...rest } = message;
+  return receive(hub, room, {
+    subject: "Launch plan", senderId: "ana@example.test", ...rest,
+    extra: { labelIds, ...(answers && { replyTo: answers }), ...rest.extra },
+  }, { channel: "gmail", title: "Launch plan", ...over });
 }
 
 export function database(hub: CommsHub): DatabaseSync {

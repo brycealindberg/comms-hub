@@ -169,6 +169,7 @@ function Workspace({
     (selectedClientId ? null : threads[0]) ??
     null;
   const threadId = selectedThread?.id ?? null;
+  const replyTo = lists?.threads.find((thread) => thread.id === threadId)?.replyTo ?? null;
   if (lists && threadId !== selectedThreadId) {
     // The choice is kept, so a new order after the next poll cannot open another conversation.
     setSelectedThreadId(threadId);
@@ -470,6 +471,7 @@ function Workspace({
                       key={threadId}
                       threadId={threadId}
                       ownerName={ownerName}
+                      replyTo={replyTo}
                       focus={focusThreadId === threadId}
                       onFocused={clearFocus}
                       onSave={saveDraft}

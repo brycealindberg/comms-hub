@@ -112,6 +112,8 @@ export interface StoredAttachmentRecord {
 }
 
 export interface DraftOptions {
+  /** The one address the owner approved for a contractor's email reply. */
+  expectedRecipient?: string;
   profileId?: string;
   replyMode?: ReplyMode;
   excludeRecipients?: string[];
@@ -216,7 +218,7 @@ export interface ActionLedgerRecord {
 }
 
 export interface IngestResult {
-  readonly kind: "created" | "updated" | "deleted" | "reaction" | "read" | "noop";
+  readonly kind: "created" | "updated" | "deleted" | "reaction" | "labels" | "read" | "noop";
   readonly thread: CommsThread | null;
   readonly message?: CommsMessage;
 }
@@ -607,14 +609,18 @@ CREATE TABLE IF NOT EXISTS contractor_changes (
 `;
 
 /**
- * WARNING: Do not add email. A reply there goes to whoever the newest mail in the thread names, an unsent draft or a
- * forward included, and an email repeats older text that no date limit can hide.
+ * WARNING: Email has rules of its own. An email repeats older text that no date limit can hide, so it is shared only as a
+ * whole (`GRANTED_SQL`). Drafts, trash and spam stay hidden (`HIDDEN_MAIL_SQL`). A reply goes only to the one address the
+ * owner approved (`contractor/recipient.ts`).
  */
-export const CONTRACTOR_CHANNELS: readonly ChannelId[] = ["whatsapp", "slack", "upwork", "imessage"];
+export const CONTRACTOR_CHANNELS: readonly ChannelId[] = ["whatsapp", "slack", "upwork", "imessage", "gmail"];
 
 export const CONTRACTOR_DRAFT_NOT_SENT = "Not sent. The contractor's draft is still waiting for approval";
 
 const DATED_SQL = "(m.channel <> 'imessage' OR json_extract(m.extra_json, '$.dated') = 1)";
+
+const HIDDEN_MAIL_SQL = `(m.channel = 'gmail' AND EXISTS (
+  SELECT 1 FROM json_each(m.extra_json, '$.labelIds') label WHERE UPPER(label.value) IN ('DRAFT', 'TRASH', 'SPAM')))`;
 
 /** Every id that a message prepared at or before `visibleFrom` can be stored under. */
 const EARLIER_SENT_IDS_SQL = `(
@@ -627,15 +633,18 @@ const EARLIER_SENT_IDS_SQL = `(
  * exactly at `visibleFrom` does not count. An iMessage without a date has the time of its import, so only one marked as
  * dated counts. A sent message can have the time its report was written, so its draft must be newer than `visibleFrom` too.
  * The Mac can report a sent message by either of its two ids.
+ * The labels of an email are checked on every read, so one that is moved to the trash is gone at once.
  */
 const visibleMessageSql = (after = ":visibleFrom") => `
-  m.thread_id = :threadId AND m.ts > ${after} AND ${DATED_SQL}
+  m.thread_id = :threadId AND m.ts > ${after} AND ${DATED_SQL} AND NOT ${HIDDEN_MAIL_SQL}
   AND m.external_id NOT IN ${EARLIER_SENT_IDS_SQL}
   AND (m.sent_external_id IS NULL OR m.sent_external_id NOT IN ${EARLIER_SENT_IDS_SQL})`;
 const VISIBLE_MESSAGE_SQL = visibleMessageSql();
 
+/** The config file and an older version can hold an email grant with a date. It gives nothing. */
 const GRANTED_SQL = `contractor_grants g
-  JOIN contractor_people p ON p.id = g.person_id AND p.enabled = 1 AND p.removed_at IS NULL`;
+  JOIN contractor_people p ON p.id = g.person_id AND p.enabled = 1 AND p.removed_at IS NULL
+  JOIN threads shared ON shared.id = g.thread_id AND (shared.channel <> 'gmail' OR g.visible_from = 0)`;
 
 /** What the contractor sees as waiting. A send that failed before it left puts the draft back. */
 const WAITING_DRAFT_SQL = `(d.state = 'pending' OR (d.state = 'approved' AND d.reported IS NULL
@@ -2075,6 +2084,34 @@ export class SqliteStore {
     return contacts;
   }
 
+  /** Null when the message already has exactly these labels. */
+  private changeMessageLabels(id: string, added: readonly string[] = [], removed: readonly string[] = []): CommsMessage | null {
+    const { extra } = this.getMessageById(id)!;
+    const before = Array.isArray(extra?.labelIds) ? extra.labelIds.map(String) : [];
+    const after = [...new Set([...before.filter((label) => !removed.includes(label)), ...added])];
+    if (after.length === before.length && after.every((label) => before.includes(label))) return null;
+    this.db.prepare("UPDATE messages SET extra_json = ? WHERE id = ?").run(JSON.stringify({ ...extra, labelIds: after }), id);
+    return this.getMessageById(id);
+  }
+
+  /** Takes over what the channel says now about the messages the hub holds. New ones are left to the sync, which announces them. */
+  refreshMessageExtras(thread: CommsThread, messages: readonly CommsMessage[]): void {
+    this.withTransaction(() => {
+      for (const { externalId, extra } of messages) {
+        const row = this.findExternalMessage(thread.channel, thread.accountId, externalId);
+        if (!row || !extra) continue;
+        this.db.prepare("UPDATE messages SET extra_json = ? WHERE id = ?")
+          .run(JSON.stringify({ ...this.getMessageById(String(row.id))!.extra, ...extra }), String(row.id));
+      }
+    });
+  }
+
+  /** Every message of the conversation that the hub holds gets the label. */
+  labelThread(threadId: string, label: string): CommsMessage[] {
+    return this.withTransaction(() => (this.db.prepare("SELECT id FROM messages WHERE thread_id = ?").all(threadId) as SqlRow[])
+      .flatMap(({ id }) => this.changeMessageLabels(String(id), [label]) ?? []));
+  }
+
   ingestEvent(ev: InboundEvent, options?: { live: boolean }): IngestResult {
     return this.withTransaction(() => {
       if (ev.cursor) {
@@ -2341,6 +2378,12 @@ export class SqliteStore {
         const row = this.findExternalMessage(ev.channel, ev.accountId, ev.externalMessageId);
         const message = row && this.setMessageReactions(String(row.id), ev.reactions);
         return message ? { kind: "reaction", thread: this.getThread(message.threadId), message } : { kind: "noop", thread: null };
+      }
+
+      if (ev.kind === "message.labels") {
+        const row = this.findExternalMessage(ev.channel, ev.accountId, ev.externalMessageId);
+        const message = row && this.changeMessageLabels(String(row.id), ev.added, ev.removed);
+        return message ? { kind: "labels", thread: this.getThread(message.threadId), message } : { kind: "noop", thread: null };
       }
 
       if (ev.kind === "message.reaction" || ev.kind === "message.edited") {
@@ -3247,6 +3290,24 @@ export class SqliteStore {
     const row = this.db.prepare(`SELECT * FROM messages m WHERE (id = ? OR external_id = ?) AND ${VISIBLE_MESSAGE_SQL}`)
       .get({ threadId: thread.id, visibleFrom }, idOrExternalId, idOrExternalId) as SqlRow | undefined;
     return row ? this.mapMessageRow(row, thread) : null;
+  }
+
+  /** The newest message from someone else that a contractor who sees this conversation whole can see. */
+  newestVisibleFromOthers(thread: CommsThread): CommsMessage | null {
+    const row = this.db.prepare(`
+      SELECT * FROM messages m WHERE ${VISIBLE_MESSAGE_SQL} AND m.is_from_me = 0 AND m.deleted = 0 ORDER BY ts DESC, id DESC LIMIT 1
+    `).get({ threadId: thread.id, visibleFrom: 0 }) as SqlRow | undefined;
+    return row ? this.mapMessageRow(row, thread) : null;
+  }
+
+  /** The stored title can be the subject of a hidden email. Then the oldest visible subject takes its place. */
+  visibleMailTitle(thread: CommsThread): string {
+    const hidden = this.db.prepare(`SELECT 1 FROM messages m WHERE m.thread_id = ? AND ${HIDDEN_MAIL_SQL} LIMIT 1`).get(thread.id);
+    if (!hidden) return thread.title;
+    const row = this.db.prepare(`
+      SELECT m.subject FROM messages m WHERE ${VISIBLE_MESSAGE_SQL} AND m.subject <> '' ORDER BY m.ts, m.id LIMIT 1
+    `).get({ threadId: thread.id, visibleFrom: 0 }) as SqlRow | undefined;
+    return row ? String(row.subject) : "";
   }
 
   /**

@@ -155,7 +155,7 @@ test("approving goes through the policy, sends the owner's exact text once, and 
   assert.equal(enabled, true);
   assert.deepEqual(drafts, [{
     id: draftId, personId: "sam", personName: "Sam Example", threadId, threadTitle: "Ana Lopez", channel: "whatsapp", text,
-    state: "pending", sentText: null, delivery: null, reason: null, createdAt: NOW, decidedAt: null,
+    state: "pending", sentText: null, recipient: null, delivery: null, reason: null, createdAt: NOW, decidedAt: null,
   }]);
 
   const edited = "Thanks Ana, the plan is ready now.";

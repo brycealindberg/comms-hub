@@ -160,11 +160,14 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
   ContractorDraft: obj({
     id: str, personId: str, personName: str, threadId: str, threadTitle: str, channel: str, text: str,
     state: oneOf(CONTRACTOR_DRAFT_STATES), sentText: nullable("string"),
+    recipient: {
+      ...orNull(obj({ name: nullable("string"), address: str })), description: "Who a pending email reply goes to right now.",
+    },
     delivery: orNull(obj({ state: str, error: nullable("string") })),
     reason: nullable("string"), createdAt: epochMs, decidedAt: orNull(epochMs),
   }),
   ContractorGrant: obj({
-    threadId: str, visibleFrom: { ...epochMs, description: "Epoch milliseconds. Messages dated at or before it stay hidden." },
+    threadId: str, visibleFrom: { ...epochMs, description: "Epoch milliseconds. Messages dated at or before it stay hidden. Always 0 for email." },
   }),
   Contractor: obj({
     id: str, name: str, email: str, enabled: bool, mcpEnabled: bool, createdAt: epochMs, lastSeenAt: orNull(epochMs),
@@ -174,7 +177,7 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     id: str, title: str, channel: str, clientId: str, clientName: nullable("string"), isGroup: bool, lastMessageAt: epochMs,
     lastMessagePreview: str, lastMessageSender: str,
     blocked: {
-      ...orNull(oneOf(["email", "unsupported_channel", "missing"])), description: "Why this conversation cannot be shared.",
+      ...orNull(oneOf(["unsupported_channel", "missing"])), description: "Why this conversation cannot be shared.",
     },
   }),
   ContractorChange: obj({
@@ -461,10 +464,11 @@ const OPERATIONS: readonly Operation[] = [
       body: body(obj({
         threadId: { type: "string", description: "The draft's threadId, as shown to the owner." },
         text: { type: "string", description: "The exact text to send." },
+        "recipient?": { type: "string", description: "The recipient's address, as shown to the owner. Required for email." },
         clientRequestId: { type: "string", format: "uuid", description: "Idempotency key." },
         "confirmations?": confirmations, "overrideStyleReason?": str,
       })),
-      responses: { 409: failure("Already decided, moved to another conversation, a reused request ID, or contractor access is off.") },
+      responses: { 409: failure("Already decided, moved to another conversation, now goes to another address, a reused request ID, or contractor access is off.") },
     }],
   ["post", "/api/contractor-drafts/{draftId}/reject", "rejectContractorDraft", "Contractor drafts",
     "Decline a contractor's draft", obj({ draft: ref("ContractorDraft") }), {
@@ -493,9 +497,9 @@ const OPERATIONS: readonly Operation[] = [
     ok, { responses: { 409: failure("Contractor access is off.") } }],
   ["put", "/api/contractors/{personId}/grants", "updateContractorGrants", "Contractors",
     "Share conversations with a contractor or stop sharing them", obj({ person: ref("Contractor") }), {
-      description: "All or nothing, with at most 500 conversations in a call. Email cannot be shared.",
+      description: "All or nothing, with at most 500 conversations in a call. Email is shared only as a whole, so its visibleFrom must be 0.",
       body: body(obj({ "set?": list(ref("ContractorGrant")), "remove?": list(str) })),
-      responses: { 409: failure("Contractor access is off.") },
+      responses: { 409: failure("Contractor access is off."), 503: failure("Email could not be read again, so nothing was changed.") },
     }],
   ["get", "/api/contractor-threads", "listContractorThreadOptions", "Contractors", "List conversations to share",
     obj({ threads: list(ref("ContractorThreadOption")), nextCursor: nullable("string") }), {

@@ -28,6 +28,11 @@ interface FakeGmailMessage {
   readonly payload: GmailMessagePart;
 }
 
+interface FakeLabelChange {
+  readonly message: { readonly id: string; readonly threadId: string };
+  readonly labelIds: readonly string[];
+}
+
 interface FakeGmailAccountStore {
   readonly email: string;
   readonly refreshToken: string;
@@ -39,6 +44,8 @@ interface FakeGmailAccountStore {
     readonly id: string;
     readonly messagesAdded?: readonly { readonly message: { readonly id: string; readonly threadId: string } }[];
     readonly messagesDeleted?: readonly { readonly message: { readonly id: string; readonly threadId: string } }[];
+    readonly labelsAdded?: readonly FakeLabelChange[];
+    readonly labelsRemoved?: readonly FakeLabelChange[];
   }[];
   forceHttpStatus?: number;
   forceOAuthStatus?: number;
@@ -1418,4 +1425,94 @@ test("gmail opens a new conversation for an address and returns the id Gmail gav
     externalThreadId: "thr_old", text: "A reply", isGroup: false,
   });
   assert.equal(reply.externalThreadId, undefined);
+});
+
+test("gmail reports when an email becomes or stops being a draft, trash or spam, before the emails it read again", async () => {
+  const store = makeSampleStore("alex@primary.dev", "rt_primary", "thr_labels");
+  const { adapter, harness } = makeAdapter([store]);
+  await drainSync(adapter);
+  const message = { id: "msg_thr_labels_1", threadId: "thr_labels" };
+  const other = { id: "msg_elsewhere", threadId: "thr_elsewhere" };
+  store.historyLog.push(
+    { id: "101", labelsAdded: [{ message, labelIds: ["TRASH", "Label_7"] }, { message: other, labelIds: ["STARRED"] }] },
+    { id: "102", labelsRemoved: [{ message, labelIds: ["TRASH"] }, { message: other, labelIds: ["UNREAD"] }] },
+    { id: "103", labelsAdded: [{ message: other, labelIds: ["SPAM"] }] },
+    { id: "104", messagesAdded: [{ message }] },
+  );
+  store.historyId = "104";
+  harness.requests.length = 0;
+  const events: InboundEvent[] = [];
+  for await (const ev of adapter.syncSince(JSON.stringify({ v: 1, accounts: { [store.email]: "100" } }))) events.push(ev);
+
+  const changes = events.flatMap((ev) => ev.kind === "message.labels"
+    ? [[ev.externalThreadId, ev.externalMessageId, ev.added ?? [], ev.removed ?? []]] : []);
+  assert.deepEqual(changes, [
+    ["thr_labels", message.id, ["TRASH"], []], ["thr_labels", message.id, [], ["TRASH"]], ["thr_elsewhere", other.id, ["SPAM"], []],
+  ]);
+  // The email as it is now has the last word.
+  assert.equal(events.at(-1)?.kind, "message.upserted");
+  assert.deepEqual(harness.requests.find(({ path }) => path === "/users/me/history")!.search.getAll("historyTypes"),
+    ["messageAdded", "messageDeleted", "labelAdded", "labelRemoved"]);
+  assert.ok(!harness.requests.some(({ path }) => path.includes("thr_elsewhere")), "a changed label must not import the conversation");
+});
+
+test("gmail stores who a plain reply to each email goes to, with the name and the exact address", async () => {
+  const store = makeSampleStore("alex@primary.dev", "rt_primary", "thr_who");
+  const add = (id: string, headers: { name: string; value: string }[]) => store.threads.get("thr_who")!.messages.push({
+    id, threadId: "thr_who", internalDate: "1730000100000",
+    payload: { mimeType: "text/plain", headers, body: { data: encodeBase64Url("Hi") } },
+  });
+  const from = { name: "From", value: "Alice Client <alice@client.io>" };
+  add("elsewhere", [from, { name: "Reply-To", value: "\"Support, Tickets\" <Tickets@Client.io>" }]);
+  add("two", [from, { name: "Reply-To", value: "alice@client.io, Bob <bob@client.io>" }]);
+  add("back-to-me", [from, { name: "Reply-To", value: "Alex <ALEX@primary.dev>" }, { name: "To", value: "Bob <bob@client.io>" }]);
+  add("bare", [from, { name: "Reply-To", value: "help@client.io" }]);
+  const { adapter } = makeAdapter([store]);
+  const { messages } = await adapter.fetchThreadHistory("thr_who", { accountId: store.email });
+  assert.deepEqual(Object.fromEntries(messages.map(({ externalId, extra }) => [externalId, extra?.replyTo])), {
+    msg_thr_who_1: [{ name: "Alice Client", email: "alice@client.io" }],
+    elsewhere: [{ name: "Support, Tickets", email: "tickets@client.io" }],
+    two: [{ name: "Alice Client", email: "alice@client.io" }, { name: "Bob", email: "bob@client.io" }],
+    "back-to-me": [],
+    bare: [{ name: null, email: "help@client.io" }],
+  });
+});
+
+test("gmail sends a reply with an expected recipient to that one address, or not at all", async () => {
+  const store = makeSampleStore("alex@primary.dev", "rt_primary", "thr_expect");
+  addGroupMessage(store, "thr_expect");
+  store.threads.get("thr_expect")!.messages.push({
+    id: "two", threadId: "thr_expect", internalDate: "1730000200000",
+    payload: {
+      mimeType: "text/plain", body: { data: encodeBase64Url("Hi") },
+      headers: [{ name: "From", value: "alice@client.io" }, { name: "Reply-To", value: "alice@client.io, bob@client.io" }],
+    },
+  });
+  const { adapter, harness } = makeAdapter([store]);
+  let n = 100;
+  const reply = (over: object) => adapter.send({
+    clientRequestId: `00000000-0000-4000-8000-000000000${n += 1}`, accountId: store.email, externalThreadId: "thr_expect",
+    text: "Friday works.", isGroup: false, replyMode: "reply", replyToExternalId: "msg_thr_expect_2",
+    expectedRecipient: "alice@client.io", ...over,
+  });
+  for (const [why, over] of Object.entries({
+    "someone else": { expectedRecipient: "bob@client.io" },
+    "an empty address": { expectedRecipient: "" },
+    "two recipients": { replyToExternalId: "two" },
+    "reply all": { replyMode: "reply_all" },
+    "forward": { replyMode: "forward_draft" },
+    "a copy": { cc: ["carol@client.io"] },
+    "no named email": { replyToExternalId: null },
+    "a new conversation": { externalThreadId: "alice@client.io" },
+  })) {
+    const refused = await reply(over);
+    assert.equal(refused.outcome, "failed_before_send", why);
+    assert.match(refused.error ?? "", /alice@client\.io|expected recipient/i, why);
+  }
+  assert.deepEqual([harness.sentPayloads.length, harness.drafts.length], [0, 0]);
+
+  assert.equal((await reply({ expectedRecipient: "Alice@Client.io" })).outcome, "sent");
+  const mail = harness.sentPayloads[0]!.decodedRfc2822;
+  assert.match(mail, /^To: alice@client\.io\r?$/m);
+  assert.doesNotMatch(mail, /^(?:cc|bcc):/im);
 });

@@ -209,17 +209,18 @@ test("the owner sees each shared conversation once, and why one no longer works"
   const ana = receive(hub, "ana", { text: "Hello" }, { title: "Ana Lopez" }).threadId;
   const mail = receive(hub, "mail", { text: "Hello" }, { channel: "gmail" }).threadId;
   const gone = receive(hub, "gone", { text: "Hello" }, { title: "Old chat" }).threadId;
+  const feed = receive(hub, "feed", { text: "Hello" }, { channel: "instagram" }).threadId;
   receive(hub, "private", { text: "Hello" });
-  share(person("sam", [ana, mail, gone]), person("kim", [ana]));
+  share(person("sam", [ana, mail, gone, feed]), person("kim", [ana]));
   database(hub).prepare("DELETE FROM threads WHERE id = ?").run(gone);
   await get("/api/me");
 
   const { enabled, pageUrl, people, threads } = await client.listContractors();
   assert.deepEqual([enabled, pageUrl], [true, PUBLIC_URL]);
-  assert.deepEqual(people.map(({ id, lastSeenAt, grants }) => [id, lastSeenAt, grants.length]), [["kim", null, 1], ["sam", NOW, 3]]);
+  assert.deepEqual(people.map(({ id, lastSeenAt, grants }) => [id, lastSeenAt, grants.length]), [["kim", null, 1], ["sam", NOW, 4]]);
   assert.deepEqual(new Set(threads.map(({ title, clientName, blocked }) => [title, clientName, blocked].join())),
-    new Set(["Ana Lopez,Acme,", "Talk with mail,Unsorted,email", "Old chat,,missing"]));
-  assert.equal(threads.length, 3);
+    new Set(["Ana Lopez,Acme,", "Talk with mail,Unsorted,", "Talk with feed,Unsorted,unsupported_channel", "Old chat,,missing"]));
+  assert.equal(threads.length, 4);
 });
 
 test("the owner finds conversations to share by title, client, person and channel, page by page", async (t) => {
@@ -243,7 +244,7 @@ test("the owner finds conversations to share by title, client, person and channe
     [{ channel: "slack" }, [two]], [{ channel: "gmail" }, [four]],
   ] as const) assert.deepEqual(await find(query), expected, JSON.stringify(query));
   const [email] = (await client.listContractorThreadOptions({ q: "Invoices" })).threads;
-  assert.equal(email!.blocked, "email");
+  assert.equal(email!.blocked, null);
 
   const seen: string[] = [];
   let cursor: string | undefined;

@@ -12,6 +12,7 @@ import type {
 import { HubError } from "../errors.ts";
 import { CONTRACTOR_DRAFT_NOT_SENT, type ContractorDraftRecord } from "../store/sqliteStore.ts";
 import { UUID_RE, type CommsHub } from "../supervisor/hub.ts";
+import { mailRecipient, type MailRecipient } from "./recipient.ts";
 
 const STATES: readonly string[] = ["pending", "approved", "rejected", "withdrawn"] satisfies ContractorDraftState[];
 const MAX_REASON_CHARS = 1000;
@@ -47,6 +48,7 @@ function toPublic(hub: CommsHub, draft: ContractorDraftRecord): ContractorDraft 
   const thread = hub.store.getThread(draft.threadId);
   const attempt = draft.outboxDraftId ? hub.store.getOutboxByDraftId(draft.outboxDraftId) : null;
   const delivered = draft.reported ?? attempt?.state;
+  const recipient = thread?.channel === "gmail" && draft.state === "pending" ? mailRecipient(hub.store, thread) : null;
   return {
     id: draft.id,
     personId: draft.personId,
@@ -57,6 +59,7 @@ function toPublic(hub: CommsHub, draft: ContractorDraftRecord): ContractorDraft 
     text: draft.text,
     state: draft.state,
     sentText: draft.sentText,
+    recipient: recipient && { name: recipient.name, address: recipient.address },
     delivery: attempt && (draft.state === "approved" || attempt.state === "failed_before_send")
       ? { state: delivered!, error: attempt.state === delivered ? attempt.error : null } : null,
     reason: draft.reason,
@@ -92,11 +95,27 @@ function retirePrepared(hub: CommsHub, outboxDraftId: string): void {
   if (outbox) hub.broker.publish({ kind: "outbox.updated", outbox });
 }
 
+/** WARNING: The reply answers the email this returns. The owner must have seen the address that email is answered at. */
+function approvedRecipient(hub: CommsHub, threadId: string, approved: unknown): MailRecipient | null {
+  const thread = hub.store.getThread(threadId);
+  if (thread?.channel !== "gmail") return null;
+  if (typeof approved !== "string" || !approved) {
+    throw new HubError(400, "invalid_request", "recipient is required for email. Send the address the owner saw");
+  }
+  const current = mailRecipient(hub.store, thread);
+  if (current?.address !== approved.trim().toLowerCase()) {
+    throw new HubError(409, "draft_recipient_changed", current
+      ? `This reply now goes to ${current.address}. Check it again`
+      : "This conversation no longer has an email from one person to answer. Check it again");
+  }
+  return current;
+}
+
 export async function approveContractorDraft(
   hub: CommsHub, id: string, body: unknown,
 ): Promise<ApproveContractorDraftResponse> {
   requireEnabled(hub);
-  const { threadId, text, clientRequestId, confirmations, overrideStyleReason } =
+  const { threadId, text, recipient, clientRequestId, confirmations, overrideStyleReason } =
     requireObject<ApproveContractorDraftRequest>(body);
   if (typeof threadId !== "string" || !threadId) throw new HubError(400, "invalid_request", "threadId is required");
   if (typeof text !== "string" || !text.trim()) throw new HubError(400, "invalid_request", "text is required");
@@ -111,11 +130,13 @@ export async function approveContractorDraft(
   if (draft.state !== "pending") throw alreadyDecided(draft);
   // The owner approved what was on the screen. After a merge the draft would go to a conversation they did not see.
   if (draft.threadId !== threadId) throw threadChanged();
+  const answered = approvedRecipient(hub, threadId, recipient);
 
   const isUnchanged = hub.store.threadHeadSeq(draft.threadId) === draft.threadHead;
   const prepared = await hub.prepareMessage({
     threadId: draft.threadId, text, sinceMessageId: (isUnchanged && draft.sinceMessageId) || SAW_NO_MESSAGE, source: "contractor",
-  }, id);
+    ...(answered && { replyToId: answered.messageId, replyMode: "reply" as const }),
+  }, id, answered?.address);
   if (prepared.verdict.hardBlocked) return { draft: toPublic(hub, draft), prepared };
   // In report mode the policy sends without asking. A message the contractor had not seen needs the owner's yes there too.
   const isRaceConfirmed = (confirmations as GateApprovals | undefined)?.raceOk === true;

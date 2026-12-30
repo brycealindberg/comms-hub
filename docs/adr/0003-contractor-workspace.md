@@ -3,7 +3,9 @@
 ## Context
 ADR 0002 gave contractors a plain page. Who saw what was a list in the config, so each change needed an edit and a restart. The page also looked nothing like the hub, and contractors could not use their own AI tools with it.
 
-The limits of ADR 0002 stay: a second listener with its own route table, exact conversations with a start date, drafts only, and the owner's approval through the unchanged `prepare` -> `send` gate.
+ADR 0002 also left out email, for two reasons: an email quotes older text that a start date cannot hide, and a reply can go to someone other than the person shown.
+
+The other limits of ADR 0002 stay: a second listener with its own route table, exact conversations with a start date, drafts only, and the owner's approval through the unchanged `prepare` -> `send` gate.
 
 ## Decision
 1. **Access lives in the database, and the owner manages it in the hub.**
@@ -31,8 +33,18 @@ The limits of ADR 0002 stay: a second listener with its own route table, exact c
 
    The page asks for new data every few seconds. There is no event stream, so no event can carry something a contractor may not see.
 4. **MCP uses the same login and the same limits.** Cloudflare Access managed OAuth signs the person in and passes the hub the same signed login as the page. The tools are `comms_list_threads`, `comms_read_thread`, `comms_search`, `comms_save_draft`, `comms_list_drafts` and `comms_withdraw_draft`. They call the same functions as the routes above. There is no tool that sends or approves. The owner can turn MCP off for one person.
+5. **Email (Gmail) can be shared, with rules of its own.**
+   - An email conversation is shared whole, because no date can hide what a later email quotes. The hub refuses a grant with any other `visibleFrom` than 0. A dated email grant that is already stored, from the config list for example, shows nothing.
+   - An email with the label `DRAFT`, `TRASH` or `SPAM` is never shown. The labels are checked on every read. The Gmail sync reports when one of them is added or removed, and the hub sets it itself when the owner moves a conversation to the trash. Before an email conversation is shared, the hub reads its labels from Gmail again. If that fails, nothing is shared.
+   - A reply goes to one address: the one that the newest visible email from someone else asks to be answered at, with `Reply-To` before `From`. If there is no such email, or it names more than one address, a draft cannot be saved.
+   - The owner sees that name and address under **Drafts to approve**, and the approval must name the address. If it is a different one by then, the approval is refused with `draft_recipient_changed`.
+   - The address travels with the message as `expectedRecipient`. The Gmail adapter works out the recipient again and sends nothing if it is not exactly that one. The draft then stays open.
+   - The page shows an email as text, like the owner's app. It loads no images from the email, which would tell the sender that it was read.
 
 ## Consequences
+- Addresses and names that are quoted inside a shared email are shown, because the whole conversation is shared.
+- A contractor's email reply is refused when another worker holds the Gmail account, because that worker's queue does not carry the approved address.
+- If the hub was off for so long that Gmail no longer has the changes since, a label from that time is missed until the email is read again.
 - An earlier version of the hub reads the config list again. After a rollback, access is what the config says. It shows a withdrawn draft to the contractor as approved, but it cannot send it.
 - Adding a person needs one step outside the hub: their email must also be allowed in the Cloudflare Access policy.
 - An owner who adds their own email as a contractor can no longer use their Cloudflare login for the hub, also after removing that person again. Their bearer token and Tailscale login still work.

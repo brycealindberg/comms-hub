@@ -2,7 +2,9 @@ import {
   blocksToPlainText,
   blocksToPreview,
   formatMessage,
+  formatMessagePlainText,
   stripReplyFallback,
+  truncatePreview,
   type BlockNode,
   type CommsAttachment,
   type CommsMessage,
@@ -100,26 +102,55 @@ function safeBlock(block: BlockNode, channel: string, keepLinks: boolean): Block
   }
 }
 
-/** The message without ids, as plain text and with its formatting. */
-export function messageBody(
-  { channel, deleted, extra, replyTo, text }: CommsMessage, names: Names = {},
-): { readonly text: string; readonly formatted: FormattedMessage | null } {
-  if (deleted) return { text: "", formatted: null };
+/** The message without ids. `own` is what this message says itself, without an email's signature and quoted text. */
+function cleanMessage(
+  { channel, deleted, extra, replyTo, text }: CommsMessage, names: Names,
+): { readonly own: string; readonly text: string; readonly formatted: FormattedMessage | null } {
+  if (deleted) return { own: "", text: "", formatted: null };
   const mentionNames = { ...names, ...extra?.mentionNames as Names | undefined };
   // A stored WhatsApp reply can still start with the message it answers, which may be from before `visibleFrom`.
   const own = channel === "slack" ? plainSlackTokens(text, mentionNames)
     : replyTo && /^> (?:\* )?<@/.test(text) ? stripReplyFallback(text) : text;
-  const { layout, emojiOnly, blocks: parsed } = formatMessage({ text: own, channel, mentionNames });
-  const plain = hideIds(channel, blocksToPlainText(parsed.map((block) => safeBlock(block, channel, false))));
-  const blocks = parsed.map((block) => safeBlock(block, channel, true));
-  const plainText = blocksToPlainText(blocks);
+  const parsed = formatMessage({ text: own, channel, mentionNames });
+  const { layout, emojiOnly } = parsed;
+  // Only an email is shared with all it quotes. In a chat a quote can be from before `visibleFrom`.
+  const { signature = null, quoted } = layout === "email" ? parsed : { quoted: null };
+  const clean = (keepLinks: boolean) => {
+    const cleanPart = <T extends { readonly blocks: readonly BlockNode[]; readonly rawText?: string }>(part: T): T => ({
+      ...part, blocks: part.blocks.map((block) => safeBlock(block, channel, keepLinks)),
+      ...(part.rawText !== undefined && { rawText: hideIds(channel, part.rawText) }),
+    });
+    return {
+      ...cleanPart({ blocks: parsed.blocks }),
+      ...(signature && { signature: cleanPart(signature) }),
+      quoted: quoted && { ...cleanPart(quoted), ...(quoted.attribution && { attribution: hideIds(channel, quoted.attribution) }) },
+    };
+  };
+  const allText = (message: ReturnType<typeof clean>) =>
+    formatMessagePlainText(message as FormattedMessage, { includeSignature: true, includeQuoted: true });
+  const plain = clean(false);
+  const linked = clean(true);
+  const plainText = allText(linked);
   // An id can be split over two nodes, where only the joined text shows it. The page then uses the plain text.
   const isClean = hideIds(channel, plainText) === plainText;
   return {
-    text: plain,
-    formatted: isClean
-      ? { channel, layout, blocks, quoted: null, emojiOnly, previewText: blocksToPreview(blocks), plainText } : null,
+    own: hideIds(channel, blocksToPlainText(plain.blocks)),
+    text: hideIds(channel, allText(plain)),
+    formatted: isClean ? { channel, layout, ...linked, emojiOnly, previewText: blocksToPreview(linked.blocks), plainText } : null,
   };
+}
+
+/** The message without ids, as plain text and with its formatting. */
+export function messageBody(
+  message: CommsMessage, names: Names = {},
+): { readonly text: string; readonly formatted: FormattedMessage | null } {
+  const { text, formatted } = cleanMessage(message, names);
+  return { text, formatted };
+}
+
+/** The start of the message on one line. */
+export function messagePreview(message: CommsMessage, names: Names = {}): string {
+  return truncatePreview(cleanMessage(message, names).own.replace(/\s+/g, " ").trim());
 }
 
 const CHAT_ADDRESS_RE = /@(?:s\.whatsapp\.net|c\.us|g\.us|lid)\b/i;

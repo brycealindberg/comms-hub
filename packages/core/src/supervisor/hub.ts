@@ -750,7 +750,7 @@ export class CommsHub {
       });
       return { thread: threadWithDecision, ingested: true, transcription };
     }
-    if (res.kind === "reaction" && res.message) {
+    if ((res.kind === "reaction" || res.kind === "labels") && res.message) {
       this.broker.publish({ kind: "message.updated", threadId: res.message.threadId, message: res.message });
       return { thread: threadWithDecision, ingested: true };
     }
@@ -1114,7 +1114,22 @@ export class CommsHub {
     if (result.ok && req.action === "mark_unread") {
       this.updateThreadState(threadId, { unreadCount: Math.max(1, thread.unreadCount) });
     }
+    const label = req.action === "trash" ? "TRASH" : req.action === "add_label" ? req.label!.trim().toUpperCase() : null;
+    if (result.ok && thread.channel === "gmail" && (label === "TRASH" || label === "SPAM")) {
+      // The next sync reports it too, but a contractor must not see these emails until then.
+      for (const message of this.store.labelThread(thread.id, label)) {
+        this.broker.publish({ kind: "message.updated", threadId: thread.id, message });
+      }
+    }
     return { ...result, threadId, action: req.action };
+  }
+
+  /** Reads the labels and senders of an email conversation again. An older version stored them once and never updated them. */
+  async refreshEmail(thread: CommsThread): Promise<void> {
+    const adapter = this.adapters.get(thread.channel);
+    if (!adapter) return;
+    const { messages } = await adapter.fetchThreadHistory(thread.externalId, { accountId: thread.accountId });
+    this.store.refreshMessageExtras(thread, messages);
   }
 
   async handleWebhook(req: AdapterWebhookRequest): Promise<number> {
@@ -1324,8 +1339,10 @@ export class CommsHub {
     return { thread: this.store.latestThreadForContact(contactId, channel) };
   }
 
-  /** `contractorDraftId` is not part of the request, so no caller of the API can set it. */
-  async prepareMessage(req: PrepareMessageRequest, contractorDraftId?: string): Promise<PrepareMessageResponse> {
+  /** `contractorDraftId` and `expectedRecipient` are not part of the request, so no caller of the API can set them. */
+  async prepareMessage(
+    req: PrepareMessageRequest, contractorDraftId?: string, expectedRecipient?: string,
+  ): Promise<PrepareMessageResponse> {
     if (!req || typeof req.threadId !== "string" || !req.threadId) {
       throw new HubError(400, "invalid_request", "threadId is required");
     }
@@ -1414,7 +1431,7 @@ export class CommsHub {
       attachmentIds: req.attachmentIds ?? [],
       sinceMessageId: req.sinceMessageId ?? null,
       voiceNote: voice,
-      options: { audio, profileId: profile.id, replyMode: req.replyMode, excludeRecipients: req.excludeRecipients, newChatTo },
+      options: { audio, profileId: profile.id, replyMode: req.replyMode, excludeRecipients: req.excludeRecipients, newChatTo, expectedRecipient },
       source: req.source ?? "api",
       contractorDraftId,
       verdict,
@@ -1489,7 +1506,7 @@ export class CommsHub {
       );
     }
 
-    const { audio, replyMode, excludeRecipients, profileId } = draft.options;
+    const { audio, replyMode, excludeRecipients, profileId, expectedRecipient } = draft.options;
     let preview: LoadedAttachment | null = null;
     if (draft.voiceNote) {
       if (!audio || typeof req.audioSha256 !== "string" || !safeEqualHex(req.audioSha256, audio.audioSha256)) {
@@ -1576,6 +1593,8 @@ export class CommsHub {
     if (targetHost === "mac-edge" || targetHost === "upwork-edge" || customEdge) {
       if (
         draft.voiceNote ||
+        // The worker's queue carries no expected recipient, so nobody would check the address.
+        expectedRecipient !== undefined ||
         replyMode === "reply_all" ||
         replyMode === "forward_draft" ||
         ((targetHost === "upwork-edge" || customEdge) && draft.attachmentIds.length > 0)
@@ -1665,6 +1684,7 @@ export class CommsHub {
       voiceNote: draft.voiceNote,
       kind: draft.voiceNote ? "voice" : "text",
       replyMode, excludeRecipients,
+      ...(expectedRecipient !== undefined && { expectedRecipient }),
       ...(audio && preview && {
         audioAttachmentId: audio.audioAttachmentId, audioBytes: Uint8Array.from(preview.bytes),
         audioMimeType: audio.audioMimeType, durationMs: audio.durationMs,

@@ -490,6 +490,14 @@ const CONTRACTOR_DRAFTS = [
     ago: 55 * MINUTE,
     text: "Hi Jonas, yes, 3 still works. I'll start with the new portal pages and leave time for questions.",
   },
+  {
+    id: "cdr_northstar_scope",
+    personId: "robin",
+    personName: "Robin Hale",
+    threadId: "thr_northstar_sow",
+    ago: 70 * MINUTE,
+    text: "Hi Maya,\n\nThe portal pages fit in the first sprint. We start on Monday with the partner login.\n\nBest,\nRobin",
+  },
 ];
 
 const DAY = 24 * HOUR;
@@ -524,6 +532,7 @@ const DEMO_PEOPLE: readonly (Omit<ContractorPerson, "createdAt" | "lastSeenAt" |
     addedAgo: 40 * DAY, seenAgo: 8 * MINUTE,
     shares: [
       ["thr_harbor_ops", 14 * DAY], ["thr_harbor_upwork", null], ["thr_northstar_jonas", 3 * DAY], ["thr_harbor_merged", 30 * DAY],
+      ["thr_northstar_sow", null], ["thr_older_7", 5 * DAY],
     ],
   },
   {
@@ -687,12 +696,20 @@ export class DemoCommsHubClient implements CommsHubClientLike {
     this.seedPendingOutbox(now);
     for (const { ago, ...draft } of CONTRACTOR_DRAFTS) {
       const { title, channel } = this.requireThread(draft.threadId);
+      const recipient = this.contractorRecipient(draft.threadId);
       this.contractorDrafts.set(draft.id, {
-        ...draft, threadTitle: title, channel, state: "pending", sentText: null, delivery: null, reason: null,
+        ...draft, threadTitle: title, channel, recipient, state: "pending", sentText: null, delivery: null, reason: null,
         createdAt: now - ago, decidedAt: null,
       });
     }
     this.seedPeople(now);
+  }
+
+  private contractorRecipient(threadId: string): ContractorDraft["recipient"] {
+    const thread = this.requireThread(threadId);
+    const from = this.messages.get(threadId)?.findLast((message) => !message.isFromMe);
+    const address = thread.participantHandles[0];
+    return thread.channel === "gmail" && from && address ? { name: from.sender, address } : null;
   }
 
   private seedPeople(now: number): void {
@@ -708,7 +725,7 @@ export class DemoCommsHubClient implements CommsHubClientLike {
         id: `thr_older_${i + 1}`, title, channel, clientId,
         clientName: clientId === "unsorted" ? null : clientName(clientId),
         isGroup: title !== sender, lastMessageAt: now - (i + 1) * 31 * HOUR, lastMessagePreview: preview,
-        lastMessageSender: sender, blocked: channel === "gmail" ? "email" : null,
+        lastMessageSender: sender, blocked: null,
       });
     });
     for (const { addedAgo, seenAgo, shares, ...person } of DEMO_PEOPLE) {
@@ -733,8 +750,7 @@ export class DemoCommsHubClient implements CommsHubClientLike {
       id, title: thread.title, channel: thread.channel, clientId: thread.clientId,
       clientName: thread.clientName ?? null, isGroup: thread.isGroup, lastMessageAt: thread.lastMessageAt,
       lastMessagePreview: thread.lastMessagePreview, lastMessageSender: thread.lastMessageSender,
-      blocked: thread.channel === "gmail" ? "email"
-        : ["whatsapp", "slack", "upwork", "imessage"].includes(thread.channel) ? null : "unsupported_channel",
+      blocked: ["whatsapp", "slack", "upwork", "imessage", "gmail"].includes(thread.channel) ? null : "unsupported_channel",
     };
   }
 
@@ -844,6 +860,9 @@ export class DemoCommsHubClient implements CommsHubClientLike {
     const { set = [], remove = [] } = req;
     if (set.some(({ threadId }) => this.threadOption(threadId)?.blocked !== null)) {
       throw new CommsHubApiError(400, "thread_not_shareable", "One of these conversations cannot be shared.");
+    }
+    if (set.some(({ threadId, visibleFrom }) => visibleFrom !== 0 && this.threadOption(threadId)?.channel === "gmail")) {
+      throw new CommsHubApiError(400, "invalid_request", "Email is shared only as a whole, so its visibleFrom must be 0.");
     }
     const at = Date.now();
     for (const grant of set) {
@@ -1475,6 +1494,9 @@ export class DemoCommsHubClient implements CommsHubClientLike {
     if (draft.threadId !== req.threadId) {
       throw new CommsHubApiError(409, "draft_thread_changed", "This draft now belongs to another conversation. Check it again");
     }
+    if (req.recipient !== draft.recipient?.address) {
+      throw new CommsHubApiError(409, "draft_recipient_changed", "The reply now goes to someone else. Check it again");
+    }
     const prepared = await this.prepareMessage({ threadId: draft.threadId, text: req.text }, signal);
     const { hardBlocked, requiredConfirmations } = prepared.verdict;
     if (hardBlocked || requiredConfirmations.some((kind) => !confirmed(kind, req))) return { draft, prepared };
@@ -1482,7 +1504,7 @@ export class DemoCommsHubClient implements CommsHubClientLike {
       { ...req, draftId: prepared.draftId, textHash: prepared.textHash }, signal,
     );
     const approved: ContractorDraft = {
-      ...draft, state: "approved", sentText: req.text, delivery: { state: outbox.state, error: outbox.error },
+      ...draft, recipient: null, state: "approved", sentText: req.text, delivery: { state: outbox.state, error: outbox.error },
       decidedAt: Date.now(),
     };
     this.contractorDrafts.set(draftId, approved);
@@ -1494,7 +1516,7 @@ export class DemoCommsHubClient implements CommsHubClientLike {
   ): Promise<RejectContractorDraftResponse> {
     checkAbort(signal);
     const rejected: ContractorDraft = {
-      ...this.requirePendingContractorDraft(draftId), state: "rejected", reason: req.reason ?? null,
+      ...this.requirePendingContractorDraft(draftId), recipient: null, state: "rejected", reason: req.reason ?? null,
       decidedAt: Date.now(),
     };
     this.contractorDrafts.set(draftId, rejected);

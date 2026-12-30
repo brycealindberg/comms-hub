@@ -18,6 +18,7 @@ import { requireEnabled, requireObject } from "./approvals.ts";
 
 const MAX_CHANGES = 100;
 const MAX_GRANTS_PER_CALL = 500;
+const EMAILS_READ_AT_ONCE = 5;
 const EMAIL_RE = /^[^\s@<>()[\]\\,;:"]+@[^\s@<>()[\]\\,;:"]+\.[^\s@<>()[\]\\,;:".]+$/;
 
 const invalid = (message: string) => new HubError(400, "invalid_request", message);
@@ -56,7 +57,7 @@ function toPublic(hub: CommsHub, person: ContractorPersonRecord): ContractorPers
 }
 
 function blockOf(channel: string): ContractorThreadOption["blocked"] {
-  return CONTRACTOR_CHANNELS.includes(channel) ? null : channel === "gmail" ? "email" : "unsupported_channel";
+  return CONTRACTOR_CHANNELS.includes(channel) ? null : "unsupported_channel";
 }
 
 function toOption(thread: CommsThread): ContractorThreadOption {
@@ -138,7 +139,9 @@ export function removeContractor(hub: CommsHub, id: string): { readonly ok: true
   return { ok: true };
 }
 
-export function updateContractorGrants(hub: CommsHub, id: string, body: unknown): ContractorPersonResponse {
+function readGrants(hub: CommsHub, id: string, body: unknown): {
+  readonly grants: readonly ContractorGrant[]; readonly remove: readonly string[];
+} {
   requireEnabled(hub);
   const { set = [], remove = [] } = requireObject<UpdateContractorGrantsRequest>(body);
   requirePerson(hub, id);
@@ -155,11 +158,37 @@ export function updateContractorGrants(hub: CommsHub, id: string, body: unknown)
     if (!Number.isInteger(visibleFrom) || Number(visibleFrom) < 0 || Number(visibleFrom) > now) {
       throw invalid("visibleFrom must be a time in milliseconds that is not in the future");
     }
+    if (thread.channel === "gmail" && visibleFrom !== 0) {
+      throw invalid(`Conversation ${thread.id} is email, which is shared only as a whole, so its visibleFrom must be 0`);
+    }
     return { threadId: thread.id, visibleFrom: Number(visibleFrom) };
   });
   const ids = [...grants.map(({ threadId }) => threadId), ...remove];
   if (ids.some((threadId) => typeof threadId !== "string")) throw invalid("remove must hold conversation ids");
   if (new Set(ids).size !== ids.length) throw invalid("Each conversation can be in the request only once");
-  hub.store.updateContractorGrants(id, grants, remove, now);
+  return { grants, remove };
+}
+
+/** An older version never heard when an email was moved to the trash, so each one is read again before it is shared. */
+async function refreshNewEmail(hub: CommsHub, id: string, grants: readonly ContractorGrant[]): Promise<void> {
+  const mails = grants.flatMap(({ threadId }) => {
+    const thread = hub.store.getThread(threadId);
+    return thread?.channel === "gmail" && hub.store.contractorVisibleFrom(id, threadId) === null ? [thread] : [];
+  });
+  try {
+    for (let i = 0; i < mails.length; i += EMAILS_READ_AT_ONCE) {
+      await Promise.all(mails.slice(i, i + EMAILS_READ_AT_ONCE).map((thread) => hub.refreshEmail(thread)));
+    }
+  } catch (err) {
+    console.error("comms-hub: could not read an email conversation again before sharing it:", err);
+    throw new HubError(503, "email_unavailable", "The email could not be read again, so nothing was changed. Try again later");
+  }
+}
+
+export async function updateContractorGrants(hub: CommsHub, id: string, body: unknown): Promise<ContractorPersonResponse> {
+  await refreshNewEmail(hub, id, readGrants(hub, id, body).grants);
+  // Reading email takes time, and what was true before it may have changed.
+  const { grants, remove } = readGrants(hub, id, body);
+  hub.store.updateContractorGrants(id, grants, remove, hub.nowFn());
   return { person: toPublic(hub, requirePerson(hub, id)) };
 }

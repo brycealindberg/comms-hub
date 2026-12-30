@@ -19,9 +19,9 @@ import type { PeopleAccessStore } from "@/lib/peopleAccessStore";
 
 import { AccessHistory } from "./AccessHistory";
 import { AddConversationsSheet } from "./AddConversationsSheet";
-import { PersonDialog, RemovePersonDialog, StartDateDialog } from "./PersonDialogs";
+import { PersonDialog, RemovePersonDialog, ShareWholeDialog, StartDateDialog } from "./PersonDialogs";
 import { ThreadOptionText } from "./ThreadOptionText";
-import { UNSORTED, blockReason, clientLabel, count, formatStart, notSaved, type Notify } from "./peopleMeta";
+import { UNSORTED, clientLabel, count, grantFor, grantNote, isSharedWhole, notSaved, type Notify } from "./peopleMeta";
 
 interface SharedThread {
   readonly grant: ContractorGrant;
@@ -175,8 +175,19 @@ export function PersonPage({
 
   const save = (work: Promise<void>) => void work.catch((err: unknown) => notify(notSaved(err)));
 
+  const share = (option: ContractorThreadOption) => {
+    notify({
+      tone: "success",
+      text: isSharedWhole(option)
+        ? `${person.name} can see the whole conversation ${option.title}.`
+        : `${person.name} can see ${option.title} from now on.`,
+    });
+    save(store.updateGrants(person.id, { set: [grantFor(option, Date.now())] }, [option]));
+  };
+
   const takeAway = (taken: readonly SharedThread[], what: string) => {
-    const back = taken.filter(({ option }) => option.blocked === null);
+    const back = taken.filter(({ grant, option }) =>
+      option.blocked === null && (grant.visibleFrom === 0 || !isSharedWhole(option)));
     notify({
       tone: "success",
       text: `${person.name} can no longer see ${what}.`,
@@ -274,16 +285,20 @@ export function PersonPage({
                     {group.threads.map(({ grant, option }) => (
                       <SharedRow
                         key={grant.threadId}
-                        note={
-                          option.blocked
-                            ? `${blockReason(option.blocked)}, so they don't see it`
-                            : grant.visibleFrom === 0
-                              ? "Sees all messages"
-                              : `Sees messages from ${formatStart(grant.visibleFrom)}`
-                        }
+                        note={grantNote(option, grant)}
                         actions={
                           <>
-                            {!option.blocked && (
+                            {!option.blocked && isSharedWhole(option) && grant.visibleFrom !== 0 && (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                aria-label={`Share whole conversation ${option.title}`}
+                                onClick={() => setDialog({ grant, option })}
+                              >
+                                Share whole
+                              </Button>
+                            )}
+                            {!option.blocked && !isSharedWhole(option) && (
                               <Button
                                 variant="outline"
                                 size="sm"
@@ -351,7 +366,7 @@ export function PersonPage({
               <div className="flex min-w-0 flex-col gap-0.5">
                 <h3 className="text-sm font-semibold">New in their clients</h3>
                 <p className="text-sm text-muted-foreground">
-                  Not shared yet. “Add” shares messages from now on. “Ignore” only hides it in this browser.
+                  Not shared yet. “Add” shares messages from now on, and email as a whole. “Ignore” only hides it in this browser.
                 </p>
               </div>
               {failed && (
@@ -384,12 +399,9 @@ export function PersonPage({
                                 variant="outline"
                                 size="sm"
                                 aria-label={`Add ${option.title}`}
-                                onClick={() => {
-                                  notify({ tone: "success", text: `${person.name} can see ${option.title} from now on.` });
-                                  save(store.updateGrants(
-                                    person.id, { set: [{ threadId: option.id, visibleFrom: Date.now() }] }, [option],
-                                  ));
-                                }}
+                                onClick={() => isSharedWhole(option)
+                                  ? setDialog({ grant: grantFor(option, 0), option })
+                                  : share(option)}
                               >
                                 Add
                               </Button>
@@ -423,7 +435,7 @@ export function PersonPage({
           onClose={() => setDialog(null)}
           onAdd={async (options, visibleFrom) => {
             await store.updateGrants(
-              person.id, { set: options.map(({ id }) => ({ threadId: id, visibleFrom })) }, options,
+              person.id, { set: options.map((option) => grantFor(option, visibleFrom)) }, options,
             );
             setDialog(null);
             notify({ tone: "success", text: `${count(options.length, "conversation")} added for ${person.name}.` });
@@ -451,7 +463,18 @@ export function PersonPage({
           }}
         />
       )}
-      {dialog !== null && typeof dialog === "object" && (
+      {dialog !== null && typeof dialog === "object" && isSharedWhole(dialog.option) && (
+        <ShareWholeDialog
+          title={dialog.option.title}
+          personName={person.name}
+          onClose={() => setDialog(null)}
+          onSave={() => {
+            setDialog(null);
+            share(dialog.option);
+          }}
+        />
+      )}
+      {dialog !== null && typeof dialog === "object" && !isSharedWhole(dialog.option) && (
         <StartDateDialog
           title={dialog.option.title}
           grant={dialog.grant}

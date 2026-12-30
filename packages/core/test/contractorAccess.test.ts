@@ -330,7 +330,7 @@ test("responses hold exactly the allowed fields and none of the owner's private 
     threads: [{
       id: threadId, title: "Ana Lopez", channel: "whatsapp", clientId: "acme", clientName: "Acme", isGroup: false,
       lastMessageAt: NOW, lastMessagePreview: "Our answer", lastMessageSender: "Olive", lastMessageFromOwner: true,
-      needsReply: false, decision, unreadCount: 0, waitingDraftCount: 1,
+      needsReply: false, decision, unreadCount: 0, waitingDraftCount: 1, replyTo: null,
     }],
     channels: [{ channel: "whatsapp", status: "connected" }],
   });
@@ -420,7 +420,7 @@ test("a WhatsApp reply does not show the hidden message it answers, and other qu
   ]);
 });
 
-test("email and other channels stay hidden even when their threads are listed, and the hub says so at the start", async (t) => {
+test("email with a start date and other channels stay hidden even when their threads are listed, and the hub says so at the start", async (t) => {
   const { hub, share, raw, get, saveDraft, pageDir } = await setup(t);
   const chat = receive(hub, "ana", { text: "Hello" });
   const hidden = ["gmail", "instagram", "linkedin", "calls", "linear"].map((channel) =>
@@ -443,7 +443,8 @@ test("email and other channels stay hidden even when their threads are listed, a
   assert.equal(warnings.length, hidden.length + 1);
   assert.ok(warnings.some((text) => text.includes(`${missing}, because it is not in this hub`)));
   for (const { channel, threadId } of hidden) {
-    assert.ok(warnings.some((text) => text.includes(`${threadId}, because ${channel} is not supported`)), channel);
+    const reason = channel === "gmail" ? "email is shared only as a whole" : `${channel} is not supported`;
+    assert.ok(warnings.some((text) => text.includes(`${threadId}, because ${reason}`)), channel);
   }
   assert.ok(!warnings.join().includes(MARKER));
 });

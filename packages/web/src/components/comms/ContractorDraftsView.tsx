@@ -4,6 +4,7 @@ import {
   type CommsMessage,
   type CommsThread,
   type ContractorDraft,
+  type ContractorDraftRecipient,
   type GateApprovals,
   type PrepareMessageResponse,
 } from "@comms-hub/contracts";
@@ -165,7 +166,7 @@ function RejectDialog({
 }
 
 /** The card shows something that is no longer true, so the list is read again. */
-const RELOAD_CODES: readonly string[] = ["draft_already_decided", "draft_thread_changed"];
+const RELOAD_CODES: readonly string[] = ["draft_already_decided", "draft_thread_changed", "draft_recipient_changed"];
 
 function DraftCard({
   draft,
@@ -185,13 +186,18 @@ function DraftCard({
   const { client } = useCommsHub();
   const [text, setText] = useState(edited ?? draft.text);
   const [delivery, setDelivery] = useState(draft.delivery);
-  const [review, setReview] = useState<{ prepared: PrepareMessageResponse; text: string } | null>(null);
+  const [review, setReview] = useState<{
+    prepared: PrepareMessageResponse;
+    text: string;
+    recipient: ContractorDraftRecipient | null;
+  } | null>(null);
   const [rejecting, setRejecting] = useState(false);
   const [busy, setBusy] = useState<"approve" | "reject" | null>(null);
   const [error, setError] = useState<Error | null>(null);
   const requestId = useRef<string | null>(null);
   const titleId = useId();
   const textId = useId();
+  const nobodyToAnswer = draft.channel === "gmail" && !draft.recipient;
 
   useEffect(() => setDelivery(draft.delivery), [draft.delivery]);
 
@@ -213,8 +219,10 @@ function DraftCard({
     }
   };
 
+  /** The recipient is the one on the screen when the owner clicked, also after a list that was loaded since. */
   const approve = (
     approvedText: string,
+    recipient: ContractorDraftRecipient | null,
     options: { confirmations?: GateApprovals; overrideStyleReason?: string } = {},
   ) =>
     run("approve", async () => {
@@ -224,9 +232,10 @@ function DraftCard({
         threadId: draft.threadId,
         text: approvedText,
         clientRequestId: requestId.current,
+        ...(recipient && { recipient: recipient.address }),
         ...options,
       });
-      setReview(prepared && { prepared, text: approvedText });
+      setReview(prepared && { prepared, text: approvedText, recipient });
       setDelivery(next.delivery);
       if (next.state !== "pending") await onDecided(noticeFor(next));
       else if (!prepared) requestId.current = null;
@@ -265,6 +274,22 @@ function DraftCard({
       <CardContent>
         <div className="flex min-w-0 flex-col gap-4">
           <LatestMessages threadId={draft.threadId} />
+          {draft.recipient && (
+            <p className="text-sm break-words">
+              Goes only to{" "}
+              {draft.recipient.name && <bdi className="font-medium">{draft.recipient.name}</bdi>}{" "}
+              <bdi className="font-mono text-xs break-all">{draft.recipient.address}</bdi>
+            </p>
+          )}
+          {nobodyToAnswer && (
+            <Alert variant="warning">
+              <AlertTriangleIcon />
+              <AlertTitle>Nobody to send this to</AlertTitle>
+              <AlertDescription>
+                The conversation has no email from one other person that this reply could go to.
+              </AlertDescription>
+            </Alert>
+          )}
           <Field>
             <FieldLabel htmlFor={textId}>Reply to send</FieldLabel>
             <Textarea
@@ -298,14 +323,17 @@ function DraftCard({
           <Button variant="outline" disabled={busy !== null} onClick={() => setRejecting(true)}>
             Reject
           </Button>
-          <Button disabled={busy !== null || !text.trim()} onClick={() => void approve(text)}>
+          <Button
+            disabled={busy !== null || !text.trim() || nobodyToAnswer}
+            onClick={() => void approve(text, draft.recipient)}
+          >
             {busy === "approve" ? "Checking…" : "Approve and send"}
           </Button>
         </div>
       </CardFooter>
 
       <PolicyGateDialog
-        prepared={review && { ...review.prepared, text: review.text, targetTitle: draft.threadTitle }}
+        prepared={review && { ...review.prepared, text: review.text, targetTitle: review.recipient?.address ?? draft.threadTitle }}
         sending={busy === "approve"}
         error={error}
         attachmentUrl={(id) => client.attachmentUrl(id)}
@@ -313,7 +341,7 @@ function DraftCard({
           setReview(null);
           setError(null);
         }}
-        onConfirmSend={(options) => approve(review?.text ?? text, options)}
+        onConfirmSend={(options) => approve(review?.text ?? text, review ? review.recipient : draft.recipient, options)}
       />
       {rejecting && (
         <RejectDialog
