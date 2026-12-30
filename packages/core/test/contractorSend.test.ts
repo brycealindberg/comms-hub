@@ -285,6 +285,50 @@ test("an AI tool whose right to send ends while its request is still on the way 
   assert.deepEqual([(await mine()).state, sent], ["waiting", []]);
 });
 
+test("a request with many sends stops at the first one after the owner turned something off", async (t) => {
+  for (const off of [{ aiCanSend: false }, { canSend: false }, { mcpEnabled: false }, { enabled: false }]) {
+    const { hub, client, share, raw, saveDraft, sent } = await setup(t, { onSend: async () => {
+      await turnOff();
+      return { outcome: "sent", externalMessageId: randomUUID(), ts: NOW - 5 };
+    } });
+    const turnOff = () => client.updateContractor("sam", off);
+    const chats = ["ana", "ben", "cat"].map((room) => receive(hub, room, { text: "Ready?", ts: NOW - 10 }));
+    share(person("sam", chats.map(({ threadId }) => threadId), WHOLE));
+    await client.updateContractor("sam", { canSend: true });
+    await client.updateContractor("sam", { aiCanSend: true });
+    const calls = await Promise.all(chats.map(async ({ threadId, messageId }, id) => {
+      const draftId = (await saveDraft(threadId, { text: `Reply number ${id}`, clientRequestId: randomUUID() })).body.draft.id;
+      const call = { name: "comms_send_draft", arguments: { draftId, threadId, lastMessageId: messageId } };
+      return { jsonrpc: "2.0", id, method: "tools/call", params: call };
+    }));
+    const { status, text } = await raw("POST", "/mcp", { ...SAM, "content-type": "application/json" }, JSON.stringify(calls));
+    assert.deepEqual([status, sent.length], [200, 1], `${JSON.stringify(off)} ${text}`);
+  }
+});
+
+test("a reply that a queue could not deliver asks about the person's name again", async (t) => {
+  const { hub, client, share, saveDraft, callTool, raw, sameOrigin } = await setup(t, {
+    config: { channels: { imessage: { enabled: true, allowSends: true } } },
+  });
+  const { threadId, messageId } = receive(hub, "ana", { text: "Is it ready?", ts: NOW - 5 }, { channel: "imessage" });
+  share(person("sam", [threadId], WHOLE));
+  await client.updateContractor("sam", { canSend: true });
+  await client.updateContractor("sam", { aiCanSend: true });
+  const draftId = (await saveDraft(threadId, { text: "It is ready. Best, Sam", clientRequestId: randomUUID() })).body.draft.id;
+  const queue = () => hub.pullEdgeOutbox({ edgeId: "mac-edge", channels: ["imessage"] }).items;
+  const ways = {
+    tool: async () => (await callTool("comms_send_draft", { draftId, threadId, lastMessageId: messageId })).value.note,
+    page: async () => (await raw("POST", `/api/drafts/${draftId}/send`, { ...SAM, ...sameOrigin }, JSON.stringify({ threadId }))).text,
+  };
+  for (const [way, asked] of [["tool", /own name/], ["page", /"confirm":\["ownName"\]/]] as const) {
+    await client.approveContractorDraft(draftId, { threadId, text: "It is ready.", clientRequestId: randomUUID() });
+    const [item] = queue();
+    hub.ackEdgeOutbox({ edgeId: "mac-edge", draftId: item!.draftId, outcome: "failed_before_send", error: "closed" });
+    assert.match(await ways[way](), asked);
+    assert.deepEqual(queue(), [], way);
+  }
+});
+
 test("a check that only the owner can answer keeps the draft waiting for them, and says nothing about it", async (t) => {
   const contact = { id: "ct_ana", displayName: "Private Ana", identities: [{ channel: "whatsapp", handle: "ana@example.test" }] };
   const rules = [{ vipHold: true }, { doNotContact: true }, { neverTell: true }];

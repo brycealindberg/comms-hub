@@ -161,7 +161,7 @@ Turn on **Send without approval** for a person under **People & access**, or set
 
 Every normal send check still runs. The person can confirm a newer message, a repeated text, a price or the writing style. They are also asked when their own name is in the text. Anything else, such as do-not-contact or a VIP hold, waits for you under **Drafts to approve**. For email they see the one address that the reply goes to.
 
-You find what they sent under **Sent without approval** on their page in **People & access**, and in the conversation. Their AI app can still only save drafts. See [ADR 0004](adr/0004-contractor-direct-send.md).
+You find what they sent under **Sent without approval** on their page in **People & access**, and in the conversation. Their AI app can still only save drafts, unless you [let it send too](#let-a-contractors-ai-app-send). See [ADR 0004](adr/0004-contractor-direct-send.md).
 
 ### Let a contractor's AI app send
 

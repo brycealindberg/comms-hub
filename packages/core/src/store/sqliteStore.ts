@@ -925,6 +925,8 @@ export class SqliteStore {
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('contractor_people') WHERE name = 'ai_can_send'").get()) {
       this.db.exec("ALTER TABLE contractor_people ADD COLUMN ai_can_send INTEGER NOT NULL DEFAULT 0");
     }
+    // An earlier version can turn off the two switches this one needs, and does not know this one.
+    this.db.exec("UPDATE contractor_people SET ai_can_send = 0 WHERE ai_can_send = 1 AND (can_send = 0 OR mcp_enabled = 0)");
     // Retain adapter values when materializing names so renames can be resolved again.
     for (const column of ["source_title", "source_last_message_sender"]) {
       if (!this.db.prepare("SELECT 1 FROM pragma_table_info('threads') WHERE name = ?").get(column)) {

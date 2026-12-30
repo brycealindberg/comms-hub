@@ -72,7 +72,7 @@ function run(workspace: ContractorWorkspace, person: ContractorPersonRecord, nam
   }
 }
 
-/** `currentPerson` is read again for each call, because the owner can change what this person may do while a request arrives. */
+/** `currentPerson` reads the person again for each call and throws when they may no longer use MCP. */
 export function createContractorMcpServer(
   workspace: ContractorWorkspace, currentPerson: () => ContractorPersonRecord,
 ): McpJsonRpcServer {

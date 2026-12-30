@@ -274,6 +274,8 @@ export function createContractorWorkspace(hub: CommsHub) {
     { threadId, recipient, confirmed }: SendRequest,
   ): Promise<SendContractorDraftResponse> => {
     if (!person.canSend) throw new Refusal(403, "sending_off", `${ownerName} approves your replies before they go out`);
+    // A reply that a queue could not deliver waits again. Without this it would skip the question about the person's name.
+    store.releaseFailedContractorDrafts();
     const { id, text, state } = requireOwnDraft(person, draftId);
     const isConfirmed = (check: ContractorSendCheck) => Array.isArray(confirmed) && confirmed.includes(check);
     const answer = (confirm: readonly ContractorSendCheck[] = [], needsOwner = false) =>

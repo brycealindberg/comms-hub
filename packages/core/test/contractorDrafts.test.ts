@@ -764,4 +764,13 @@ test("a database from before sending without approval keeps its people, and nobo
     store.updateContractorPerson(sam, { ...sam, canSend: true, aiCanSend: true }, NOW);
     store.close();
   }
+
+  // After a rollback the earlier version turns off what it knows, and leaves the column it does not know.
+  const rolledBack = new DatabaseSync(path);
+  rolledBack.exec("UPDATE contractor_people SET can_send = 0");
+  rolledBack.close();
+  const again = new SqliteStore(path);
+  const { canSend, aiCanSend } = again.getContractorPerson("sam")!;
+  again.close();
+  assert.deepEqual([canSend, aiCanSend], [false, false]);
 });
