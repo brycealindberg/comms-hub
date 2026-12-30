@@ -90,6 +90,7 @@ Badges and alerts also have `success`, `warning` and `danger` variants, which us
 - **Noise threads:** a newsletter and an OTP.
 - **Voice note:** includes a Whisper transcript.
 - **Contractor drafts:** two replies wait under "Drafts to approve".
+- **People & access:** `?demo=1&view=people` opens four made-up people in different states. Add `&fail=save` to make every save there fail, or `&fail=load` to make the list fail to load.
 - **Outbox:** one item already sits in `queued (Mac Edge)`.
 - **Also seeded:** style profiles, contacts (one do-not-contact, one VIP hold), a digest and an SSE-style event stream.
 

@@ -718,7 +718,9 @@ export class DemoCommsHubClient implements CommsHubClientLike {
       };
       this.people.set(next.id, next);
       this.recordChange(next, "person_added", { at: next.createdAt });
-      for (const grant of next.grants) this.recordChange(next, "thread_added", { ...grant, at: next.createdAt + MINUTE });
+      for (const grant of next.grants) {
+        this.recordChange(next, "thread_added", { ...grant, at: Math.max(next.createdAt, grant.visibleFrom) + MINUTE });
+      }
       if (!next.enabled) this.recordChange(next, "access_off", { at: now - 44 * DAY });
       if (next.mcpEnabled) this.recordChange(next, "mcp_on", { at: now - 6 * DAY });
     }

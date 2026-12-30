@@ -11,7 +11,7 @@ import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { CopyButton } from "@/components/comms/GoogleAuthDialog";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { Card, CardAction, CardContent, CardHeader } from "@/components/ui/card";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Switch } from "@/components/ui/switch";
 import { useClientSuggestions } from "@/hooks/use-client-suggestions";
@@ -118,11 +118,14 @@ function SignInLink({ person, pageUrl }: { person: ContractorPerson; pageUrl: st
   );
 }
 
-function SharedRow({ children, actions }: { children: ReactNode; actions: ReactNode }) {
+function SharedRow({ children, note, actions }: { children: ReactNode; note: ReactNode; actions: ReactNode }) {
   return (
     <li className="flex min-w-0 flex-col gap-2 border-t border-border py-3 first:border-t-0 first:pt-0 last:pb-0">
       {children}
-      <div className="flex min-w-0 flex-wrap items-center gap-2">{actions}</div>
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+        <span className="min-w-0 text-sm">{note}</span>
+        <div className="flex shrink-0 gap-2">{actions}</div>
+      </div>
     </li>
   );
 }
@@ -253,9 +256,9 @@ export function PersonPage({
             )}
             {groups.map((group) => (
               <Card key={group.id} size="sm">
-                <CardHeader>
-                  <h4 className="min-w-0 truncate text-sm font-semibold">{group.name}</h4>
-                  <CardAction>
+                <CardContent>
+                  <div className="flex min-w-0 items-center justify-between gap-2">
+                    <h4 className="min-w-0 truncate text-sm font-semibold">{group.name}</h4>
                     <Button
                       variant="ghost"
                       size="sm"
@@ -264,22 +267,22 @@ export function PersonPage({
                     >
                       Remove all
                     </Button>
-                  </CardAction>
-                </CardHeader>
+                  </div>
+                </CardContent>
                 <CardContent>
                   <ul className="flex min-w-0 flex-col">
                     {group.threads.map(({ grant, option }) => (
                       <SharedRow
                         key={grant.threadId}
+                        note={
+                          option.blocked
+                            ? `${blockReason(option.blocked)}, so they don't see it`
+                            : grant.visibleFrom === 0
+                              ? "Sees all messages"
+                              : `Sees messages from ${formatStart(grant.visibleFrom)}`
+                        }
                         actions={
                           <>
-                            <span className="mr-auto text-sm">
-                              {option.blocked
-                                ? `${blockReason(option.blocked)}, so they don't see it`
-                                : grant.visibleFrom === 0
-                                  ? "Sees all messages"
-                                  : `Sees messages from ${formatStart(grant.visibleFrom)}`}
-                            </span>
                             {!option.blocked && (
                               <Button
                                 variant="outline"
@@ -321,20 +324,16 @@ export function PersonPage({
                       return (
                         <SharedRow
                           key={threadId}
+                          note="It was deleted or joined with another conversation."
                           actions={
-                            <>
-                              <span className="mr-auto text-sm text-muted-foreground">
-                                It was deleted or joined with another conversation.
-                              </span>
-                              <Button
-                                variant="outline"
-                                size="sm"
-                                aria-label={`Remove ${title}`}
-                                onClick={() => save(store.updateGrants(person.id, { remove: [threadId] }))}
-                              >
-                                Remove
-                              </Button>
-                            </>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              aria-label={`Remove ${title}`}
+                              onClick={() => save(store.updateGrants(person.id, { remove: [threadId] }))}
+                            >
+                              Remove
+                            </Button>
                           }
                         >
                           <span className="truncate text-sm font-medium">{title}</span>
@@ -370,9 +369,9 @@ export function PersonPage({
                       {(allSuggestions ? fresh : fresh.slice(0, SUGGESTIONS_SHOWN)).map((option) => (
                         <SharedRow
                           key={option.id}
+                          note={<span className="text-muted-foreground">{clientLabel(option)}</span>}
                           actions={
                             <>
-                              <span className="mr-auto text-sm text-muted-foreground">{clientLabel(option)}</span>
                               <Button
                                 variant="ghost"
                                 size="sm"

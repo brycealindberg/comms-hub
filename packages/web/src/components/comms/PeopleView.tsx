@@ -101,7 +101,7 @@ function NoticeBar({ notice, onClose }: { notice: PeopleNotice; onClose: () => v
   return (
     <div className="absolute inset-x-4 bottom-4 z-10 mx-auto max-w-xl rounded-lg shadow-lg">
       <Alert variant={notice.tone} role={notice.tone === "destructive" ? "alert" : "status"}>
-        {notice.tone === "success" ? <CheckIcon /> : <AlertTriangleIcon />}
+        {notice.tone === "success" ? <CheckIcon className="self-center" /> : <AlertTriangleIcon className="self-center" />}
         <AlertDescription>
           <span className="flex min-w-0 items-center gap-2">
             <span className="min-w-0 flex-1 break-words">{notice.text}</span>
@@ -170,7 +170,9 @@ export function PeopleView({
         <>
           <header className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-3">
             <h2 className="min-w-0 truncate text-base font-semibold tracking-tight">People & access</h2>
-            <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{people.length}</span>
+            {people.length > 0 && (
+              <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{people.length}</span>
+            )}
             {enabled && (
               <Button className="ml-auto" onClick={() => setAdding(true)}>
                 <PlusIcon />
