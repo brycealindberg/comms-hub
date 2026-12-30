@@ -814,7 +814,7 @@ export class WhatsAppAdapter implements ChannelAdapter {
         const result: AdapterSendResult = {
           outcome: "sent",
           externalMessageId: data.messageId ?? data.eventId ?? req.clientRequestId,
-          ts: toEpochMs(data.timestamp) || undefined,
+          ts: toEpochMs(data.timestamp) || Date.now(),
         };
         this.idempotencyCache.set(req.clientRequestId, { payloadHash, result });
         return result;

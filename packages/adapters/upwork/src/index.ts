@@ -1531,7 +1531,7 @@ export class UpworkAdapter implements ChannelAdapter {
       const result: AdapterSendResult = {
         outcome: "sent",
         externalMessageId: sent.storyId,
-        ts: sent.ts && sent.ts > 0 ? sent.ts : undefined,
+        ts: sent.ts && sent.ts > 0 ? sent.ts : this.now(),
       };
       this.sentReceipts.set(req.clientRequestId, result);
       this.status = "connected";

@@ -219,7 +219,6 @@ export interface AdapterSendResult {
    * The hub cannot tell whose a hidden id is without this.
    */
   readonly recipientIds?: readonly string[];
-  /** The channel's own date. Leave it out when the channel gives none, because the hub cannot tell a guess from it. */
   readonly ts?: number;
   readonly error?: string | null;
 }

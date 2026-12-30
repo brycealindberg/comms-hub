@@ -313,7 +313,7 @@ export class UpworkEdgeWorker {
         outcome: result.outcome,
         externalMessageId: result.externalMessageId ?? null,
         error: result.error ?? null,
-        ts: result.ts,
+        ts: result.ts ?? this.nowFn(),
       };
       this.ledger.savePendingAck(finalAck);
       if (await this.sendAck(finalAck)) {

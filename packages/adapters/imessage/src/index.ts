@@ -883,7 +883,7 @@ export class IMessageAdapter implements ChannelAdapter {
       const result: AdapterSendResult = {
         outcome: raw.outcome,
         externalMessageId: raw.externalMessageId ?? null,
-        ts: raw.ts,
+        ts: raw.ts ?? this.now(),
         error: raw.error ?? null,
       };
       if (result.outcome === "sent") {

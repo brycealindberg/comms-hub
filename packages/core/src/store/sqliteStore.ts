@@ -561,11 +561,16 @@ CREATE INDEX IF NOT EXISTS idx_contractor_sends_draft ON contractor_sends(contra
 export const CONTRACTOR_DRAFT_NOT_SENT = "Not sent. The contractor's draft is still waiting for approval";
 
 /**
- * WARNING: Stored dates can be rounded up to the next millisecond, so a message dated exactly at `visibleFrom` can be
- * older. An iMessage without a date is stored with the time of its import, so only one marked as dated counts.
+ * WARNING: A stored date can be later than the real one. It can be rounded up to the next millisecond, so a message dated
+ * exactly at `visibleFrom` does not count. An iMessage without a date has the time of its import, so only one marked as
+ * dated counts. A sent message can have the time its report was written, so its draft must be newer than `visibleFrom` too.
  */
-const VISIBLE_MESSAGE_SQL =
-  "thread_id = ? AND ts > ? AND (channel <> 'imessage' OR json_extract(extra_json, '$.dated') = 1)";
+const VISIBLE_MESSAGE_SQL = `thread_id = :threadId AND ts > :visibleFrom
+  AND (channel <> 'imessage' OR json_extract(extra_json, '$.dated') = 1)
+  AND external_id NOT IN (
+    SELECT sent.value FROM outbox o,
+      json_each(json_array(o.external_message_id, 'local_' || o.client_request_id, 'local_' || o.draft_id)) sent
+    WHERE o.thread_id = :threadId AND o.created_at <= :visibleFrom AND sent.value IS NOT NULL)`;
 
 /** A prepared first message has a thread before the chat exists. It stays out of lists until the message is sent. */
 const LISTED_SQL = "(t.new_chat_address IS NULL OR t.last_message_at > 0)";
@@ -3156,21 +3161,22 @@ export class SqliteStore {
   listVisibleMessages(
     thread: CommsThread, visibleFrom: number, opts: { readonly limit: number; readonly before?: string },
   ): { readonly messages: readonly CommsMessage[]; readonly more: boolean } {
+    const scope = { threadId: thread.id, visibleFrom };
     const before = opts.before === undefined ? null
       : this.db.prepare(`SELECT ts, id FROM messages WHERE id = ? AND ${VISIBLE_MESSAGE_SQL}`)
-        .get(opts.before, thread.id, visibleFrom) as SqlRow | undefined;
+        .get(scope, opts.before) as SqlRow | undefined;
     if (before === undefined) return { messages: [], more: false };
     const rows = this.db.prepare(`
       SELECT * FROM messages WHERE ${VISIBLE_MESSAGE_SQL} ${before ? "AND (ts, id) < (?, ?)" : ""}
       ORDER BY ts DESC, id DESC LIMIT ?
-    `).all(thread.id, visibleFrom, ...(before ? [Number(before.ts), String(before.id)] : []), opts.limit + 1) as SqlRow[];
+    `).all(scope, ...(before ? [Number(before.ts), String(before.id)] : []), opts.limit + 1) as SqlRow[];
     const page = rows.slice(0, opts.limit).reverse();
     return { messages: page.map((row) => this.mapMessageRow(row, thread)), more: rows.length > opts.limit };
   }
 
   getVisibleMessage(thread: CommsThread, visibleFrom: number, idOrExternalId: string): CommsMessage | null {
     const row = this.db.prepare(`SELECT * FROM messages WHERE (id = ? OR external_id = ?) AND ${VISIBLE_MESSAGE_SQL}`)
-      .get(idOrExternalId, idOrExternalId, thread.id, visibleFrom) as SqlRow | undefined;
+      .get({ threadId: thread.id, visibleFrom }, idOrExternalId, idOrExternalId) as SqlRow | undefined;
     return row ? this.mapMessageRow(row, thread) : null;
   }
 

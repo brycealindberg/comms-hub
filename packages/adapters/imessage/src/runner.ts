@@ -352,6 +352,7 @@ export class CliImsgRunner implements ImsgRunner {
       return {
         outcome: "sent",
         externalMessageId,
+        ts: Date.now(),
         error: null,
       };
     } catch (err) {

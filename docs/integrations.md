@@ -134,7 +134,7 @@ Update the Mac and Upwork workers together with the hub before you turn this on.
 
 With Docker, set `host` to `0.0.0.0` and also publish the port: `"127.0.0.1:4742:4742"`. The compose file publishes only 4740.
 
-`visibleFrom` is required for every thread. Only messages sent after it are shown. Older ones, their files and quotes of them stay hidden, and so does an iMessage without a known date. Pick a date after any password or private detail in the chat. Names and titles that are only a phone number, an email address or an internal id are hidden, but anything a person typed in a visible message is shown. A Slack reply thread is a thread of its own, so list it too if the contractor needs it.
+`visibleFrom` is required for every thread. Only messages sent after it are shown. Older ones, their files and quotes of them stay hidden, and so do an iMessage without a known date and a reply you prepared before it but sent after it. Pick a date after any password or private detail in the chat. Names and titles that are only a phone number, an email address or an internal id are hidden, but anything a person typed in a visible message is shown. A Slack reply thread is a thread of its own, so list it too if the contractor needs it.
 
 Drafts wait under **Drafts to approve** in the web app. You can edit the text, then approve or reject it. Approving runs every normal send check, and a message that arrived after the draft was written needs your confirmation. Over REST, use `GET /api/contractor-drafts?state=pending` and `POST /api/contractor-drafts/{id}/approve` or `/reject`. An approval must name the `threadId` you saw, and it is refused if the draft has moved to another conversation. Anyone who holds your hub login, your agents included, can approve a draft.
 

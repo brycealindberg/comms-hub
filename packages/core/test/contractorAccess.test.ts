@@ -200,6 +200,47 @@ test("a message at or before visibleFrom does not exist, and one a millisecond a
   assert.ok(![page.text, list.text].join().includes(MARKER));
 });
 
+test("a message the hub sent counts only if it was also prepared after visibleFrom", async (t) => {
+  // Reports can give the time they were written as the date. Stored messages from earlier versions have such dates too.
+  const reportedAt = FLOOR + 5_000;
+  const send = { enabled: true, allowSends: true };
+  let externalMessageId: string | null = null;
+  const { hub, clock, people, raw, get } = await setup(t, {
+    config: { channels: { whatsapp: send, gmail: send, imessage: send } },
+    onSend: () => ({ outcome: "sent", externalMessageId, ts: reportedAt }),
+  });
+  for (const channel of ["whatsapp", "imessage"]) {
+    const { threadId } = receive(hub, "ana", { text: "Older", ts: FLOOR - 1 }, { channel });
+    people.splice(0, people.length, person("sam", [threadId]));
+    const sendMine = async (text: string, preparedAt: number, sentId: string | null) => {
+      clock.now = preparedAt;
+      externalMessageId = sentId;
+      const { draftId, textHash } = await hub.prepareMessage({ threadId, text });
+      await hub.sendMessage({ draftId, textHash, clientRequestId: crypto.randomUUID(), confirmations: { raceOk: true } });
+      if (channel === "imessage") {
+        hub.pullEdgeOutbox({ edgeId: "mac-edge" });
+        hub.ackEdgeOutbox({ edgeId: "mac-edge", draftId, outcome: "sent", externalMessageId, ts: reportedAt });
+      }
+      const row = database(hub).prepare("SELECT id, ts FROM messages WHERE thread_id = ? AND text = ?").get(threadId, text)!;
+      assert.equal(row.ts, reportedAt);
+      return String(row.id);
+    };
+    const old = await sendMine(`${MARKER} with an id`, FLOOR, "old");
+    await sendMine(`${MARKER} without an id`, FLOOR, null);
+    database(hub).prepare("UPDATE messages SET attachments_json = ? WHERE id = ?").run(JSON.stringify([file("old-file")]), old);
+    assert.equal((await get("/api/threads")).body.threads[0].preview, null);
+    assert.equal((await raw("GET", `/api/attachments/${old}.0`, SAM)).text, NOT_FOUND);
+
+    await sendMine("Prepared after it", FLOOR + 1, "new");
+    receive(hub, "ana", { text: "Answer", replyTo: { id: "old", text: MARKER } }, { channel });
+    const page = await get(`/api/threads/${threadId}/messages`);
+    assert.deepEqual(page.body.messages.map((message: Json) => [message.text, message.quote]), [
+      ["Prepared after it", null], ["Answer", { sender: null, text: null }],
+    ]);
+    assert.deepEqual((await get(`/api/threads/${threadId}/messages?before=${old}`)).body, { messages: [], more: false });
+  }
+});
+
 test("responses hold exactly the allowed fields and none of the owner's private data", async (t) => {
   const { hub, people, get, saveDraft } = await setup(t, {
     config: { ownerNames: ["Olive"], clients: [{ id: `${MARKER}-client`, name: MARKER, rules: [{ externalThreadId: `${MARKER}-room` }] }] },
