@@ -203,7 +203,7 @@ export class DemoContractorClient implements ContractorClient {
   }
 
   async me(): Promise<ContractorMe> {
-    return { name: "Alex Morgan", ownerName: OWNER, mcpUrl: this.mcpUrl };
+    return { id: "alex", name: "Alex Morgan", ownerName: OWNER, mcpUrl: this.mcpUrl };
   }
 
   async threads(): Promise<ContractorThreadsResponse> {
@@ -243,7 +243,7 @@ export class DemoContractorClient implements ContractorClient {
     const all = this.messagesOf(this.find(threadId));
     const end = before ? Number(before) : all.length;
     const start = Math.max(0, end - PAGE);
-    return { messages: all.slice(start, end), more: start > 0 ? String(start) : null };
+    return { messages: all.slice(start, end), more: start > 0 ? String(start) : null, visibleFrom: 0 };
   }
 
   async markRead(threadId: string) {

@@ -3,6 +3,7 @@ import {
   formatMessagePreview,
   type ContractorChange,
   type ContractorGrant,
+  type ContractorGrantChange,
   type ContractorThreadBlock,
   type ContractorThreadOption,
 } from "@comms-hub/contracts";
@@ -28,7 +29,7 @@ export const notSaved = (error: unknown): PeopleNotice => ({
   text: `Not saved, so your change was taken back. ${errorText(error)}`,
 });
 
-export type StartChoice = "now" | "week" | "month" | "date" | "all";
+export type StartChoice = "keep" | "now" | "week" | "month" | "date" | "all";
 
 export interface StartValue {
   readonly choice: StartChoice;
@@ -38,11 +39,14 @@ export interface StartValue {
 
 const DAY_MS = 24 * 60 * 60_000;
 
-/** The start as a time, or null while the chosen date is empty or in the future. */
-export function startToTime({ choice, date }: StartValue, now = Date.now()): number | null {
+/** The start to save, or null when there is none: no change, or a date that is empty or in the future. */
+export function toVisibleFrom({ choice, date }: StartValue, now = Date.now()): ContractorGrantChange["visibleFrom"] | null {
   switch (choice) {
+    case "keep":
+      return null;
     case "now":
-      return now;
+      // The hub fills in its own time, because this computer's clock can be ahead of it.
+      return "now";
     case "week":
       return now - 7 * DAY_MS;
     case "month":
@@ -94,7 +98,9 @@ export function blockReason(block: ContractorThreadBlock): string {
 /** An email quotes older ones in its text, where a start date cannot hide them. */
 export const isSharedWhole = (option: Pick<ContractorThreadOption, "channel">): boolean => option.channel === "gmail";
 
-export const grantFor = (option: ContractorThreadOption, visibleFrom: number): ContractorGrant => ({
+export const grantFor = (
+  option: ContractorThreadOption, visibleFrom: ContractorGrantChange["visibleFrom"],
+): ContractorGrantChange => ({
   threadId: option.id, visibleFrom: isSharedWhole(option) ? 0 : visibleFrom,
 });
 

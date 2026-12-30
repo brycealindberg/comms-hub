@@ -44,13 +44,13 @@ test("a signed-in contractor reaches no owner route with any method, and nothing
   assert.ok(documented.length > 30, "the document should list the owner's routes");
 
   // The first request also stores when Sam was here.
-  assert.equal((await raw("POST", `/api/threads/${threadId}/read`, { ...SAM, ...sameOrigin })).status, 200);
+  assert.equal((await raw("POST", `/api/threads/${threadId}/read`, { ...SAM, ...sameOrigin }, JSON.stringify({ messageId }))).status, 200);
   const before = snapshot(hub);
   const own = new Set([
     "GET /api/threads", `GET /api/threads/${threadId}/messages`, `POST /api/threads/${threadId}/read`, "GET /api/search",
   ]);
   const body = JSON.stringify({
-    threadId, draftId: draft.id, text: "Send this", textHash: "x", clientRequestId: ids.draftId, action: "archive", unread: false,
+    threadId, messageId, draftId: draft.id, text: "Send this", textHash: "x", clientRequestId: ids.draftId, action: "archive", unread: false,
     name: "Eve", email: "eve@example.test", enabled: true, set: [{ threadId, visibleFrom: 0 }],
   });
   for (const template of [...documented, ...undocumented]) {
@@ -106,7 +106,7 @@ test("each person sees only their own threads, whichever way they ask", async (t
     // A cursor from another thread gives the same answer as one that does not exist.
     const [foreign, unknown] = await Promise.all([other.messageId, "msg_none"].map((before) =>
       get(`/api/threads/${own.threadId}/messages?before=${before}`, who)));
-    assert.deepEqual(foreign!.body, { messages: [], more: null });
+    assert.deepEqual(foreign!.body, { messages: [], more: null, visibleFrom: FLOOR });
     assert.deepEqual(unknown!.body, foreign!.body);
   }
 });
@@ -133,6 +133,22 @@ test("a file is served only through a message that holds it, and only as a safe 
   assert.deepEqual(types, ["image/png", "application/octet-stream", "application/octet-stream"]);
   assert.equal((await raw("GET", `/api/attachments/${messageId}.3`, SAM)).status, 404);
   assert.equal((await raw("GET", `/api/attachments/${messageId}.4`, SAM)).status, 404);
+
+  // A file can take long to load, and access can end meanwhile.
+  const read = hub.readAttachment.bind(hub);
+  const [sam, moved] = [hub.store.getContractorPerson("sam")!, { ...hub.store.getContractorPerson("sam")!, email: "new@example.test" }];
+  for (const [end, expected] of [
+    [() => share(person("sam", [])), 404],
+    [() => { share(person("sam", [threadId])); hub.store.updateContractorPerson(sam, moved, NOW); }, 401],
+  ] as const) {
+    share(person("sam", [threadId]));
+    t.mock.method(hub, "readAttachment", async (id: string) => {
+      const loaded = await read(id);
+      end();
+      return loaded;
+    });
+    assert.equal((await raw("GET", `/api/attachments/${messageId}.0`, SAM)).status, expected);
+  }
 });
 
 test("an allowed thread that was merged into one that is not listed is refused, and the other way around it opens", async (t) => {
@@ -183,7 +199,7 @@ test("a message at or before visibleFrom does not exist, and one a millisecond a
 
   const empty = (await get("/api/threads")).body.threads[0];
   assert.deepEqual([empty.title, empty.lastMessagePreview, empty.lastMessageAt], ["Talk with ana", null, null]);
-  assert.deepEqual((await get(`/api/threads/${threadId}/messages`)).body, { messages: [], more: null });
+  assert.deepEqual((await get(`/api/threads/${threadId}/messages`)).body, { messages: [], more: null, visibleFrom: FLOOR });
   await saveDraft(threadId, { text: "First", clientRequestId: crypto.randomUUID() });
   assert.equal(hub.store.listContractorDrafts()[0]!.sinceMessageId, null);
 
@@ -199,7 +215,7 @@ test("a message at or before visibleFrom does not exist, and one a millisecond a
   assert.equal(page.body.more, null);
   assert.equal((await get(`/api/threads/${threadId}/messages?limit=1`)).body.more, page.body.messages[1].id);
   for (const before of [first.messageId, old.messageId]) {
-    assert.deepEqual((await get(`/api/threads/${threadId}/messages?before=${before}`)).body, { messages: [], more: null });
+    assert.deepEqual((await get(`/api/threads/${threadId}/messages?before=${before}`)).body, { messages: [], more: null, visibleFrom: FLOOR });
   }
   assert.equal((await raw("GET", `/api/attachments/${old.messageId}.0`, SAM)).text, NOT_FOUND);
   assert.equal((await raw("GET", `/api/attachments/${first.messageId}.0`, SAM)).status, 200);
@@ -269,7 +285,7 @@ test("a message the hub sent counts only if it was also prepared after visibleFr
     const page = await get(`/api/threads/${threadId}/messages`);
     assert.deepEqual(page.body.messages.map((message: Json) => message.text).sort(), ["Answer", ...others, "Prepared after it"]);
     assert.deepEqual(page.body.messages.at(-1).quote, { id: null, sender: null, text: null });
-    assert.deepEqual((await get(`/api/threads/${threadId}/messages?before=${old}`)).body, { messages: [], more: null });
+    assert.deepEqual((await get(`/api/threads/${threadId}/messages?before=${old}`)).body, { messages: [], more: null, visibleFrom: FLOOR });
     const found = async (q: string) => (await get(`/api/search?channel=${channel}&q=${q}`)).body.hits.map((hit: Json) => hit.snippet);
     assert.deepEqual([await found("prepared"), await found(MARKER)], [["Prepared after it"], []]);
   }
@@ -323,7 +339,7 @@ test("responses hold exactly the allowed fields and none of the owner's private 
     assert.ok(!JSON.stringify(body).includes(MARKER), JSON.stringify(body));
     assert.ok(!/1555010007/.test(JSON.stringify(body)), JSON.stringify(body));
   }
-  assert.deepEqual(me.body, { name: "Sam Example", ownerName: "Olive", mcpUrl: `${PUBLIC_URL}/mcp` });
+  assert.deepEqual(me.body, { id: "sam", name: "Sam Example", ownerName: "Olive", mcpUrl: `${PUBLIC_URL}/mcp` });
   const { decision } = threads.body.threads[0];
   assert.deepEqual(Object.keys(decision), ["action", "priority"]);
   assert.deepEqual(threads.body, {
@@ -342,7 +358,7 @@ test("responses hold exactly the allowed fields and none of the owner's private 
   assert.deepEqual(new Set(keyPaths({ ...messages.body, messages: plain })), new Set([
     ...["id", "threadId", "sender", "fromOwner", "sentAt", "text", "deleted", "edited", "quote", "quote.id", "quote.sender", "quote.text",
       "attachments[].id", "attachments[].name", "attachments[].isImage", "attachments[].size", "attachments[].transcript",
-      "reactions[].emoji", "reactions[].count"].map((name) => `messages[].${name}`), "more",
+      "reactions[].emoji", "reactions[].count"].map((name) => `messages[].${name}`), "more", "visibleFrom",
   ]));
   const draftKeys = ["id", "threadId", "text", "state", "changed", "reason", "createdAt"];
   assert.deepEqual(keyPaths(drafts.body), draftKeys.map((name) => `drafts[].${name}`));
@@ -407,6 +423,7 @@ test("a WhatsApp reply does not show the hidden message it answers, and other qu
     receive(hub, "ana", { text, replyTo: { id: "old" }, attachments: [file(crypto.randomUUID(), { name })] }).threadId;
   const threadId = reply(`${quote}\r\n> more\r\n\r\nYes`);
   reply(`${quote}\nYes`);
+  reply(`\u200e${quote}\n\nYes`);
   reply(quote, quote);
   reply("", `${quote}\r\n\r\nplan.pdf`);
   reply("> typed by Ana\n\nYes");
@@ -416,7 +433,8 @@ test("a WhatsApp reply does not show the hidden message it answers, and other qu
   assert.ok(!page.text.includes(MARKER), page.text);
   const shown = page.body.messages.map((message: Json) => [message.text, (message.attachments as Json[]).map((a) => a.name)].flat());
   assert.deepEqual(shown.sort(), [
-    ["", null], ["", null], ["> typed by Ana\n\nYes", "plan.pdf"], ["Ana wrote:\nhello"], ["Yes", "plan.pdf"], ["Yes", "plan.pdf"],
+    ["", null], ["", null], ["> typed by Ana\n\nYes", "plan.pdf"], ["Ana wrote:\nhello"],
+    ["Yes", "plan.pdf"], ["Yes", "plan.pdf"], ["Yes", "plan.pdf"],
   ]);
 });
 
@@ -451,7 +469,7 @@ test("email with a start date and other channels stay hidden even when their thr
 
 test("one very long line does not hold up the hub", async (t) => {
   const { hub, share, get } = await setup(t);
-  const long = ["#C", "<#C", "@U1", "<@U012ABCDE|", "https://", "slack.com/", "slack.", "slack.com/)"]
+  const long = ["#C", "<#C", "@U1", "<@U012ABCDE|", "https://", "slack.com/", "slack.", "slack.com/)", "slack.com:1"]
     .map((part) => `${part.repeat(200_000 / part.length)}x`);
   const { threadId } = receive(hub, "room", { text: "Hello" }, { channel: "slack" });
   share(person("sam", [threadId]));
@@ -483,6 +501,9 @@ test("Slack messages never show an account, channel or file id", async (t) => {
   assert.equal(await read(`<${file}|the plan> and https://example.test/archives/plan`),
     "the plan (https://files.slack.com) and https://example.test/archives/plan");
   assert.equal(await read(`Typed: ${ids}. Next line`), "Typed: acme.slack.com. Next line");
+  for (const host of ["acme.slack.com:443", "acme.slack.com."]) {
+    assert.doesNotMatch(await read(`Typed: https://${ids.replace("acme.slack.com", host)} here`), /C0123ABCD|p17/, host);
+  }
   assert.equal(await read("<@UABCDEFGH> in <#CABCDEFGH|CABCDEFGH>, <https://example.test/a|CABCDEFGH>, `<@UABCDEFGH|UABCDEFGH>`"),
     "@someone in #channel, https://example.test/a, @someone");
 });
@@ -519,7 +540,7 @@ test("a file named after a chat address or an id shows and downloads under a gen
     file("one", { name: null, externalId: "15550100077@s.whatsapp.net:3EB0", mime: "image/jpeg" }),
     file("two", { name: "15550100077@lid:3EB0" }), file("three", { name: "remote-three" }),
     file("four", { name: "+15550100077" }), file("five", { name: "Plan 2026.pdf" }),
-    file("six", { name: "/Users/olive/Library/Messages/Plan.pdf" }),
+    file("six", { name: "/Users/olive/Library/Messages/Plan.pdf" }), file("seven", { name: "F0123ABCDE" }),
   ] });
   share(person("sam", [threadId]));
   // The channel names a file without a name after the chat, as the WhatsApp adapter does.
@@ -529,14 +550,14 @@ test("a file named after a chat address or an id shows and downloads under a gen
     return loaded && { ...loaded, name: loaded.name === "file" ? "15550100077@s.whatsapp.net:3EB0" : loaded.name };
   });
   const { attachments } = (await get(`/api/threads/${threadId}/messages`)).body.messages[0];
-  assert.deepEqual(attachments.map((a: Json) => a.name), [null, null, null, null, "Plan 2026.pdf", "Plan.pdf"]);
+  assert.deepEqual(attachments.map((a: Json) => a.name), [null, null, null, null, "Plan 2026.pdf", "Plan.pdf", null]);
   const names = [];
   for (const { id } of attachments) {
     const header = String((await raw("GET", `/api/attachments/${id}`, SAM)).headers["content-disposition"]);
     names.push(/filename="([^"]*)"/.exec(header)?.[1]);
-    assert.doesNotMatch(header, /5550100077|remote-|olive/);
+    assert.doesNotMatch(header, /5550100077|remote-|olive|F0123/);
   }
-  assert.deepEqual(names, ["image.jpeg", "file", "file", "file", "Plan 2026.pdf", "Plan.pdf"]);
+  assert.deepEqual(names, ["image.jpeg", "file", "file", "file", "Plan 2026.pdf", "Plan.pdf", "file"]);
 });
 
 test("paging walks back through the visible messages and never returns more than 100", async (t) => {

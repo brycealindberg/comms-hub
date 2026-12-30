@@ -2,6 +2,7 @@ import {
   CommsHubApiError,
   type CommsHubClient,
   type ContractorChange,
+  type ContractorGrant,
   type ContractorPerson,
   type ContractorThreadOption,
   type CreateContractorRequest,
@@ -31,7 +32,7 @@ export interface PeopleAccessSnapshot {
 interface PendingChange {
   readonly personId: string;
   readonly update?: UpdateContractorRequest;
-  readonly grants?: UpdateContractorGrantsRequest;
+  readonly grants?: { readonly set?: readonly ContractorGrant[]; readonly remove?: readonly string[] };
 }
 
 const OFF: ListContractorsResponse = { enabled: false, pageUrl: null, people: [], threads: [], changes: [] };
@@ -117,7 +118,10 @@ export class PeopleAccessStore {
     options: readonly ContractorThreadOption[] = [],
   ): Promise<void> => {
     for (const option of options) this.learned.set(option.id, option);
-    return this.save({ personId, grants: req }, () => {
+    // The hub fills in its own time for `now`. This is only what the list shows until then.
+    const set = req.set?.map(({ threadId, visibleFrom }) =>
+      ({ threadId, visibleFrom: visibleFrom === "now" ? Date.now() : visibleFrom }));
+    return this.save({ personId, grants: { set, remove: req.remove } }, () => {
       if (!this.client.updateContractorGrants) throw new Error("This hub cannot change access");
       return this.client.updateContractorGrants(personId, req);
     });

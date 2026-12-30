@@ -10,7 +10,9 @@ The other limits of ADR 0002 stay: a second listener with its own route table, e
 ## Decision
 1. **Access lives in the database, and the owner manages it in the hub.**
    - `contractor_people`, `contractor_grants` and `contractor_changes` replace `contractorAccess.people`. The config list is copied in once, on the first start with an empty table, and is not read again after that.
-   - Each request reads the current rows, so a change applies at once, without a restart.
+   - `contractor_emails` keeps every email that a contractor ever had. None of them can sign in to the owner's hub with Cloudflare Access, also after the person got another email. The hub does not start when a contractor's email is in `auth.tailscaleAllowedLogins`.
+   - Each request reads the current rows, so a change applies at once, without a restart. A request that waits for its body or for a file is checked again after that.
+   - A start date is a time or `now`, which is the hub's clock. A change can carry the start date that the owner saw (`expected`). If it changed since then, the hub answers `409 grant_changed`, so an old window cannot undo a newer change.
    - A person can be turned off without losing their list. A person who is off, or was removed, is refused on both listeners.
    - Access is still by exact conversation. A client's conversations can be added together, but a conversation that appears later is only suggested to the owner. It is never shared by itself.
    - Each change is written to the history in the same transaction.
@@ -23,9 +25,9 @@ The other limits of ADR 0002 stay: a second listener with its own route table, e
    | `GET /api/me` | `ContractorMe` |
    | `GET /api/threads` | `ContractorThreadsResponse` |
    | `GET /api/threads/:id/messages?limit&before` | `ContractorMessagesResponse` |
-   | `POST /api/threads/:id/read` | `{ ok: true }`, for this person only |
+   | `POST /api/threads/:id/read` | `{ ok: true }`, for this person only. The body names the last message that was shown |
    | `POST /api/threads/:id/drafts` | `ContractorDraftViewResponse` |
-   | `GET /api/drafts` | `ContractorDraftsResponse` |
+   | `GET /api/drafts` | `ContractorDraftsResponse`: every draft that waits, and the newest 200 others |
    | `DELETE /api/drafts/:id` | `ContractorDraftViewResponse`. Only a draft that still waits can be withdrawn |
    | `GET /api/search?q&channel&limit` | `ContractorSearchResponse` |
    | `GET /api/attachments/:id` | the file |

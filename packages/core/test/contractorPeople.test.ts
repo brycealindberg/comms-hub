@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import { DatabaseSync } from "node:sqlite";
+import test, { type TestContext } from "node:test";
 import { CommsHubApiError, CommsHubClient, type ContractorChange } from "@comms-hub/contracts";
 import { CommsHub, SqliteStore, validateConfig } from "../src/index.ts";
 import {
@@ -16,22 +18,26 @@ const refusedWith = (status: number, code: string) => (err: unknown) => {
 };
 const kinds = (changes: readonly ContractorChange[]) => changes.map(({ kind }) => kind);
 
-test("the config's people are copied into the database once, also when all of them are removed later", async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "comms-contractor-seed-"));
+/** Runs a hub, again and again on the same database. */
+function onOneDatabase(t: TestContext, dir = mkdtempSync(join(tmpdir(), "comms-contractor-seed-"))) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  /** One run of the hub on the same database. */
-  const run = async <T>(people: readonly object[] | undefined, look: (store: SqliteStore) => T): Promise<T> => {
+  return async <T>(people: readonly object[] | undefined, look: (store: SqliteStore, hub: CommsHub) => T, more: object = {}): Promise<T> => {
     const config = validateConfig({
       server: { dbPath: join(dir, "hub.db"), mediaDir: dir },
       contractorAccess: { enabled: true, cloudflareAccess: { teamDomain: TEAM, audience: AUDIENCE }, people },
+      ...more,
     } as Parameters<typeof validateConfig>[0], {});
     const hub = new CommsHub({ config, nowFn: () => NOW });
     try {
-      return look(hub.store);
+      return look(hub.store, hub);
     } finally {
       await hub.stop();
     }
   };
+}
+
+test("the config's people are copied into the database once, also when all of them are removed later", async (t) => {
+  const run = onOneDatabase(t);
   const everyone = (store: SqliteStore) => store.listContractorPeople().map(({ id, email }) =>
     [id, email, store.listContractorGrants(id).map(({ threadId, visibleFrom }) => [threadId, visibleFrom])]);
 
@@ -44,6 +50,59 @@ test("the config's people are copied into the database once, also when all of th
     for (const each of store.listContractorPeople()) store.removeContractorPerson(each, NOW);
   });
   assert.deepEqual(await run(listed, everyone), []);
+});
+
+test("a database from the version that kept people in the config keeps its drafts and gets those people", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "comms-contractor-upgrade-"));
+  const run = onOneDatabase(t, dir);
+  const threadId = await run(undefined, (store, hub) => {
+    const { threadId } = receive(hub, "ana", { text: "Hello" });
+    store.addContractorDraft({
+      personId: "sam", personName: "Sam", threadId, text: "Hi", textHash: "", sinceMessageId: null, threadHead: 0,
+      clientRequestId: "r-1", createdAt: NOW,
+    }, 100);
+    return threadId;
+  });
+  const old = new DatabaseSync(join(dir, "hub.db"));
+  for (const table of ["contractor_emails", "contractor_reads", "contractor_grants", "contractor_changes", "contractor_people"]) {
+    old.exec(`DROP TABLE ${table}`);
+  }
+  old.close();
+  await run([person("sam", [threadId])], (store) => {
+    assert.deepEqual(store.listContractorGrants("sam").map((grant) => grant.threadId), [threadId]);
+    const [draft, ...more] = store.listVisibleContractorDrafts("sam");
+    assert.deepEqual([draft?.text, draft?.state, more], ["Hi", "pending", []]);
+    assert.ok(store.withdrawContractorDraft(draft!.id, "sam", NOW));
+  });
+});
+
+test("another site cannot change anything in the owner's hub", async (t) => {
+  const { client, ownerUrl } = await setup(t);
+  // `fetch` does not send `Sec-Fetch-Site` as given.
+  const add = (site: string, type: string, path = "/api/contractors") => new Promise<number>((resolve, reject) => {
+    const req = request(`${ownerUrl}${path}`, { method: "POST", headers: { "sec-fetch-site": site, "content-type": type } }, (res) => {
+      res.resume();
+      resolve(res.statusCode!);
+    });
+    req.on("error", reject);
+    req.end(JSON.stringify({ name: "Eve", email: "eve@example.test", url: "https://evil.example.test", events: ["message.received"] }));
+  });
+  assert.equal(await add("cross-site", "application/json"), 403);
+  assert.equal(await add("cross-site", "text/plain", "/api/webhooks"), 403);
+  assert.deepEqual([(await client.listContractors()).people, (await client.listWebhooks()).webhooks], [[], []]);
+  assert.equal(await add("same-origin", "application/json"), 200);
+});
+
+test("the hub refuses to start when someone who was added in the hub is also on the owner's login list", async (t) => {
+  const run = onOneDatabase(t);
+  const owners = { auth: { tailscaleAllowedLogins: ["Sam.New@Example.test"] } };
+  await run([person("sam", []), person("kim", [])], (store) => {
+    const sam = store.getContractorPerson("sam")!;
+    store.updateContractorPerson(sam, { ...sam, email: "sam.new@example.test", enabled: false }, NOW);
+  });
+  await assert.rejects(run(undefined, () => {}, owners), /sam\.new@example\.test.*tailscaleAllowedLogins/);
+  await run(undefined, (store) => store.removeContractorPerson(store.getContractorPerson("sam")!, NOW));
+  assert.equal(await run(undefined, (store) => store.listContractorPeople().length, owners), 1);
 });
 
 test("a change to a person or their list applies on the next request, on both listeners", async (t) => {
@@ -78,7 +137,7 @@ test("a change to a person or their list applies on the next request, on both li
   await client.updateContractorGrants(sam.id, { remove: [ana] });
   assert.deepEqual(await now(), [200, 404, 401]);
   await client.updateContractorGrants(sam.id, { set: [{ threadId: ana, visibleFrom: NOW }] });
-  assert.deepEqual((await get(messages)).body, { messages: [], more: null });
+  assert.deepEqual((await get(messages)).body, { messages: [], more: null, visibleFrom: NOW });
 
   await client.updateContractor(sam.id, { enabled: false });
   assert.deepEqual(await now(), [401, 401, 401]);
@@ -87,7 +146,7 @@ test("a change to a person or their list applies on the next request, on both li
   assert.deepEqual(await now(), [200, 200, 401]);
 
   await client.updateContractor(sam.id, { email: "sam.new@example.test" });
-  assert.equal((await now())[0], 401);
+  assert.deepEqual(await now(), [401, 401, 401], "the old address must not become an owner's login");
   assert.deepEqual(await now("sam.new@example.test"), [200, 200, 401]);
 
   await client.removeContractor(sam.id);
@@ -139,6 +198,8 @@ test("a bad change is refused as a whole and stores nothing", async (t) => {
     [grants, { set: [good, good] }], [grants, { set: [good], remove: [chat] }], [grants, { set: [null] }], [grants, { set: good }],
     [grants, { set: [good], remove: [5] }], [grants, { set: [good], remove: chat }],
     [grants, { set: [good], remove: Array.from({ length: 500 }, (_, i) => `th_${i}`) }],
+    ...["now", 1.5, "5"].map((expected) => [grants, { set: [{ ...good, expected }] }] as const),
+    ...[null, FLOOR + 1, 0].map((expected) => [grants, { set: [{ ...good, expected }] }, 409] as const),
   ];
   const before = snapshot(hub);
   for (const [route, body, status = 400, type = "application/json"] of refused) {
@@ -165,6 +226,25 @@ test("a bad change is refused as a whole and stores nothing", async (t) => {
   await assert.rejects(client.updateContractorGrants("sam", { set: [good] }), off);
   await assert.rejects(client.removeContractor("sam"), off);
   assert.equal(snapshot(hub), stored);
+});
+
+test("a start of now is the hub's own time, and a change made on an outdated list is refused as a whole", async (t) => {
+  const { hub, client, clock } = await setup(t);
+  const [ana, ben] = [receive(hub, "ana", { text: "Hello" }).threadId, receive(hub, "ben", { text: "Hello" }).threadId];
+  const { person: { id } } = await client.createContractor({ name: "Sam", email: "sam@example.test" });
+  const stored = async () => (await client.listContractors()).people[0]!.grants;
+  clock.now = NOW + 7;
+  await client.updateContractorGrants(id, { set: [{ threadId: ana, visibleFrom: "now", expected: null }] });
+  assert.deepEqual(await stored(), [{ threadId: ana, visibleFrom: NOW + 7 }]);
+  await client.updateContractorGrants(id, { set: [{ threadId: ana, visibleFrom: 5, expected: NOW + 7 }] });
+  assert.deepEqual(await stored(), [{ threadId: ana, visibleFrom: 5 }]);
+
+  // Another window took Ana's conversation away while this one still showed it.
+  await client.updateContractorGrants(id, { remove: [ana] });
+  await assert.rejects(client.updateContractorGrants(id, {
+    set: [{ threadId: ben, visibleFrom: 5, expected: null }, { threadId: ana, visibleFrom: 0, expected: 5 }],
+  }), refusedWith(409, "grant_changed"));
+  assert.deepEqual(await stored(), []);
 });
 
 test("the history says who, what and when, with the names of that time", async (t) => {

@@ -47,7 +47,7 @@ function plainSlackTokens(text: string, names: Names): string {
 /** A Slack mention with no known name, also where it is not parsed as one, such as inside code. */
 const SLACK_ID_RE = /<?(#|@|!subteam\^)[CDGSUW](?=[A-Z]*\d)[A-Z0-9]{7,}(?:\|[^<>\n]*)?>?/g;
 /** Links into the owner's Slack hold channel, account and file ids. A contractor cannot open them, so only the site stays. */
-const SLACK_LINK_PATH_RE = /\b(slack\.com|slack:)(?:[/?]|%2F)(?:[^\s<>|)]*[\w/=…-])?/gi;
+const SLACK_LINK_PATH_RE = /\b(slack\.com|slack:)(?:\.?(?::\d+)?[/?]|%2F)(?:[^\s<>|)]*[\w/=…-])?/gi;
 
 function hideIds(channel: string, text: string): string {
   const plain = text.replace(SLACK_LINK_PATH_RE, "$1");
@@ -108,9 +108,10 @@ function cleanMessage(
 ): { readonly own: string; readonly text: string; readonly formatted: FormattedMessage | null } {
   if (deleted) return { own: "", text: "", formatted: null };
   const mentionNames = { ...names, ...extra?.mentionNames as Names | undefined };
-  // A stored WhatsApp reply can still start with the message it answers, which may be from before `visibleFrom`.
+  // A stored WhatsApp reply can still start with the message it answers, which may be from before `visibleFrom`. WhatsApp
+  // puts an invisible mark in front of some texts.
   const own = channel === "slack" ? plainSlackTokens(text, mentionNames)
-    : replyTo && /^> (?:\* )?<@/.test(text) ? stripReplyFallback(text) : text;
+    : replyTo && /^\u200e*> (?:\* )?<@/.test(text) ? stripReplyFallback(text.replace(/^\u200e+/, "")) : text;
   const parsed = formatMessage({ text: own, channel, mentionNames });
   const { layout, emojiOnly } = parsed;
   // Only an email is shared with all it quotes. In a chat a quote can be from before `visibleFrom`.
@@ -163,5 +164,5 @@ export function fileName(file: CommsAttachment): string | null {
   const name = file.name?.trim();
   if (!name || name === file.id || name === file.externalId || /^>|[\r\n]/.test(name)) return null;
   const base = name.split(/[\\/]/).pop()!;
-  return !base || CHAT_ADDRESS_RE.test(base) || isRawAddress(base) ? null : base;
+  return !base || CHAT_ADDRESS_RE.test(base) || isRawAddress(base) || SLACK_ID_ONLY_RE.test(base) ? null : base;
 }

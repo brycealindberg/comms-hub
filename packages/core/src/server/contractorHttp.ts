@@ -115,6 +115,17 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
     return person?.enabled ? person : null;
   };
 
+  const unauthorized = () => new Refusal(401, "unauthorized", "Sign in with an account that has access");
+  const requireMcp = (person: ContractorPersonRecord) => {
+    if (!person.mcpEnabled) throw new Refusal(403, "mcp_off", "MCP is turned off for this account");
+  };
+  /** WARNING: A body or a file can take long to arrive. Call this after waiting for one, because access can end meanwhile. */
+  const signedInStill = async (req: IncomingMessage, { id }: ContractorPersonRecord): Promise<ContractorPersonRecord> => {
+    const person = await signedInPerson(req);
+    if (person?.id !== id) throw unauthorized();
+    return person;
+  };
+
   for (const person of store.listContractorPeople()) {
     for (const { threadId, visibleFrom } of store.listContractorGrants(person.id)) {
       const thread = store.getThread(threadId);
@@ -130,7 +141,7 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const person = await signedInPerson(req);
-    if (!person) throw new Refusal(401, "unauthorized", "Sign in with an account that has access");
+    if (!person) throw unauthorized();
     const now = hub.nowFn();
     if (now - (person.lastSeenAt ?? 0) >= SEEN_INTERVAL_MS) store.setContractorSeen(person.id, now);
 
@@ -140,9 +151,15 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
     const query = Object.fromEntries(new URLSearchParams(search));
 
     if (path === "/mcp") {
-      if (!person.mcpEnabled) throw new Refusal(403, "mcp_off", "MCP is turned off for this account");
+      requireMcp(person);
       return sendMcpReply(res, await answerMcpRequest(createContractorMcpServer(workspace, person), {
-        method: req.method ?? "", headers: req.headers, readText: () => readBody(req),
+        method: req.method ?? "",
+        headers: req.headers,
+        readText: async () => {
+          const text = await readBody(req);
+          requireMcp(await signedInStill(req, person));
+          return text;
+        },
       }));
     }
 
@@ -168,6 +185,7 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
     const attachment = /^GET \/api\/attachments\/([\w-]+)\.(\d{1,4})$/.exec(route);
     if (attachment) {
       const { bytes, mime, name } = await workspace.loadFile(person, attachment[1]!, Number(attachment[2]));
+      await signedInStill(req, person);
       res.writeHead(200, {
         "content-type": mime, "content-length": bytes.byteLength, "content-disposition": contentDisposition(name),
       }).end(bytes);
@@ -177,14 +195,16 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
     const read = /^POST \/api\/threads\/([\w-]+)\/read$/.exec(route);
     if (read) {
       requireSameOrigin(req);
-      workspace.markRead(person, read[1]!);
+      const body = await readJson(req);
+      workspace.markRead(await signedInStill(req, person), read[1]!, body);
       return sendJson(res, 200, { ok: true });
     }
 
     const newDraft = /^POST \/api\/threads\/([\w-]+)\/drafts$/.exec(route);
     if (newDraft) {
       requireSameOrigin(req);
-      const { draft, created } = workspace.saveDraft(person, newDraft[1]!, await readJson(req));
+      const body = await readJson(req);
+      const { draft, created } = workspace.saveDraft(await signedInStill(req, person), newDraft[1]!, body);
       return sendJson(res, created ? 201 : 200, { draft });
     }
 

@@ -169,32 +169,36 @@ export function PersonPage({
   const clientIds = groups.map(({ id }) => id).filter((id) => id !== UNSORTED);
   const { suggestions, failed, refresh, ignore } = useClientSuggestions(person.id, clientIds);
   const shared = new Set(person.grants.map(({ threadId }) => threadId));
+  // Taken away from another window while its start date is being changed.
+  if (dialog !== null && typeof dialog === "object" && !isSharedWhole(dialog.option) && !shared.has(dialog.grant.threadId)) {
+    setDialog(null);
+  }
   const fresh = suggestions
     .filter((option) => clientIds.includes(option.clientId) && option.blocked === null && !shared.has(option.id))
     .sort((a, b) => b.lastMessageAt - a.lastMessageAt);
 
-  const save = (work: Promise<void>) => void work.catch((err: unknown) => notify(notSaved(err)));
+  const save = (work: Promise<void>, saved?: Parameters<Notify>[0]) =>
+    void work.then(() => saved && notify(saved), (err: unknown) => notify(notSaved(err)));
 
-  const share = (option: ContractorThreadOption) => {
-    notify({
+  const share = (option: ContractorThreadOption) =>
+    save(store.updateGrants(person.id, { set: [{ ...grantFor(option, "now"), expected: null }] }, [option]), {
       tone: "success",
       text: isSharedWhole(option)
         ? `${person.name} can see the whole conversation ${option.title}.`
         : `${person.name} can see ${option.title} from now on.`,
     });
-    save(store.updateGrants(person.id, { set: [grantFor(option, Date.now())] }, [option]));
-  };
 
   const takeAway = (taken: readonly SharedThread[], what: string) => {
     const back = taken.filter(({ grant, option }) =>
       option.blocked === null && (grant.visibleFrom === 0 || !isSharedWhole(option)));
-    notify({
+    save(store.updateGrants(person.id, { remove: taken.map(({ grant }) => grant.threadId) }), {
       tone: "success",
       text: `${person.name} can no longer see ${what}.`,
       undo: back.length === 0 ? undefined : () =>
-        save(store.updateGrants(person.id, { set: back.map(({ grant }) => grant) }, back.map(({ option }) => option))),
+        save(store.updateGrants(
+          person.id, { set: back.map(({ grant }) => ({ ...grant, expected: null })) }, back.map(({ option }) => option),
+        )),
     });
-    save(store.updateGrants(person.id, { remove: taken.map(({ grant }) => grant.threadId) }));
   };
 
   return (
@@ -400,7 +404,7 @@ export function PersonPage({
                                 size="sm"
                                 aria-label={`Add ${option.title}`}
                                 onClick={() => isSharedWhole(option)
-                                  ? setDialog({ grant: grantFor(option, 0), option })
+                                  ? setDialog({ grant: { threadId: option.id, visibleFrom: 0 }, option })
                                   : share(option)}
                               >
                                 Add
@@ -435,7 +439,7 @@ export function PersonPage({
           onClose={() => setDialog(null)}
           onAdd={async (options, visibleFrom) => {
             await store.updateGrants(
-              person.id, { set: options.map((option) => grantFor(option, visibleFrom)) }, options,
+              person.id, { set: options.map((option) => ({ ...grantFor(option, visibleFrom), expected: null })) }, options,
             );
             setDialog(null);
             notify({ tone: "success", text: `${count(options.length, "conversation")} added for ${person.name}.` });
@@ -482,7 +486,9 @@ export function PersonPage({
           onSave={(visibleFrom) => {
             const { grant, option } = dialog;
             setDialog(null);
-            save(store.updateGrants(person.id, { set: [{ threadId: grant.threadId, visibleFrom }] }, [option]));
+            save(store.updateGrants(
+              person.id, { set: [{ threadId: grant.threadId, visibleFrom, expected: grant.visibleFrom }] }, [option],
+            ));
           }}
         />
       )}

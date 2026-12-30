@@ -9,6 +9,7 @@ import {
   type UpdateContractorGrantsRequest,
 } from "@comms-hub/contracts";
 
+import { toVisibleFrom, type StartChoice } from "../src/components/comms/people/peopleMeta.ts";
 import { PeopleAccessStore } from "../src/lib/peopleAccessStore.ts";
 
 const ROBIN: ContractorPerson = {
@@ -26,6 +27,8 @@ function deferred<T>() {
   });
   return { promise, resolve, reject };
 }
+
+const HUB_NOW = 90;
 
 const listOf = (...people: ContractorPerson[]): ListContractorsResponse => ({
   enabled: true, pageUrl: null, people, threads: [], changes: [],
@@ -49,7 +52,8 @@ async function openStore() {
         grants: [
           ...person.grants.filter(({ threadId }) =>
             !req.remove?.includes(threadId) && !req.set?.some((grant) => grant.threadId === threadId)),
-          ...(req.set ?? []),
+          ...(req.set ?? []).map(({ threadId, visibleFrom }) =>
+            ({ threadId, visibleFrom: visibleFrom === "now" ? HUB_NOW : visibleFrom })),
         ],
       });
       return { person: stored.find(({ id }) => id === personId)! };
@@ -78,6 +82,29 @@ test("two quick changes both show at once, are sent in order, and the first answ
   await settled();
   assert.deepEqual(grants(), { a: 50 });
   assert.deepEqual(grants("ines"), { a: 10, b: 10 });
+});
+
+test("a start of now is left to the hub, and the list shows this computer's time until it answers", async (t) => {
+  t.mock.method(Date, "now", () => 500);
+  const { store, sent, answers, grants } = await openStore();
+  const work = store.updateGrants("robin", { set: [{ threadId: "c", visibleFrom: "now", expected: null }] });
+  assert.equal(grants().c, 500);
+  await settled();
+  assert.deepEqual(sent, [{ set: [{ threadId: "c", visibleFrom: "now", expected: null }] }]);
+  answers[0]!.resolve();
+  await work;
+  assert.equal(grants().c, HUB_NOW);
+});
+
+test("a start is saved only when the owner chose one", () => {
+  const now = new Date(2026, 5, 15, 9, 30).getTime();
+  const value = (choice: StartChoice, date = "") => toVisibleFrom({ choice, date }, now);
+  assert.equal(value("keep", "2026-06-10"), null, "the date alone must not move an exact start to midnight");
+  assert.equal(value("now"), "now");
+  assert.equal(value("all"), 0);
+  assert.equal(value("week"), now - 7 * 86_400_000);
+  assert.equal(value("date", "2026-06-10"), new Date(2026, 5, 10).getTime());
+  assert.deepEqual([value("date"), value("date", "2026-06-16")], [null, null]);
 });
 
 test("a change that fails is taken back and leaves the other change in place", async () => {

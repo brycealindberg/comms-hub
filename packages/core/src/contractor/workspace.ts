@@ -198,7 +198,7 @@ export function createContractorWorkspace(hub: CommsHub) {
 
   return {
     me: (person: ContractorPersonRecord): ContractorMe =>
-      ({ name: person.name, ownerName, mcpUrl: publicUrl && person.mcpEnabled ? `${publicUrl}/mcp` : null }),
+      ({ id: person.id, name: person.name, ownerName, mcpUrl: publicUrl && person.mcpEnabled ? `${publicUrl}/mcp` : null }),
 
     listThreads(person: ContractorPersonRecord): ContractorThreadsResponse {
       const waiting = store.countWaitingContractorDrafts(person.id);
@@ -225,13 +225,16 @@ export function createContractorWorkspace(hub: CommsHub) {
         senderId ? [[senderId, isFromMe ? ownerName : sender]] : []));
       return {
         messages: messages.map((message) => messageView(allowed, message, names)), more: more ? messages[0]!.id : null,
+        visibleFrom: allowed.visibleFrom,
       };
     },
 
-    markRead(person: ContractorPersonRecord, threadId: string): void {
-      const allowed = requireThread(person, threadId);
-      const latest = latestMessage(allowed);
-      if (latest) store.markReadByContractor(person.id, allowed.thread.id, latest.ts);
+    /** The page names the last message it showed, so one that arrived in the meantime stays unread. */
+    markRead(person: ContractorPersonRecord, threadId: string, { messageId }: { readonly messageId?: unknown }): void {
+      const { thread, visibleFrom } = requireThread(person, threadId);
+      const message = typeof messageId === "string" ? store.getVisibleMessage(thread, visibleFrom, messageId) : null;
+      if (!message || message.id !== messageId) throw notFound();
+      store.markReadByContractor(person.id, thread.id, message.ts);
     },
 
     saveDraft(
@@ -271,18 +274,8 @@ export function createContractorWorkspace(hub: CommsHub) {
       return { draft: draftView(draft), created };
     },
 
-    listDrafts(person: ContractorPersonRecord): ContractorDraftsResponse {
-      const floors = new Map<string, number>();
-      const floorOf = (threadId: string) => {
-        const floor = floors.get(threadId) ?? findThread(person, threadId)?.visibleFrom ?? Infinity;
-        floors.set(threadId, floor);
-        return floor;
-      };
-      return {
-        drafts: store.listContractorDrafts({ personId: person.id })
-          .filter((draft) => draft.createdAt >= floorOf(draft.threadId)).map(draftView),
-      };
-    },
+    listDrafts: (person: ContractorPersonRecord): ContractorDraftsResponse =>
+      ({ drafts: store.listVisibleContractorDrafts(person.id).map(draftView) }),
 
     withdrawDraft(person: ContractorPersonRecord, draftId: unknown): ContractorDraftViewResponse {
       const id = String(draftId);
@@ -332,12 +325,18 @@ export function createContractorWorkspace(hub: CommsHub) {
     },
 
     async loadFile(person: ContractorPersonRecord, messageId: string, index: number): Promise<ContractorFile> {
-      const threadId = store.getMessageById(messageId)?.threadId;
-      const allowed = threadId ? findThread(person, threadId) : null;
-      const message = allowed && store.getVisibleMessage(allowed.thread, allowed.visibleFrom, messageId);
-      const file = message && !message.deleted ? message.attachments[index] : undefined;
-      if (!message || !file || store.getAttachment(file.id)?.messageId !== message.id) throw notFound();
+      const findFile = () => {
+        const threadId = store.getMessageById(messageId)?.threadId;
+        const allowed = threadId ? findThread(person, threadId) : null;
+        const message = allowed && store.getVisibleMessage(allowed.thread, allowed.visibleFrom, messageId);
+        const file = message && !message.deleted ? message.attachments[index] : undefined;
+        if (!message || !file || store.getAttachment(file.id)?.messageId !== message.id) throw notFound();
+        return file;
+      };
+      const file = findFile();
       const loaded = await hub.readAttachment(file.id).catch(() => null);
+      // Loading can take long, and access can end meanwhile.
+      findFile();
       if (!loaded) throw new Refusal(503, "file_unavailable", "This file could not be loaded. Try again later");
       const isImage = IMAGE_TYPES.includes(loaded.mime);
       return {

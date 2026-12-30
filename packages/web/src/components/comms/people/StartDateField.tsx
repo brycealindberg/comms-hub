@@ -6,7 +6,7 @@ import { Field, FieldError, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 
-import { startToTime, toDateInput, type StartChoice, type StartValue } from "./peopleMeta";
+import { formatStart, toDateInput, toVisibleFrom, type StartChoice, type StartValue } from "./peopleMeta";
 
 const CHOICES: readonly { readonly value: StartChoice; readonly label: string }[] = [
   { value: "now", label: "From now" },
@@ -29,18 +29,30 @@ export function WholeConversationNotice({ children }: { children?: ReactNode }) 
   );
 }
 
-export function StartDateField({ value, onChange }: { value: StartValue; onChange: (value: StartValue) => void }) {
+export function StartDateField({
+  value,
+  current,
+  onChange,
+}: {
+  value: StartValue;
+  /** The start that is saved now, to offer it as it is. */
+  current?: number;
+  onChange: (value: StartValue) => void;
+}) {
   const labelId = useId();
   const dateId = useId();
   const errorId = useId();
-  const badDate = value.date !== "" && startToTime(value) === null;
+  const badDate = value.choice === "date" && value.date !== "" && toVisibleFrom(value) === null;
+  const choices = current === undefined ? CHOICES : [
+    { value: "keep" as const, label: `No change (${current === 0 ? "everything" : formatStart(current)})` }, ...CHOICES,
+  ];
   return (
     <div className="flex min-w-0 flex-col gap-3">
       <div className="flex min-w-0 flex-wrap gap-3">
         <div className="flex min-w-40 flex-1 flex-col gap-2">
           <FieldLabel id={labelId}>Messages they see</FieldLabel>
           <Select
-            items={CHOICES}
+            items={choices}
             value={value.choice}
             onValueChange={(choice) => choice && onChange({ ...value, choice })}
           >
@@ -48,7 +60,7 @@ export function StartDateField({ value, onChange }: { value: StartValue; onChang
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {CHOICES.map((choice) => (
+              {choices.map((choice) => (
                 <SelectItem key={choice.value} value={choice.value}>
                   {choice.label}
                 </SelectItem>

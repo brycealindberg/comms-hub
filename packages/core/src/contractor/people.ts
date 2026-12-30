@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type {
   CommsThread,
   ContractorGrant,
+  ContractorGrantChange,
   ContractorPerson,
   ContractorPersonResponse,
   ContractorThreadOption,
@@ -140,7 +141,7 @@ export function removeContractor(hub: CommsHub, id: string): { readonly ok: true
 }
 
 function readGrants(hub: CommsHub, id: string, body: unknown): {
-  readonly grants: readonly ContractorGrant[]; readonly remove: readonly string[];
+  readonly grants: readonly ContractorGrant[]; readonly remove: readonly string[]; readonly now: number;
 } {
   requireEnabled(hub);
   const { set = [], remove = [] } = requireObject<UpdateContractorGrantsRequest>(body);
@@ -150,23 +151,33 @@ function readGrants(hub: CommsHub, id: string, body: unknown): {
     throw invalid(`Change at most ${MAX_GRANTS_PER_CALL} conversations at a time`);
   }
   const now = hub.nowFn();
-  const grants = set.map((grant: Partial<Record<keyof ContractorGrant, unknown>> | null): ContractorGrant => {
-    const { threadId, visibleFrom } = grant ?? {};
+  const stored = new Map(hub.store.listContractorGrants(id).map((grant) => [grant.threadId, grant.visibleFrom]));
+  const isTime = (value: unknown) => Number.isInteger(value) && Number(value) >= 0 && Number(value) <= now;
+  let isOutdated = false;
+  const grants = set.map((grant: Partial<Record<keyof ContractorGrantChange, unknown>> | null): ContractorGrant => {
+    const { threadId, visibleFrom, expected } = grant ?? {};
     const thread = typeof threadId === "string" ? findExactThread(hub, threadId) : null;
     if (!thread) throw invalid(`There is no conversation ${JSON.stringify(threadId)}`);
     if (blockOf(thread.channel)) throw invalid(`Conversation ${thread.id} cannot be shared, because it is on ${thread.channel}`);
-    if (!Number.isInteger(visibleFrom) || Number(visibleFrom) < 0 || Number(visibleFrom) > now) {
-      throw invalid("visibleFrom must be a time in milliseconds that is not in the future");
+    if (visibleFrom !== "now" && !isTime(visibleFrom)) {
+      throw invalid('visibleFrom must be "now" or a time in milliseconds that is not in the future');
     }
     if (thread.channel === "gmail" && visibleFrom !== 0) {
       throw invalid(`Conversation ${thread.id} is email, which is shared only as a whole, so its visibleFrom must be 0`);
     }
-    return { threadId: thread.id, visibleFrom: Number(visibleFrom) };
+    if (expected !== undefined && expected !== null && !isTime(expected)) {
+      throw invalid("expected must be null or a time in milliseconds that is not in the future");
+    }
+    if (expected !== undefined && expected !== (stored.get(thread.id) ?? null)) isOutdated = true;
+    return { threadId: thread.id, visibleFrom: visibleFrom === "now" ? now : Number(visibleFrom) };
   });
   const ids = [...grants.map(({ threadId }) => threadId), ...remove];
   if (ids.some((threadId) => typeof threadId !== "string")) throw invalid("remove must hold conversation ids");
   if (new Set(ids).size !== ids.length) throw invalid("Each conversation can be in the request only once");
-  return { grants, remove };
+  if (isOutdated) {
+    throw new HubError(409, "grant_changed", "What this person can see was changed somewhere else. Check the list and try again");
+  }
+  return { grants, remove, now };
 }
 
 /** An older version never heard when an email was moved to the trash, so each one is read again before it is shared. */
@@ -188,7 +199,7 @@ async function refreshNewEmail(hub: CommsHub, id: string, grants: readonly Contr
 export async function updateContractorGrants(hub: CommsHub, id: string, body: unknown): Promise<ContractorPersonResponse> {
   await refreshNewEmail(hub, id, readGrants(hub, id, body).grants);
   // Reading email takes time, and what was true before it may have changed.
-  const { grants, remove } = readGrants(hub, id, body);
-  hub.store.updateContractorGrants(id, grants, remove, hub.nowFn());
+  const { grants, remove, now } = readGrants(hub, id, body);
+  hub.store.updateContractorGrants(id, grants, remove, now);
   return { person: toPublic(hub, requirePerson(hub, id)) };
 }

@@ -54,6 +54,8 @@ function createHubBackend(hub: CommsHub): McpHubBackend {
 }
 
 function isSameOrigin(headers: IncomingHttpHeaders): boolean {
+  // Only a browser sends `Sec-Fetch-Site`. An AI tool sends neither header.
+  if (["cross-site", "same-site"].includes(String(headers["sec-fetch-site"]))) return false;
   if (headers.origin === undefined) return true;
   const origin = URL.parse(headers.origin);
   return origin !== null && origin.host === headers.host?.toLowerCase();

@@ -13,6 +13,7 @@ import { beginSave, endSave, failSave, getUnsent, setUnsent, subscribeUnsent } f
 /** Give it the conversation's id as `key`. */
 export function DraftComposer({
   threadId,
+  textKey,
   ownerName,
   replyTo,
   focus,
@@ -21,6 +22,8 @@ export function DraftComposer({
   onSaved,
 }: {
   threadId: string;
+  /** Where the text is kept, from `unsentKey`. */
+  textKey: string;
   ownerName: string;
   replyTo: ContractorThreadView["replyTo"];
   /** Puts the cursor at the end of the text, once. */
@@ -31,7 +34,7 @@ export function DraftComposer({
 }) {
   const { text, saving = false, error } = useSyncExternalStore(
     subscribeUnsent,
-    useCallback(() => getUnsent(threadId), [threadId]),
+    useCallback(() => getUnsent(textKey), [textKey]),
   );
   const textarea = useRef<HTMLTextAreaElement>(null);
   const [savedNote, setSavedNote] = useState("");
@@ -45,7 +48,7 @@ export function DraftComposer({
   }, [focus, onFocused]);
 
   const update = (value: string) => {
-    setUnsent(threadId, { text: value, attempt: getUnsent(threadId).attempt });
+    setUnsent(textKey, { text: value, attempt: getUnsent(textKey).attempt });
     setSavedNote("");
   };
 
@@ -64,17 +67,17 @@ export function DraftComposer({
 
   const save = async () => {
     if (nobodyToAnswer) return;
-    const request = beginSave(threadId);
+    const request = beginSave(textKey);
     if (!request) return;
     try {
       const draft = await onSave(threadId, request);
-      endSave(threadId, request.text);
+      endSave(textKey, request.text);
       setSavedNote(`Saved. ${ownerName} reviews it before it goes out.`);
       onSaved(draft);
     } catch (err) {
       // After a conflict the id belongs to another draft, so the next try needs a new one.
       const conflict = err instanceof ContractorApiError && err.status === 409;
-      failSave(threadId, toError(err).message, !conflict);
+      failSave(textKey, toError(err).message, !conflict);
     }
   };
 

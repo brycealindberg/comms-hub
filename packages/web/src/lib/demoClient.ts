@@ -857,14 +857,21 @@ export class DemoCommsHubClient implements CommsHubClientLike {
   ): Promise<ContractorPersonResponse> {
     await this.peopleRequest("save", signal);
     const old = this.requirePerson(personId);
-    const { set = [], remove = [] } = req;
-    if (set.some(({ threadId }) => this.threadOption(threadId)?.blocked !== null)) {
-      throw new CommsHubApiError(400, "thread_not_shareable", "One of these conversations cannot be shared.");
-    }
-    if (set.some(({ threadId, visibleFrom }) => visibleFrom !== 0 && this.threadOption(threadId)?.channel === "gmail")) {
-      throw new CommsHubApiError(400, "invalid_request", "Email is shared only as a whole, so its visibleFrom must be 0.");
-    }
+    const { remove = [] } = req;
     const at = Date.now();
+    const set = (req.set ?? []).map(({ threadId, visibleFrom, expected }) => {
+      if (this.threadOption(threadId)?.blocked !== null) {
+        throw new CommsHubApiError(400, "thread_not_shareable", "One of these conversations cannot be shared.");
+      }
+      if (visibleFrom !== 0 && this.threadOption(threadId)?.channel === "gmail") {
+        throw new CommsHubApiError(400, "invalid_request", "Email is shared only as a whole, so its visibleFrom must be 0.");
+      }
+      const stored = old.grants.find((grant) => grant.threadId === threadId)?.visibleFrom ?? null;
+      if (expected !== undefined && expected !== stored) {
+        throw new CommsHubApiError(409, "grant_changed", "This was changed somewhere else. Check the list and try again.");
+      }
+      return { threadId, visibleFrom: visibleFrom === "now" ? at : visibleFrom };
+    });
     for (const grant of set) {
       const before = old.grants.find(({ threadId }) => threadId === grant.threadId);
       if (before?.visibleFrom === grant.visibleFrom) continue;

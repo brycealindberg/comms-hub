@@ -25,7 +25,8 @@ test("nothing of one person can be reached by the other, through any route or MC
 
   // Withdrawing comes last, because it changes the draft.
   const requests = ({ threadId, messageId, draftId }: Side): readonly (readonly [route: string, body?: object])[] => [
-    [`GET /api/threads/${threadId}/messages`], [`GET /api/attachments/${messageId}.0`], [`POST /api/threads/${threadId}/read`],
+    [`GET /api/threads/${threadId}/messages`], [`GET /api/attachments/${messageId}.0`],
+    [`POST /api/threads/${threadId}/read`, { messageId }],
     [`POST /api/threads/${threadId}/drafts`, { text: "Mine", clientRequestId: crypto.randomUUID() }], [`DELETE /api/drafts/${draftId}`],
   ];
   const tools = ({ threadId, draftId }: Side): Readonly<Record<string, Json>> => ({
@@ -195,8 +196,8 @@ test("needs a reply, the triage and the unread count come only from messages the
   assert.equal((await shown(ben)).unread, 0, "messages from before it was shared are not news");
 
   const first = receive(hub, "ana", { text: "One", ts: NOW + 1 });
-  receive(hub, "ana", { text: "Two", ts: NOW + 2 });
-  receive(hub, "ben", { text: "Three", ts: NOW + 3 });
+  const second = receive(hub, "ana", { text: "Two", ts: NOW + 2 });
+  const third = receive(hub, "ben", { text: "Three", ts: NOW + 3 });
   triage(first.messageId);
   assert.deepEqual(await shown(ana), { needsReply: true, decision: { action: "reply_now", priority: 3 }, unread: 2 });
   assert.ok(!(await get("/api/threads")).text.includes(MARKER));
@@ -205,17 +206,24 @@ test("needs a reply, the triage and the unread count come only from messages the
   triage(hiddenId);
   assert.equal((await shown(ana)).decision, null);
 
-  assert.equal((await raw("POST", `/api/threads/${ana}/read`, { ...SAM, "content-type": "application/json" })).status, 403);
-  assert.equal((await raw("POST", `/api/threads/${ana}/read`, { ...SAM, ...sameOrigin })).status, 200);
+  const read = async (messageId: unknown, who = SAM, headers: Record<string, string> = sameOrigin) =>
+    (await raw("POST", `/api/threads/${ana}/read`, { ...who, ...headers }, JSON.stringify({ messageId }))).status;
+  assert.equal(await read(second.messageId, SAM, { "content-type": "application/json" }), 403);
+  for (const id of [hiddenId, third.messageId, "msg_none", undefined, 5, [first.messageId]]) assert.equal(await read(id), 404);
+  assert.equal((await shown(ana)).unread, 2);
+  assert.equal(await read(first.messageId), 200);
+  assert.equal((await shown(ana)).unread, 1, "a message that came in meanwhile stays unread");
+  assert.equal(await read(second.messageId), 200);
+  assert.equal(await read(first.messageId), 200);
   assert.deepEqual([(await shown(ana)).unread, (await shown(ben)).unread, (await shown(ana, KIM)).unread], [0, 1, 2]);
   assert.equal(hub.store.getThread(ana)?.unreadCount !== 0, true, "the owner's own count stays");
 
   receive(hub, "ana", { text: "Our answer", ts: NOW + 4, isFromMe: true });
   triage(first.messageId);
   assert.deepEqual([(await shown(ana)).needsReply, (await shown(ana)).unread], [false, 0], "the owner wrote last");
-  receive(hub, "ana", { text: "Thanks", ts: NOW + 5 });
+  const thanks = receive(hub, "ana", { text: "Thanks", ts: NOW + 5 });
   assert.equal((await shown(ana)).unread, 1);
-  for (const who of [SAM, KIM]) await raw("POST", `/api/threads/${ana}/read`, { ...who, ...sameOrigin });
+  for (const who of [SAM, KIM]) assert.equal(await read(thanks.messageId, who), 200);
   assert.equal((await shown(ana)).unread, 0);
 
   receive(hub, "ana", { text: "One more", ts: NOW + 7 });
@@ -335,6 +343,9 @@ test("MCP offers six tools and nothing of the owner's, and its drafts wait for a
 
   for (const origin of ["https://evil.example.test", "null"]) {
     assert.equal((await rpc("tools/list", {}, { origin })).status, 403, origin);
+  }
+  for (const site of ["cross-site", "same-site"]) {
+    assert.equal((await rpc("tools/list", {}, { "sec-fetch-site": site })).status, 403, site);
   }
   assert.equal((await rpc("tools/list", {}, sameOrigin)).status, 200);
   const stream = await raw("GET", "/mcp", SAM);

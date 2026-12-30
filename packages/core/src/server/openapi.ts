@@ -169,6 +169,17 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
   ContractorGrant: obj({
     threadId: str, visibleFrom: { ...epochMs, description: "Epoch milliseconds. Messages dated at or before it stay hidden. Always 0 for email." },
   }),
+  ContractorGrantChange: obj({
+    threadId: str,
+    visibleFrom: {
+      anyOf: [epochMs, oneOf(["now"])], description: "Messages dated at or before it stay hidden. `now` is the hub's own time.",
+    },
+    "expected?": {
+      ...orNull(epochMs),
+      description: "The start this change is based on, or null for a conversation that is not shared. " +
+        "If the stored start is another one, nothing is stored.",
+    },
+  }),
   Contractor: obj({
     id: str, name: str, email: str, enabled: bool, mcpEnabled: bool, createdAt: epochMs, lastSeenAt: orNull(epochMs),
     grants: list(ref("ContractorGrant")),
@@ -498,8 +509,11 @@ const OPERATIONS: readonly Operation[] = [
   ["put", "/api/contractors/{personId}/grants", "updateContractorGrants", "Contractors",
     "Share conversations with a contractor or stop sharing them", obj({ person: ref("Contractor") }), {
       description: "All or nothing, with at most 500 conversations in a call. Email is shared only as a whole, so its visibleFrom must be 0.",
-      body: body(obj({ "set?": list(ref("ContractorGrant")), "remove?": list(str) })),
-      responses: { 409: failure("Contractor access is off."), 503: failure("Email could not be read again, so nothing was changed.") },
+      body: body(obj({ "set?": list(ref("ContractorGrantChange")), "remove?": list(str) })),
+      responses: {
+        409: failure("Contractor access is off, or a start is not the `expected` one."),
+        503: failure("Email could not be read again, so nothing was changed."),
+      },
     }],
   ["get", "/api/contractor-threads", "listContractorThreadOptions", "Contractors", "List conversations to share",
     obj({ threads: list(ref("ContractorThreadOption")), nextCursor: nullable("string") }), {
