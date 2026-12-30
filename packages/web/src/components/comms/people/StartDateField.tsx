@@ -1,7 +1,7 @@
 import { AlertTriangleIcon } from "lucide-react";
-import { useId } from "react";
+import { useId, type ReactNode } from "react";
 
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Field, FieldError, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -15,6 +15,19 @@ const CHOICES: readonly { readonly value: StartChoice; readonly label: string }[
   { value: "date", label: "From a date" },
   { value: "all", label: "Everything" },
 ];
+
+/** Stands in place of the date for email. */
+export function WholeConversationNotice({ children }: { children?: ReactNode }) {
+  return (
+    <Alert variant="warning">
+      <AlertTriangleIcon />
+      <AlertTitle>Whole conversation</AlertTitle>
+      <AlertDescription>
+        {children} They see everything in the thread, also older mail that is quoted or forwarded in it.
+      </AlertDescription>
+    </Alert>
+  );
+}
 
 export function StartDateField({
   value,

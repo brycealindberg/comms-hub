@@ -14,14 +14,17 @@ import { useThreadOptions } from "@/hooks/use-thread-options";
 import { cn } from "@/lib/utils";
 
 import { formatChannelLabel } from "../channelMeta";
-import { UNSORTED, blockReason, clientLabel, count, errorText, toVisibleFrom, type StartValue } from "./peopleMeta";
-import { StartDateField } from "./StartDateField";
+import {
+  UNSORTED, blockReason, clientLabel, count, errorText, isSharedWhole, toVisibleFrom, type StartValue,
+} from "./peopleMeta";
+import { StartDateField, WholeConversationNotice } from "./StartDateField";
 import { ThreadOptionText } from "./ThreadOptionText";
 
 export interface AddConversationsSheetProps {
   person: ContractorPerson;
   clients: readonly ClientRoute[];
   channels: readonly string[];
+  /** `visibleFrom` is for the conversations that can have a start date. */
   onAdd: (options: readonly ContractorThreadOption[], visibleFrom: ContractorGrantChange["visibleFrom"]) => Promise<void>;
   onClose: () => void;
 }
@@ -52,6 +55,9 @@ export function AddConversationsSheet({ person, clients, channels, onAdd, onClos
   // One that was shared from another window in the meantime is not added again.
   const chosen = [...selected.values()].filter(canAdd);
 
+  const emails = chosen.filter(isSharedWhole).length;
+  const onlyEmail = emails > 0 && emails === chosen.length;
+
   const toggle = (option: ContractorThreadOption, on: boolean) =>
     setSelected((old) => {
       const next = new Map(old);
@@ -66,7 +72,7 @@ export function AddConversationsSheet({ person, clients, channels, onAdd, onClos
   };
 
   const add = async () => {
-    const visibleFrom = toVisibleFrom(start);
+    const visibleFrom = onlyEmail ? 0 : toVisibleFrom(start);
     if (visibleFrom === null || chosen.length === 0 || saving) return;
     setSaving(true);
     setSaveError(null);
@@ -205,7 +211,14 @@ export function AddConversationsSheet({ person, clients, channels, onAdd, onClos
           </div>
 
           <div className="flex min-w-0 flex-col gap-3 border-t border-border p-4">
-            <StartDateField value={start} onChange={setStart} />
+            {!onlyEmail && <StartDateField value={start} onChange={setStart} />}
+            {emails > 0 && (
+              <WholeConversationNotice>
+                {onlyEmail
+                  ? "Email has no start date."
+                  : `The start above does not count for ${count(emails, "email conversation")}.`}
+              </WholeConversationNotice>
+            )}
             {saveError && (
               <Alert variant="destructive">
                 <AlertTriangleIcon />
@@ -223,7 +236,7 @@ export function AddConversationsSheet({ person, clients, channels, onAdd, onClos
               )}
               <Button
                 className="ml-auto"
-                disabled={saving || chosen.length === 0 || toVisibleFrom(start) === null}
+                disabled={saving || chosen.length === 0 || (!onlyEmail && toVisibleFrom(start) === null)}
                 onClick={() => void add()}
               >
                 {saving ? "Adding…" : chosen.length === 0 ? "Add" : `Add ${count(chosen.length, "conversation")}`}

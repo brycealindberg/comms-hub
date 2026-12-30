@@ -1,4 +1,4 @@
-import type { ContractorDraftView } from "@comms-hub/contracts";
+import type { ContractorDraftView, ContractorThreadView } from "@comms-hub/contracts";
 import { Smile } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
@@ -15,6 +15,7 @@ export function DraftComposer({
   threadId,
   textKey,
   ownerName,
+  replyTo,
   focus,
   onFocused,
   onSave,
@@ -24,6 +25,7 @@ export function DraftComposer({
   /** Where the text is kept, from `unsentKey`. */
   textKey: string;
   ownerName: string;
+  replyTo: ContractorThreadView["replyTo"];
   /** Puts the cursor at the end of the text, once. */
   focus: boolean;
   onFocused: () => void;
@@ -61,7 +63,10 @@ export function DraftComposer({
     });
   };
 
+  const nobodyToAnswer = replyTo !== null && replyTo.name === null;
+
   const save = async () => {
+    if (nobodyToAnswer) return;
     const request = beginSave(textKey);
     if (!request) return;
     try {
@@ -108,8 +113,15 @@ export function DraftComposer({
             </Button>
           }
         />
-        <p className="min-w-0 flex-1 text-xs text-muted-foreground">{ownerName} reviews it before it goes out.</p>
-        <Button disabled={saving || !text.trim()} onClick={() => void save()}>
+        <p className="min-w-0 flex-1 text-xs break-words text-muted-foreground">
+          {nobodyToAnswer ? "There is no email from one other person here that a reply could go to." : (
+            <>
+              {replyTo && <>Goes only to <bdi className="font-medium text-foreground">{replyTo.name}</bdi>. </>}
+              {ownerName} reviews it before it goes out.
+            </>
+          )}
+        </p>
+        <Button disabled={saving || nobodyToAnswer || !text.trim()} onClick={() => void save()}>
           {saving ? "Saving…" : "Send for approval"}
         </Button>
       </div>

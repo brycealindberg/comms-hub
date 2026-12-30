@@ -2,7 +2,10 @@ import type { AdapterStatus } from "./adapter.ts";
 import type { FormattedMessage } from "./messageFormat/index.ts";
 import type { ChannelId, DecisionAction } from "./msgschema.ts";
 
-/** One conversation a contractor may open. Messages dated at or before `visibleFrom` do not exist for them. */
+/**
+ * One conversation a contractor may open. Messages dated at or before `visibleFrom` do not exist for them. An email
+ * conversation is shared whole, so there it is always 0.
+ */
 export interface ContractorGrant {
   readonly threadId: string;
   readonly visibleFrom: number;
@@ -23,7 +26,7 @@ export interface ContractorPerson {
 }
 
 /** Why a conversation cannot be shared. `missing` also covers one that was merged into another conversation. */
-export type ContractorThreadBlock = "email" | "unsupported_channel" | "missing";
+export type ContractorThreadBlock = "unsupported_channel" | "missing";
 
 /** A conversation as the owner sees it when choosing what to share. */
 export interface ContractorThreadOption {
@@ -148,6 +151,8 @@ export interface ContractorThreadView {
   /** Unread by this person, not by the owner. */
   readonly unreadCount: number;
   readonly waitingDraftCount: number;
+  /** Who a reply goes to in an email conversation. The name is null while there is nobody to answer. Null for chats. */
+  readonly replyTo: { readonly name: string | null } | null;
 }
 
 export interface ContractorThreadsResponse {
@@ -186,6 +191,8 @@ export interface ContractorMessagesResponse {
   readonly more: string | null;
   /** The start of what this person can see. Pages with different starts do not belong together. */
   readonly visibleFrom: number;
+  /** Changes when a message is taken away or comes back. Pages with different ones do not belong together either. */
+  readonly revision: string;
 }
 
 /** Marks everything up to this message as read. */

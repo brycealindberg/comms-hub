@@ -103,7 +103,7 @@ curl -H "Authorization: Bearer $COMMS_HUB_TOKEN" http://127.0.0.1:4740/api/opena
 
 Let a contractor read chosen conversations and write replies that you approve before anything is sent. It is off by default.
 
-It works for WhatsApp, Slack, Upwork and iMessage. Email is left out: an email repeats older text that a start date cannot hide, and a reply can go to someone other than the person the contractor answers. A conversation from any other channel cannot be shared.
+It works for WhatsApp, Slack, Upwork, iMessage and Gmail. Email is shared only as a whole conversation, see [below](#share-email). A conversation from any other channel cannot be shared.
 
 It runs on its own port with its own short list of routes, so nothing else in the hub can be reached there. A contractor sees only the conversations you share, only from the date you set, and can only save drafts. Your bearer token, Tailscale login and own Cloudflare login do not work on that port, and a contractor's login does not work on yours. Do not add your own email as a contractor. That blocks your Cloudflare login, also after you remove it.
 
@@ -131,9 +131,19 @@ With Docker, set `host` to `0.0.0.0` and also publish the port: `"127.0.0.1:4742
 
 ### Choose who sees what
 
-Add people under **People & access** in the web app, and choose their conversations and a start date for each. A change applies to their next request, without a restart. You can also turn a person off, which keeps their list, or remove them. Each change is in the history. A new person also needs their email in the Cloudflare Access policy.
+Add people under **People & access** in the web app, and choose their conversations and a start date for each. Email has no start date. A change applies to their next request, without a restart. You can also turn a person off, which keeps their list, or remove them. Each change is in the history. A new person also needs their email in the Cloudflare Access policy.
 
 Only messages sent after the start date are shown. Older ones, their files and quotes of them stay hidden, and so does an iMessage without a known date. A reply you prepared before that date but sent after it can stay hidden too. Pick a date after any password or private detail in the chat. Names and titles that are only a phone number, an email address or an internal id are hidden, but anything a person typed in a visible message is shown. A Slack reply thread is a conversation of its own, so share it too if the contractor needs it.
+
+#### Share email
+
+A Gmail conversation is always shared whole. The contractor sees everything in it, also older mail that is quoted or forwarded in it, so read it before you share it. Drafts, trash and spam stay hidden, and an email that you move there later disappears for them. The hub reads the conversation from Gmail again when you share it, and shares nothing if that fails.
+
+A reply goes to one person: the sender of the newest email that you did not write, or the address in its `Reply-To`. It never goes to anyone in copy. If that email names more than one address, a contractor cannot save a reply.
+
+Over REST, set `visibleFrom` to `0` for email. Any other value is refused. A date for email in the old config list shows nothing, and the hub names those conversations at start. Share them again in the app.
+
+#### Use the API
 
 Over REST, use `GET` and `POST /api/contractors`, `PATCH` and `DELETE /api/contractors/{personId}`, `PUT /api/contractors/{personId}/grants`, and `GET /api/contractor-threads` to find conversations. There are no MCP tools for this.
 
@@ -141,7 +151,7 @@ Earlier versions kept this list in the config, as `contractorAccess.people`. The
 
 ### Approve drafts
 
-Drafts wait under **Drafts to approve** in the web app. You can edit the text, then approve or reject it. Approving runs every normal send check, and a message that arrived after the draft was written needs your confirmation. Over REST, use `GET /api/contractor-drafts?state=pending` and `POST /api/contractor-drafts/{id}/approve` or `/reject`. An approval must name the `threadId` you saw, and it is refused if the draft has moved to another conversation. Anyone who holds your hub login, your agents included, can approve a draft.
+Drafts wait under **Drafts to approve** in the web app. You can edit the text, then approve or reject it. Approving runs every normal send check, and a message that arrived after the draft was written needs your confirmation. Over REST, use `GET /api/contractor-drafts?state=pending` and `POST /api/contractor-drafts/{id}/approve` or `/reject`. An approval must name the `threadId` you saw, and it is refused if the draft has moved to another conversation. For email, check the name and address above the text. An approval must also name that address as `recipient`, and it is refused if the reply would now go to someone else. Anyone who holds your hub login, your agents included, can approve a draft.
 
 A contractor can withdraw a draft until you approve or reject it, and can have at most 100 drafts waiting.
 
