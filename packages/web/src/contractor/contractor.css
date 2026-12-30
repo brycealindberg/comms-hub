@@ -1,0 +1,12 @@
+@import "../index.css";
+
+/* Base UI adds this in a <style> element, which the content security policy of this page blocks. */
+.base-ui-disable-scrollbar {
+  scrollbar-width: none;
+}
+
+@supports not (scrollbar-width: none) {
+  .base-ui-disable-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+}

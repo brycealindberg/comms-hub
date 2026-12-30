@@ -5,6 +5,8 @@ import {
   NOISE_KINDS,
   THREAD_ACTIONS,
   WEBHOOK_EVENT_TYPES,
+  type ContractorChangeKind,
+  type ContractorDraftState,
   type OpenApiDocument,
 } from "@comms-hub/contracts";
 
@@ -35,6 +37,8 @@ function obj(properties: Readonly<Record<string, Schema>>): Schema {
 }
 
 const webhookEvents = list(oneOf(["*", ...WEBHOOK_EVENT_TYPES]));
+
+const CONTRACTOR_DRAFT_STATES = ["pending", "approved", "rejected", "withdrawn"] satisfies ContractorDraftState[];
 
 const confirmations = obj({
   "moneyOk?": bool, "devOk?": bool, "resendOk?": bool, "raceOk?": bool, "overrideReason?": str, "typedYes?": str,
@@ -155,9 +159,31 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
   }),
   ContractorDraft: obj({
     id: str, personId: str, personName: str, threadId: str, threadTitle: str, channel: str, text: str,
-    state: oneOf(["pending", "approved", "rejected"]), sentText: nullable("string"),
+    state: oneOf(CONTRACTOR_DRAFT_STATES), sentText: nullable("string"),
     delivery: orNull(obj({ state: str, error: nullable("string") })),
     reason: nullable("string"), createdAt: epochMs, decidedAt: orNull(epochMs),
+  }),
+  ContractorGrant: obj({
+    threadId: str, visibleFrom: { ...epochMs, description: "Epoch milliseconds. Messages dated at or before it stay hidden." },
+  }),
+  Contractor: obj({
+    id: str, name: str, email: str, enabled: bool, mcpEnabled: bool, createdAt: epochMs, lastSeenAt: orNull(epochMs),
+    grants: list(ref("ContractorGrant")),
+  }),
+  ContractorThreadOption: obj({
+    id: str, title: str, channel: str, clientId: str, clientName: nullable("string"), isGroup: bool, lastMessageAt: epochMs,
+    lastMessagePreview: str, lastMessageSender: str,
+    blocked: {
+      ...orNull(oneOf(["email", "unsupported_channel", "missing"])), description: "Why this conversation cannot be shared.",
+    },
+  }),
+  ContractorChange: obj({
+    id: str, at: epochMs, personId: str, personName: str,
+    kind: oneOf([
+      "person_added", "person_updated", "person_removed", "access_on", "access_off", "mcp_on", "mcp_off", "thread_added",
+      "thread_removed", "thread_date_changed",
+    ] satisfies ContractorChangeKind[]),
+    threadId: nullable("string"), threadTitle: nullable("string"), visibleFrom: orNull(epochMs),
   }),
   SendMessageResponse: obj({ outbox: ref("OutboxRecord"), deduplicated: bool }),
   RewriteMessageRequest: obj({ threadId: str, text: str, "profileId?": str, "instruction?": str }),
@@ -313,6 +339,9 @@ const query = (name: string, schema: Schema, required = false): Schema => ({ nam
 const header = (name: string, description: string): Schema => ({ name, in: "header", description, schema: str });
 const failure = (description: string): Schema => ({ description, content: json(ref("Error")) });
 
+const contractorName: Schema = { type: "string", minLength: 1, maxLength: 80 };
+const contractorConflict = failure("Another contractor already has this email, or contractor access is off.");
+
 interface OperationOptions {
   readonly params?: readonly Schema[];
   readonly body?: Schema;
@@ -421,7 +450,7 @@ const OPERATIONS: readonly Operation[] = [
     obj({
       enabled: { type: "boolean", description: "False when contractor access is not configured." },
       drafts: list(ref("ContractorDraft")),
-    }), { params: [query("state", oneOf(["pending", "approved", "rejected"]))] }],
+    }), { params: [query("state", oneOf(CONTRACTOR_DRAFT_STATES))] }],
   ["post", "/api/contractor-drafts/{draftId}/approve", "approveContractorDraft", "Contractor drafts",
     "Check a contractor's draft against the outbound policy and send it",
     obj({
@@ -441,6 +470,40 @@ const OPERATIONS: readonly Operation[] = [
     "Decline a contractor's draft", obj({ draft: ref("ContractorDraft") }), {
       body: body(obj({ "reason?": { type: "string", description: "Shown to the contractor." } })),
       responses: { 409: failure("Already decided, or contractor access is off.") },
+    }],
+  ["get", "/api/contractors", "listContractors", "Contractors", "List contractors, what they can see and what changed",
+    obj({
+      enabled: { type: "boolean", description: "False when contractor access is not configured." },
+      pageUrl: { ...nullable("string"), description: "Where contractors sign in." },
+      people: list(ref("Contractor")),
+      threads: { ...list(ref("ContractorThreadOption")), description: "Every conversation that is shared with anyone." },
+      changes: { ...list(ref("ContractorChange")), description: "The newest 100 changes, newest first." },
+    })],
+  ["post", "/api/contractors", "createContractor", "Contractors", "Add a contractor, who sees nothing at first",
+    obj({ person: ref("Contractor") }), {
+      description: "Their email must also be allowed in the Cloudflare Access policy of the contractor page.",
+      body: body(obj({ name: contractorName, email: str })), responses: { 409: contractorConflict },
+    }],
+  ["patch", "/api/contractors/{personId}", "updateContractor", "Contractors", "Change a contractor or turn access on or off",
+    obj({ person: ref("Contractor") }), {
+      body: body(obj({ "name?": contractorName, "email?": str, "enabled?": bool, "mcpEnabled?": bool })),
+      responses: { 409: contractorConflict },
+    }],
+  ["delete", "/api/contractors/{personId}", "removeContractor", "Contractors", "Remove a contractor and everything shared with them",
+    ok, { responses: { 409: failure("Contractor access is off.") } }],
+  ["put", "/api/contractors/{personId}/grants", "updateContractorGrants", "Contractors",
+    "Share conversations with a contractor or stop sharing them", obj({ person: ref("Contractor") }), {
+      description: "All or nothing, with at most 500 conversations in a call. Email cannot be shared.",
+      body: body(obj({ "set?": list(ref("ContractorGrant")), "remove?": list(str) })),
+      responses: { 409: failure("Contractor access is off.") },
+    }],
+  ["get", "/api/contractor-threads", "listContractorThreadOptions", "Contractors", "List conversations to share",
+    obj({ threads: list(ref("ContractorThreadOption")), nextCursor: nullable("string") }), {
+      params: [
+        { ...query("q", str), description: "Matches the title, the client name and the people in the conversation." },
+        query("clientId", str), query("channel", str), query("cursor", str),
+        query("limit", { type: "integer", minimum: 1, maximum: 200, default: 50 }),
+      ],
     }],
   ["post", "/api/messages/rewrite", "rewriteMessage", "Messages", "Rewrite a draft without sending",
     ref("RewriteMessageResponse"), { body: body(ref("RewriteMessageRequest")) }],

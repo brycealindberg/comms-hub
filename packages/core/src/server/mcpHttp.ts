@@ -3,6 +3,7 @@ import {
   CommsHubMcpServer,
   SUPPORTED_PROTOCOL_VERSIONS,
   type JsonRpcResponse,
+  type McpJsonRpcServer,
   type McpHubBackend,
 } from "@comms-hub/cli";
 import type { CommsHub } from "../supervisor/hub.ts";
@@ -67,46 +68,45 @@ function rejection(status: number, code: number, message: string): McpHttpReply 
   return { status, body: { jsonrpc: "2.0", id: null, error: { code, message } } };
 }
 
+export function createHubMcpServer(hub: CommsHub): McpJsonRpcServer {
+  return new CommsHubMcpServer(createHubBackend(hub), { serverName: "@comms-hub/core", singleToolPage: true });
+}
+
 /** Stateless Streamable HTTP transport: each POST is answered with JSON, with no session or SSE stream. */
-export function createMcpHttpHandler(hub: CommsHub): (req: McpHttpRequest) => Promise<McpHttpReply> {
-  const server = new CommsHubMcpServer(createHubBackend(hub), {
-    serverName: "@comms-hub/core",
-    singleToolPage: true,
-  });
+export async function answerMcpRequest(
+  server: McpJsonRpcServer, { method, headers, readText }: McpHttpRequest,
+): Promise<McpHttpReply> {
+  if (!isSameOrigin(headers)) return rejection(403, -32600, "Cross-origin MCP requests are not allowed");
+  if (method !== "POST") {
+    return { ...rejection(405, -32600, "Use POST for MCP requests"), allow: "POST" };
+  }
+  if (!/^application\/json\s*(;|$)/i.test(headers["content-type"] ?? "")) {
+    return rejection(415, -32600, "Content-Type must be application/json");
+  }
+  const version = headers["mcp-protocol-version"];
+  if (version !== undefined && !SUPPORTED_PROTOCOL_VERSIONS.has(String(version))) {
+    return rejection(400, -32600, "Unsupported MCP-Protocol-Version");
+  }
 
-  return async ({ method, headers, readText }) => {
-    if (!isSameOrigin(headers)) return rejection(403, -32600, "Cross-origin MCP requests are not allowed");
-    if (method !== "POST") {
-      return { ...rejection(405, -32600, "Use POST for MCP requests"), allow: "POST" };
-    }
-    if (!/^application\/json\s*(;|$)/i.test(headers["content-type"] ?? "")) {
-      return rejection(415, -32600, "Content-Type must be application/json");
-    }
-    const version = headers["mcp-protocol-version"];
-    if (version !== undefined && !SUPPORTED_PROTOCOL_VERSIONS.has(String(version))) {
-      return rejection(400, -32600, "Unsupported MCP-Protocol-Version");
-    }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await readText());
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+    return rejection(400, -32700, "Parse error");
+  }
+  const isBatch = Array.isArray(parsed);
+  const messages: readonly unknown[] = isBatch ? parsed as unknown[] : [parsed];
+  if (messages.length === 0 || messages.length > MAX_BATCH) {
+    return rejection(400, -32600, `Invalid Request: a batch must hold 1 to ${MAX_BATCH} messages`);
+  }
 
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(await readText());
-    } catch (err) {
-      if (!(err instanceof SyntaxError)) throw err;
-      return rejection(400, -32700, "Parse error");
-    }
-    const isBatch = Array.isArray(parsed);
-    const messages: readonly unknown[] = isBatch ? parsed as unknown[] : [parsed];
-    if (messages.length === 0 || messages.length > MAX_BATCH) {
-      return rejection(400, -32600, `Invalid Request: a batch must hold 1 to ${MAX_BATCH} messages`);
-    }
-
-    const responses: JsonRpcResponse[] = [];
-    for (const message of messages) {
-      if (isClientResponse(message)) continue;
-      const response = await server.handleMessage(message);
-      if (response) responses.push(response);
-    }
-    if (responses.length === 0) return { status: 202 };
-    return { status: 200, body: isBatch ? responses : responses[0] };
-  };
+  const responses: JsonRpcResponse[] = [];
+  for (const message of messages) {
+    if (isClientResponse(message)) continue;
+    const response = await server.handleMessage(message);
+    if (response) responses.push(response);
+  }
+  if (responses.length === 0) return { status: 202 };
+  return { status: 200, body: isBatch ? responses : responses[0] };
 }

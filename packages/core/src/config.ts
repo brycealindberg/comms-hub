@@ -57,6 +57,9 @@ export interface ContractorAccessConfig {
   readonly host: string;
   readonly port: number;
   readonly cloudflareAccess: Pick<CloudflareAccessConfig, "teamDomain" | "audience">;
+  /** The https origin where contractors sign in. */
+  readonly publicUrl: string | null;
+  /** Copied into the database on the first start. After that the owner changes access in the hub. */
   readonly people: readonly ContractorPersonConfig[];
 }
 
@@ -361,7 +364,7 @@ function contractorAccess(
   const host = text(input.host) || "127.0.0.1";
   const port = asNonNegativeInt(input.port, 4742, "contractorAccess.port");
   if (input.enabled !== true) {
-    return { enabled: false, host, port, cloudflareAccess: { teamDomain: "", audience: "" }, people: [] };
+    return { enabled: false, host, port, cloudflareAccess: { teamDomain: "", audience: "" }, publicUrl: null, people: [] };
   }
 
   const fail = (message: string): never => {
@@ -376,11 +379,16 @@ function contractorAccess(
   }
   if (port > 65535) fail("port must be <= 65535");
   if (port !== 0 && port === server.port) fail("port must differ from server.port");
-  if (!Array.isArray(input.people)) fail("people must be an array");
+  const publicUrl = input.publicUrl ? URL.parse(text(input.publicUrl)) : null;
+  if (input.publicUrl && (publicUrl?.protocol !== "https:" || publicUrl.href !== `${publicUrl.origin}/`)) {
+    fail("publicUrl must be an https address without a path, like https://contractors.example.com");
+  }
+  const listed = input.people ?? [];
+  if (input.people !== undefined && !Array.isArray(input.people)) fail("people must be an array");
 
   const ids = new Set<string>();
   const emails = new Set<string>();
-  const people = input.people!.map((person, i): ContractorPersonConfig => {
+  const people = listed.map((person, i): ContractorPersonConfig => {
     const at = `people[${i}]`;
     const id = text(person?.id);
     const name = text(person?.name);
@@ -407,7 +415,7 @@ function contractorAccess(
     });
     return { id, name, email, threads };
   });
-  return { enabled: true, host, port, cloudflareAccess: { teamDomain, audience }, people };
+  return { enabled: true, host, port, cloudflareAccess: { teamDomain, audience }, publicUrl: publicUrl?.origin ?? null, people };
 }
 
 function ensureUnsortedClient(clients: readonly ClientConfig[]): ClientConfig[] {

@@ -10,7 +10,7 @@ import {
   SparklesIcon,
   UsersIcon,
 } from "lucide-react";
-import { useCallback, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -47,6 +47,10 @@ export interface ThreadListProps {
   onBack?: () => void;
   backLabel?: string;
   emptyMessage?: string;
+  /** Who a message from the hub's own account is from. */
+  ownName?: string;
+  /** More badges for a row. */
+  renderBadges?: (thread: CommsThread) => ReactNode;
   className?: string;
 }
 
@@ -65,6 +69,8 @@ function ThreadRow({
   active,
   showNoise,
   now,
+  ownName,
+  badges,
   onSelect,
 }: {
   thread: CommsThread;
@@ -72,6 +78,8 @@ function ThreadRow({
   active: boolean;
   showNoise: boolean;
   now: number;
+  ownName: string;
+  badges: ReactNode;
   onSelect: () => void;
 }) {
   const snoozed = thread.snoozedUntil !== null && thread.snoozedUntil > now;
@@ -82,7 +90,7 @@ function ThreadRow({
     [thread.lastMessagePreview, thread.channel],
   );
   const preview = thread.lastMessageFromMe
-    ? `You: ${cleanPreview}`
+    ? `${ownName}: ${cleanPreview}`
     : thread.isGroup && thread.lastMessageSender
       ? `${thread.lastMessageSender}: ${cleanPreview}`
       : cleanPreview;
@@ -144,6 +152,7 @@ function ThreadRow({
                 {thread.unreadCount}
               </Badge>
             )}
+            {badges}
             {vip && <Badge variant="warning">VIP</Badge>}
             {dnc && <Badge variant="danger">DNC</Badge>}
             {thread.contactRole && (
@@ -185,6 +194,8 @@ export function ThreadList({
   onBack,
   backLabel = "Back",
   emptyMessage = "You're all caught up.",
+  ownName = "You",
+  renderBadges,
   className,
 }: ThreadListProps) {
   const [filter, setFilter] = useState("");
@@ -398,6 +409,8 @@ export function ThreadList({
                 active={thread.id === selectedThreadId}
                 showNoise={showNoise}
                 now={now}
+                ownName={ownName}
+                badges={renderBadges?.(thread)}
                 onSelect={() => onSelectThread(thread.id)}
               />
             ))}

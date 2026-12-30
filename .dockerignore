@@ -1,0 +1,11 @@
+.git
+**/node_modules
+**/dist-contractor
+**/.env
+**/.env.*
+comms.config.json
+data
+**/*.sqlite
+**/*.sqlite-wal
+**/*.sqlite-shm
+**/*.db
