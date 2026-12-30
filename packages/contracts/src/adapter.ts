@@ -136,6 +136,17 @@ export type InboundEvent =
       readonly cursor?: string | null;
     }
   | {
+      /** Labels the message gained or lost after it was stored. A message the hub does not have is left alone. */
+      readonly kind: "message.labels";
+      readonly channel: ChannelId;
+      readonly accountId: string;
+      readonly externalThreadId: string;
+      readonly externalMessageId: string;
+      readonly added?: readonly string[];
+      readonly removed?: readonly string[];
+      readonly cursor?: string | null;
+    }
+  | {
       /** The id may also be a reaction's `externalId`; then that reaction goes. */
       readonly kind: "message.deleted";
       readonly channel: ChannelId;
@@ -150,6 +161,13 @@ export type InboundEvent =
       readonly accountId: string;
       readonly externalThreadId: string;
       readonly unreadCount: number;
+      readonly cursor?: string | null;
+    }
+  | {
+      /** The channel cannot say everything that changed before this moment, so a label the hub holds can be out of date. It can come more than once in a sync. */
+      readonly kind: "history.lost";
+      readonly channel: ChannelId;
+      readonly accountId: string;
       readonly cursor?: string | null;
     };
 
@@ -198,6 +216,11 @@ export interface AdapterSendRequest {
   readonly subject?: string | null;
   readonly cc?: readonly string[];
   readonly replyToExternalId?: string | null;
+  /**
+   * The one address the owner approved. When it is set, the adapter must send to that address alone, with no copies, and
+   * return `failed_before_send` when the reply would go anywhere else.
+   */
+  readonly expectedRecipient?: string;
   readonly attachments?: readonly {
     readonly id: string;
     readonly name: string;

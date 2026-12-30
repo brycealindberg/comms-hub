@@ -105,6 +105,30 @@ const THREADS: readonly DemoThread[] = [
     ],
   },
   {
+    id: "demo-email",
+    title: "Print run for the spring catalogue",
+    channel: "gmail",
+    client: NORTHSTAR,
+    unread: 1,
+    messages: [
+      { from: OWNER, ago: 30 * HOUR, text: "Hi Ruth,\n\nCould you send us a price for 2,000 copies, 48 pages?\n\nBest,\nSam" },
+      { from: "Ruth Adler", ago: 90 * MINUTE, text: [
+        "Hi Sam,", "", "2,000 copies come to $3,150, with delivery on the 21st. The paper sample is at https://example.com/samples/48.",
+        "", "Shall I book the press?", "", "-- ", "Ruth Adler", "Adler Print, Mill Lane 4", "",
+        "On Tue, Sam Rivera wrote:", "> Hi Ruth,", ">", "> Could you send us a price for 2,000 copies, 48 pages?", ">", "> Best,", "> Sam",
+      ].join("\n") },
+    ],
+  },
+  {
+    id: "demo-email-start",
+    title: "Welcome to the project",
+    channel: "gmail",
+    client: ALDER,
+    messages: [
+      { from: OWNER, ago: 6 * DAY, text: "Hi Kenji,\n\nHere is the plan for the first two weeks.\n\nBest,\nSam" },
+    ],
+  },
+  {
     id: "demo-new",
     title: "Lena Fischer",
     channel: "imessage",
@@ -166,6 +190,12 @@ export class DemoContractorClient implements ContractorClient {
     }));
   }
 
+  /** Only an email reply goes to one person: whoever wrote the newest email that is not the owner's. */
+  private replyTo(thread: DemoThread): ContractorThreadView["replyTo"] {
+    if (thread.channel !== "gmail") return null;
+    return { name: thread.messages.findLast(({ from }) => from !== OWNER)?.from ?? null };
+  }
+
   private find(threadId: string): DemoThread {
     const thread = THREADS.find(({ id }) => id === threadId);
     if (!thread) throw new ContractorApiError("refused", "This is not shared with you any more.", 404);
@@ -194,6 +224,7 @@ export class DemoContractorClient implements ContractorClient {
         decision: thread.decision ? { action: thread.decision[0], priority: thread.decision[1] } : null,
         unreadCount: this.unread.get(thread.id) ?? 0,
         waitingDraftCount: this.list.filter((d) => d.threadId === thread.id && d.state === "waiting").length,
+        replyTo: this.replyTo(thread),
       };
     }).sort((a, b) => (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0));
     return {
@@ -203,6 +234,7 @@ export class DemoContractorClient implements ContractorClient {
         { channel: "slack", status: "connected" },
         { channel: "upwork", status: "degraded" },
         { channel: "imessage", status: "connected" },
+        { channel: "gmail", status: "connected" },
       ],
     };
   }
@@ -211,7 +243,7 @@ export class DemoContractorClient implements ContractorClient {
     const all = this.messagesOf(this.find(threadId));
     const end = before ? Number(before) : all.length;
     const start = Math.max(0, end - PAGE);
-    return { messages: all.slice(start, end), more: start > 0 ? String(start) : null, visibleFrom: 0 };
+    return { messages: all.slice(start, end), more: start > 0 ? String(start) : null, visibleFrom: 0, revision: "" };
   }
 
   async markRead(threadId: string) {
@@ -225,8 +257,12 @@ export class DemoContractorClient implements ContractorClient {
   async saveDraft(threadId: string, { text, clientRequestId }: SaveContractorDraftRequest) {
     const known = this.saved.get(clientRequestId);
     if (known) return known;
+    const thread = this.find(threadId);
+    if (this.replyTo(thread)?.name === null) {
+      throw new ContractorApiError("refused", "This email conversation has no email that a reply could go to.", 409);
+    }
     const saved: ContractorDraftView = {
-      ...draft(this.find(threadId).id, 0, "waiting", text),
+      ...draft(thread.id, 0, "waiting", text),
       id: `demo-draft-${clientRequestId}`,
     };
     this.saved.set(clientRequestId, saved);

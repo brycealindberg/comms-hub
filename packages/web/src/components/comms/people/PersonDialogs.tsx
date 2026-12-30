@@ -15,7 +15,7 @@ import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui
 import { Input } from "@/components/ui/input";
 
 import { errorText, toDateInput, toVisibleFrom, type StartValue } from "./peopleMeta";
-import { StartDateField } from "./StartDateField";
+import { StartDateField, WholeConversationNotice } from "./StartDateField";
 
 function useBusy() {
   const [busy, setBusy] = useState(false);
@@ -145,6 +145,36 @@ export function RemovePersonDialog({
           <Button variant="destructive" disabled={busy} onClick={() => void run(onRemove)}>
             {busy ? "Removing…" : "Remove person"}
           </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export function ShareWholeDialog({
+  title,
+  personName,
+  onSave,
+  onClose,
+}: {
+  title: string;
+  personName: string;
+  onSave: () => void;
+  onClose: () => void;
+}) {
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Share this email with {personName}?</DialogTitle>
+          <DialogDescription>{title}</DialogDescription>
+        </DialogHeader>
+        <WholeConversationNotice>Email has no start date.</WholeConversationNotice>
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button onClick={onSave}>Share whole conversation</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

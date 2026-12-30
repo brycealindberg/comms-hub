@@ -57,7 +57,7 @@ function toPublic(hub: CommsHub, person: ContractorPersonRecord): ContractorPers
 }
 
 function blockOf(channel: string): ContractorThreadOption["blocked"] {
-  return CONTRACTOR_CHANNELS.includes(channel) ? null : channel === "gmail" ? "email" : "unsupported_channel";
+  return CONTRACTOR_CHANNELS.includes(channel) ? null : "unsupported_channel";
 }
 
 function toOption(thread: CommsThread): ContractorThreadOption {
@@ -139,7 +139,9 @@ export function removeContractor(hub: CommsHub, id: string): { readonly ok: true
   return { ok: true };
 }
 
-export function updateContractorGrants(hub: CommsHub, id: string, body: unknown): ContractorPersonResponse {
+function readGrants(hub: CommsHub, id: string, body: unknown): {
+  readonly grants: readonly ContractorGrant[]; readonly remove: readonly string[]; readonly now: number;
+} {
   requireEnabled(hub);
   const { set = [], remove = [] } = requireObject<UpdateContractorGrantsRequest>(body);
   requirePerson(hub, id);
@@ -159,8 +161,12 @@ export function updateContractorGrants(hub: CommsHub, id: string, body: unknown)
     if (visibleFrom !== "now" && !isTime(visibleFrom)) {
       throw invalid('visibleFrom must be "now" or a time in milliseconds that is not in the future');
     }
-    if (expected !== undefined && expected !== null && !isTime(expected)) {
-      throw invalid("expected must be null or a time in milliseconds that is not in the future");
+    if (thread.channel === "gmail" && visibleFrom !== 0) {
+      throw invalid(`Conversation ${thread.id} is email, which is shared only as a whole, so its visibleFrom must be 0`);
+    }
+    // Only compared with what is stored, and the config file can hold a date in the future.
+    if (expected !== undefined && expected !== null && !Number.isInteger(expected)) {
+      throw invalid("expected must be null or a time in milliseconds");
     }
     if (expected !== undefined && expected !== (stored.get(thread.id) ?? null)) isOutdated = true;
     return { threadId: thread.id, visibleFrom: visibleFrom === "now" ? now : Number(visibleFrom) };
@@ -171,6 +177,26 @@ export function updateContractorGrants(hub: CommsHub, id: string, body: unknown)
   if (isOutdated) {
     throw new HubError(409, "grant_changed", "What this person can see was changed somewhere else. Check the list and try again");
   }
+  return { grants, remove, now };
+}
+
+/** An older version never heard when an email was moved to the trash, so each one is read again before it is shared. */
+async function refreshNewEmail(hub: CommsHub, id: string, grants: readonly ContractorGrant[]): Promise<void> {
+  const mails = grants.flatMap(({ threadId }) => {
+    const thread = hub.store.getThread(threadId);
+    return thread?.channel === "gmail" && hub.store.contractorVisibleFrom(id, threadId) === null ? [thread] : [];
+  });
+  const [failure] = await hub.refreshEmails(mails);
+  if (failure) {
+    console.error("comms-hub: could not read an email conversation again before sharing it:", failure.error);
+    throw new HubError(503, "email_unavailable", "The email could not be read again, so nothing was changed. Try again later");
+  }
+}
+
+export async function updateContractorGrants(hub: CommsHub, id: string, body: unknown): Promise<ContractorPersonResponse> {
+  await refreshNewEmail(hub, id, readGrants(hub, id, body).grants);
+  // Reading email takes time, and what was true before it may have changed.
+  const { grants, remove, now } = readGrants(hub, id, body);
   hub.store.updateContractorGrants(id, grants, remove, now);
   return { person: toPublic(hub, requirePerson(hub, id)) };
 }

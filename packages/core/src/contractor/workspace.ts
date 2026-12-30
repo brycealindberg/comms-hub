@@ -18,7 +18,8 @@ import {
   CONTRACTOR_CHANNELS, type ContractorDraftRecord, type ContractorGrantRecord, type ContractorPersonRecord,
 } from "../store/sqliteStore.ts";
 import { UUID_RE, type CommsHub } from "../supervisor/hub.ts";
-import { fileName, messageBody, safeName, type Names } from "./redact.ts";
+import { mailRecipient } from "./recipient.ts";
+import { fileName, messageBody, messagePreview, safeName, type Names } from "./redact.ts";
 
 export const MAX_CONTRACTOR_DRAFT_CHARS = 8_000;
 export const MAX_WAITING_DRAFTS = 100;
@@ -54,8 +55,6 @@ export interface ContractorFile {
   readonly mime: string;
   readonly name: string;
 }
-
-const oneLine = (text: string) => truncatePreview(text.replace(/\s+/g, " ").trim());
 
 function pageSize(raw: unknown): number {
   return Math.min(MAX_PAGE_SIZE, Math.max(1, Number.parseInt(String(raw), 10) || DEFAULT_PAGE_SIZE));
@@ -99,8 +98,10 @@ export function createContractorWorkspace(hub: CommsHub) {
   const latestMessage = ({ thread, visibleFrom }: AllowedThread) =>
     store.listVisibleMessages(thread, visibleFrom, { limit: 1 }).messages[0];
 
-  const threadTitle = (thread: CommsThread) =>
-    safeName(thread.title, "Unnamed conversation", thread.channel, [thread.externalId], true);
+  const threadTitle = (thread: CommsThread) => {
+    const title = thread.channel === "gmail" ? store.visibleMailTitle(thread) : thread.title;
+    return safeName(title, "Unnamed conversation", thread.channel, [thread.externalId], true);
+  };
   // Upwork repeats the name as the id when it gives none.
   const senderName = (thread: CommsThread, message: CommsMessage) => message.isFromMe ? ownerName
     : safeName(message.sender, "Contact", thread.channel, [thread.channel === "upwork" ? null : message.senderId, thread.externalId]);
@@ -108,8 +109,10 @@ export function createContractorWorkspace(hub: CommsHub) {
   const quoteView = ({ thread, visibleFrom }: AllowedThread, message: CommsMessage, names: Names) => {
     if (message.deleted || !message.replyTo) return null;
     const quoted = message.replyTo.id ? store.getVisibleMessage(thread, visibleFrom, message.replyTo.id) : null;
+    // An email names the one it answers by an id the hub does not look up. Its text quotes that email anyway.
+    if (!quoted && thread.channel === "gmail") return null;
     return quoted && !quoted.deleted
-      ? { id: quoted.id, sender: senderName(thread, quoted), text: oneLine(messageBody(quoted, names).text) }
+      ? { id: quoted.id, sender: senderName(thread, quoted), text: messagePreview(quoted, names) }
       : { id: null, sender: null, text: null };
   };
 
@@ -141,6 +144,11 @@ export function createContractorWorkspace(hub: CommsHub) {
     };
   };
 
+  const replyName = (thread: CommsThread) => {
+    const recipient = mailRecipient(store, thread);
+    return recipient && safeName(recipient.name ?? "", "Contact", thread.channel, [recipient.address]);
+  };
+
   const threadView = (
     person: ContractorPersonRecord, allowed: AllowedThread, grant: ContractorGrantRecord, waitingDraftCount: number,
   ): ContractorThreadView => {
@@ -160,13 +168,14 @@ export function createContractorWorkspace(hub: CommsHub) {
       isGroup: thread.isGroup,
       lastMessageAt: latest?.ts ?? null,
       lastMessagePreview: !latest ? null : latest.deleted ? "Deleted message"
-        : oneLine(messageBody(latest).text) || (latest.attachments.length ? "File" : ""),
+        : messagePreview(latest) || (latest.attachments.length ? "File" : ""),
       lastMessageSender: latest ? senderName(thread, latest) : null,
       lastMessageFromOwner: latest?.isFromMe ?? false,
       needsReply: latest !== undefined && !latest.isFromMe && thread.needsReply,
       decision: isDecisionVisible ? { action: decision.action, priority: decision.priority } : null,
       unreadCount: store.countUnreadForContractor(person.id, grant),
       waitingDraftCount,
+      replyTo: thread.channel === "gmail" ? { name: replyName(thread) } : null,
     };
   };
 
@@ -217,6 +226,7 @@ export function createContractorWorkspace(hub: CommsHub) {
       return {
         messages: messages.map((message) => messageView(allowed, message, names)), more: more ? messages[0]!.id : null,
         visibleFrom: allowed.visibleFrom,
+        revision: store.visibleRevision(allowed.thread, allowed.visibleFrom),
       };
     },
 
@@ -239,6 +249,11 @@ export function createContractorWorkspace(hub: CommsHub) {
       }
       const allowed = requireThread(person, threadId);
       const { thread, visibleFrom } = allowed;
+      // A repeat of a request that was saved gets the same draft back, also when there is no one to answer any more.
+      if (thread.channel === "gmail" && !store.hasContractorDraft(person.id, clientRequestId) && !mailRecipient(store, thread)) {
+        throw new Refusal(409, "no_recipient",
+          "This email conversation has no email from one other person that a reply could go to");
+      }
       const saved = store.addContractorDraft({
         personId: person.id,
         personName: person.name,

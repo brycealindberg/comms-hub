@@ -154,7 +154,7 @@ test("a change to a person or their list applies on the next request, on both li
   await client.updateContractorGrants(sam.id, { remove: [ana] });
   assert.deepEqual(await now(), [200, 404, 401]);
   await client.updateContractorGrants(sam.id, { set: [{ threadId: ana, visibleFrom: NOW }] });
-  assert.deepEqual((await get(messages)).body, { messages: [], more: null, visibleFrom: NOW });
+  assert.deepEqual((await get(messages)).body, { messages: [], more: null, visibleFrom: NOW, revision: "" });
 
   await client.updateContractor(sam.id, { enabled: false });
   assert.deepEqual(await now(), [401, 401, 401]);
@@ -262,6 +262,13 @@ test("a start of now is the hub's own time, and a change made on an outdated lis
     set: [{ threadId: ben, visibleFrom: 5, expected: null }, { threadId: ana, visibleFrom: 0, expected: 5 }],
   }), refusedWith(409, "grant_changed"));
   assert.deepEqual(await stored(), []);
+
+  // The config file can hold a start in the future, and it must be possible to change that one too.
+  hub.store.updateContractorGrants(id, [{ threadId: ben, visibleFrom: NOW + 1000 }], [], NOW);
+  await assert.rejects(client.updateContractorGrants(id, { set: [{ threadId: ben, visibleFrom: 5, expected: NOW + 999 }] }),
+    refusedWith(409, "grant_changed"));
+  await client.updateContractorGrants(id, { set: [{ threadId: ben, visibleFrom: 5, expected: NOW + 1000 }] });
+  assert.deepEqual(await stored(), [{ threadId: ben, visibleFrom: 5 }]);
 });
 
 test("the history says who, what and when, with the names of that time", async (t) => {
@@ -306,17 +313,18 @@ test("the owner sees each shared conversation once, and why one no longer works"
   const ana = receive(hub, "ana", { text: "Hello" }, { title: "Ana Lopez" }).threadId;
   const mail = receive(hub, "mail", { text: "Hello" }, { channel: "gmail" }).threadId;
   const gone = receive(hub, "gone", { text: "Hello" }, { title: "Old chat" }).threadId;
+  const feed = receive(hub, "feed", { text: "Hello" }, { channel: "instagram" }).threadId;
   receive(hub, "private", { text: "Hello" });
-  share(person("sam", [ana, mail, gone]), person("kim", [ana]));
+  share(person("sam", [ana, mail, gone, feed]), person("kim", [ana]));
   database(hub).prepare("DELETE FROM threads WHERE id = ?").run(gone);
   await get("/api/me");
 
   const { enabled, pageUrl, people, threads } = await client.listContractors();
   assert.deepEqual([enabled, pageUrl], [true, PUBLIC_URL]);
-  assert.deepEqual(people.map(({ id, lastSeenAt, grants }) => [id, lastSeenAt, grants.length]), [["kim", null, 1], ["sam", NOW, 3]]);
+  assert.deepEqual(people.map(({ id, lastSeenAt, grants }) => [id, lastSeenAt, grants.length]), [["kim", null, 1], ["sam", NOW, 4]]);
   assert.deepEqual(new Set(threads.map(({ title, clientName, blocked }) => [title, clientName, blocked].join())),
-    new Set(["Ana Lopez,Acme,", "Talk with mail,Unsorted,email", "Old chat,,missing"]));
-  assert.equal(threads.length, 3);
+    new Set(["Ana Lopez,Acme,", "Talk with mail,Unsorted,", "Talk with feed,Unsorted,unsupported_channel", "Old chat,,missing"]));
+  assert.equal(threads.length, 4);
 });
 
 test("the owner finds conversations to share by title, client, person and channel, page by page", async (t) => {
@@ -340,7 +348,7 @@ test("the owner finds conversations to share by title, client, person and channe
     [{ channel: "slack" }, [two]], [{ channel: "gmail" }, [four]],
   ] as const) assert.deepEqual(await find(query), expected, JSON.stringify(query));
   const [email] = (await client.listContractorThreadOptions({ q: "Invoices" })).threads;
-  assert.equal(email!.blocked, "email");
+  assert.equal(email!.blocked, null);
 
   const seen: string[] = [];
   let cursor: string | undefined;

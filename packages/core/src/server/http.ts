@@ -745,7 +745,7 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
       }
       requireJson(req);
       const body = await readJsonBody<unknown>(req, maxJsonBytes);
-      sendJson(res, 200, contractor[2] ? updateContractorGrants(hub, id, body) : updateContractor(hub, id, body));
+      sendJson(res, 200, contractor[2] ? await updateContractorGrants(hub, id, body) : updateContractor(hub, id, body));
       return;
     }
 

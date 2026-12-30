@@ -2,6 +2,7 @@ import {
   CommsHubApiError,
   formatMessagePreview,
   type ContractorChange,
+  type ContractorGrant,
   type ContractorGrantChange,
   type ContractorThreadBlock,
   type ContractorThreadOption,
@@ -87,13 +88,28 @@ export const formatMoment = (time: number): string => `${formatDay(time)}, ${for
 
 export function blockReason(block: ContractorThreadBlock): string {
   switch (block) {
-    case "email":
-      return "Email can't be shared";
     case "unsupported_channel":
       return "This channel can't be shared";
     case "missing":
       return "No longer available";
   }
+}
+
+/** An email quotes older ones in its text, where a start date cannot hide them. */
+export const isSharedWhole = (option: Pick<ContractorThreadOption, "channel">): boolean => option.channel === "gmail";
+
+export const grantFor = (
+  option: ContractorThreadOption, visibleFrom: ContractorGrantChange["visibleFrom"],
+): ContractorGrantChange => ({
+  threadId: option.id, visibleFrom: isSharedWhole(option) ? 0 : visibleFrom,
+});
+
+export function grantNote(option: ContractorThreadOption, { visibleFrom }: ContractorGrant): string {
+  if (option.blocked) return `${blockReason(option.blocked)}, so they don't see it`;
+  if (isSharedWhole(option)) {
+    return visibleFrom === 0 ? "Whole conversation" : "Email can't have a start date, so they don't see it";
+  }
+  return visibleFrom === 0 ? "Sees all messages" : `Sees messages from ${formatStart(visibleFrom)}`;
 }
 
 export function previewLine(option: ContractorThreadOption): string {

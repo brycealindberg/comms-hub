@@ -74,6 +74,8 @@ export async function setup(t: TestContext, opts: {
   readonly config?: CommsHubConfigInput;
   readonly onSend?: (req: AdapterSendRequest) => Promise<AdapterSendResult> | AdapterSendResult;
   readonly withoutAdapter?: boolean;
+  /** What the channel holds of a conversation when the hub reads it again. Without it, the same as the hub. */
+  readonly onHistory?: (externalId: string) => Promise<readonly CommsMessage[]> | readonly CommsMessage[];
 } = {}) {
   const clock = { now: NOW };
   const channels = ["whatsapp", "gmail"];
@@ -89,13 +91,14 @@ export async function setup(t: TestContext, opts: {
     enabled: true, port: 0, cloudflareAccess: { teamDomain: TEAM, audience: AUDIENCE }, publicUrl: PUBLIC_URL,
   });
   const { store } = hub;
-  /** Leaves each person with exactly these conversations. Like the config, it takes any id. */
+  /** Leaves each person with exactly these conversations. Like the config, it takes any id. Email counts as read from Gmail. */
   const share = (...people: readonly ContractorPersonConfig[]) => {
     for (const { threads, ...added } of people) {
       if (!store.getContractorPerson(added.id)) store.addContractorPerson(added, clock.now);
       const earlier = store.listContractorGrants(added.id).map(({ threadId }) => threadId);
       store.updateContractorGrants(added.id, threads.map(({ id, visibleFrom }) => ({ threadId: id, visibleFrom: Date.parse(visibleFrom) })),
         earlier.filter((threadId) => threads.every(({ id }) => id !== threadId)), clock.now);
+      for (const { id } of threads) store.setMailCurrent(id);
     }
   };
   const sent: AdapterSendRequest[] = [];
@@ -107,10 +110,15 @@ export async function setup(t: TestContext, opts: {
         lastError: null, queueDepth: 0, capabilities: CAPS, details: { accountId: "default" },
       }),
       async *syncSince() {},
-      fetchThreadHistory: async (externalId) => ({
-        schema: MSGSCHEMA_VERSION, channel, thread: { externalId, title: externalId, isGroup: false }, messages: [],
-        count: 0, complete: true, truncated: false, more: null,
-      }),
+      fetchThreadHistory: async (externalId) => {
+        const held = store.getThreadByExternal(channel, "default", externalId);
+        const messages = opts.onHistory ? await opts.onHistory(externalId)
+          : held ? store.getThreadMessages(held.id, { limit: 100 })!.messages.filter(({ deleted }) => !deleted) : [];
+        return {
+          schema: MSGSCHEMA_VERSION, channel, thread: { externalId, title: externalId, isGroup: false }, messages,
+          count: messages.length, complete: true, truncated: false, more: null,
+        };
+      },
       downloadAttachment: async (file) => ({
         bytes: Buffer.from(`bytes of ${file.name}`), mime: file.mime ?? "application/octet-stream", name: file.name ?? "file",
       }),
@@ -205,6 +213,18 @@ export function receive(hub: CommsHub, room: string, message: MessageInput, over
   const threadId = hub.ingestInboundEvent(event).thread!.id;
   const row = database(hub).prepare("SELECT id FROM messages WHERE thread_id = ? AND external_id = ?").get(threadId, externalId);
   return { threadId, messageId: String(row!.id) };
+}
+
+/** Stores one email the way the Gmail adapter does. `answers` is who a plain reply to it goes to. */
+export function receiveMail(hub: CommsHub, message: MessageInput & {
+  readonly labelIds?: readonly string[];
+  readonly answers?: readonly { readonly name: string | null; readonly email: string }[] | null;
+}, room = "mail", over: { readonly title?: string; readonly isGroup?: boolean; readonly handles?: readonly string[] } = {}) {
+  const { labelIds = ["INBOX"], answers = [{ name: "Ana Lopez", email: "ana@example.test" }], ...rest } = message;
+  return receive(hub, room, {
+    subject: "Launch plan", senderId: "ana@example.test", ...rest,
+    extra: { labelIds, ...(answers && { replyTo: answers }), ...rest.extra },
+  }, { channel: "gmail", title: "Launch plan", ...over });
 }
 
 export function database(hub: CommsHub): DatabaseSync {

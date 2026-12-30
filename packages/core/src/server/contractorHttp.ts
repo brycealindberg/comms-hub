@@ -127,12 +127,15 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
   };
 
   for (const person of store.listContractorPeople()) {
-    for (const { threadId } of store.listContractorGrants(person.id)) {
+    for (const { threadId, visibleFrom } of store.listContractorGrants(person.id)) {
       const thread = store.getThread(threadId);
-      if (thread?.id === threadId && CONTRACTOR_CHANNELS.includes(thread.channel)) continue;
+      const isDatedEmail = thread?.channel === "gmail" && visibleFrom !== 0;
+      if (thread?.id === threadId && CONTRACTOR_CHANNELS.includes(thread.channel) && !isDatedEmail) continue;
       console.warn(`comms-hub: contractorAccess: ${person.id} cannot see thread ${threadId}, because ${
         !thread ? "it is not in this hub"
-          : thread.id !== threadId ? `it was merged into ${thread.id}` : `${thread.channel} is not supported`}`);
+          : thread.id !== threadId ? `it was merged into ${thread.id}`
+          : isDatedEmail ? "email is shared only as a whole. Share it again in the app"
+          : `${thread.channel} is not supported`}`);
     }
   }
 

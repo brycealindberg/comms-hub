@@ -18,7 +18,8 @@ function tool(
 }
 
 const TOOLS: readonly McpToolDefinition[] = [
-  tool("comms_list_threads", "List the conversations you can see, with the newest message, unread count and waiting drafts."),
+  tool("comms_list_threads", "List the conversations you can see, with the newest message, unread count and waiting drafts. " +
+    "In email, replyTo names the one person a reply goes to."),
   tool("comms_read_thread", "Read the messages of one conversation, oldest first.", {
     threadId: text("Id from comms_list_threads or comms_search."),
     limit,
@@ -27,7 +28,8 @@ const TOOLS: readonly McpToolDefinition[] = [
   tool("comms_search", "Find messages that hold every word.", {
     query: text("The words to look for."), channel: text("Only this channel, such as slack."), limit,
   }, ["query"]),
-  tool("comms_save_draft", "Save a reply for the owner to approve. This does not send it.", {
+  tool("comms_save_draft", "Save a reply for the owner to approve. This does not send it. An email reply goes only " +
+    "to the person in replyTo, never to everyone in the conversation.", {
     threadId: text("The conversation to answer."),
     text: { type: "string", maxLength: MAX_CONTRACTOR_DRAFT_CHARS, description: "The full reply." },
     clientRequestId: text("A new UUID for each draft. Use the same one to repeat a call that failed."),

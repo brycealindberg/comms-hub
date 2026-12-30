@@ -147,16 +147,20 @@ export function toSearchHit(hit: ContractorSearchHit, query: string): SearchHit 
   };
 }
 
+const fitTogether = (a: ContractorMessagesResponse, b: ContractorMessagesResponse) =>
+  a.visibleFrom === b.visibleFrom && a.revision === b.revision;
+
 /**
  * Puts the newest page after the earlier messages that were already loaded. A page without more before it is everything
- * this person can see. After a change of their start date the earlier messages can be hidden now, so they are dropped.
+ * this person can see. After a change of their start date, or when a message was taken away, the earlier ones can be hidden
+ * now, so they are dropped.
  */
 export function mergeLatest(
   current: ContractorMessagesResponse | undefined,
   page: ContractorMessagesResponse,
 ): ContractorMessagesResponse {
   const first = page.messages[0];
-  if (!current || !first || page.more === null || current.visibleFrom !== page.visibleFrom) return page;
+  if (!current || !first || page.more === null || !fitTogether(current, page)) return page;
   const inPage = new Set(page.messages.map(({ id }) => id));
   // Without a shared message there is a gap, and joining the two would hide the messages in between.
   if (!current.messages.some(({ id }) => inPage.has(id))) return page;
@@ -172,7 +176,7 @@ export function mergeEarlier(
   page: ContractorMessagesResponse,
   before: string,
 ): ContractorMessagesResponse {
-  if (current.more !== before || current.visibleFrom !== page.visibleFrom) return current;
+  if (current.more !== before || !fitTogether(current, page)) return current;
   const known = new Set(current.messages.map(({ id }) => id));
   return { ...page, messages: [...page.messages.filter(({ id }) => !known.has(id)), ...current.messages] };
 }

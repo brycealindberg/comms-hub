@@ -11,10 +11,11 @@ const message = (n: number, more: Partial<ContractorMessageView> = {}): Contract
   id: `m${n}`, threadId: "t", sender: "Ada", fromOwner: false, sentAt: n, text: `text ${n}`, formatted: null,
   deleted: false, edited: false, quote: null, attachments: [], reactions: [], ...more,
 });
-const page = (from: number, to: number, more: string | null, visibleFrom = 0) => ({
+const page = (from: number, to: number, more: string | null, visibleFrom = 0, revision = "r1") => ({
   messages: Array.from({ length: to - from + 1 }, (_, i) => message(from + i)),
   more,
   visibleFrom,
+  revision,
 });
 const ids = (result: { messages: readonly { id: string }[] }) => result.messages.map(({ id }) => id).join(" ");
 
@@ -26,7 +27,7 @@ test("a poll keeps the earlier messages that were loaded and their place", () =>
 });
 
 test("a poll drops a message that is gone from the newest page", () => {
-  const newest = { messages: [message(4), message(6)], more: "4", visibleFrom: 0 };
+  const newest = { ...page(4, 6, "4"), messages: [message(4), message(6)] };
   assert.equal(ids(mergeLatest(page(3, 6, "3"), newest)), "m3 m4 m6");
 });
 
@@ -44,6 +45,16 @@ test("messages that a new start date hides do not stay, whichever answer comes f
   assert.equal(mergeEarlier(next, page(1, 3, null), "4"), next, "an older page from before the change");
   const waiting = page(4, 6, "4");
   assert.equal(mergeEarlier(waiting, page(3, 3, null, 2), "4"), waiting, "an older page from after it");
+});
+
+test("earlier messages do not stay when one was taken away, whichever answer comes first", () => {
+  const loaded = mergeEarlier(page(4, 6, "4"), page(1, 3, null), "4");
+  const next = mergeLatest(loaded, page(4, 6, "4", 0, "r2"));
+  assert.deepEqual([ids(next), next.more], ["m4 m5 m6", "4"]);
+  assert.equal(mergeEarlier(next, page(1, 3, null), "4"), next, "an older page from before it was taken away");
+  const waiting = page(4, 6, "4");
+  assert.equal(mergeEarlier(waiting, page(1, 3, null, 0, "r2"), "4"), waiting, "an older page from after it");
+  assert.equal(ids(mergeEarlier(next, page(1, 3, null, 0, "r2"), "4")), "m1 m2 m3 m4 m5 m6");
 });
 
 test("an older page is dropped when the messages it belongs in front of were replaced", () => {
