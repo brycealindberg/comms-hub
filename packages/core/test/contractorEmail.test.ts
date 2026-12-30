@@ -417,6 +417,12 @@ test("a hub that only gets pushes reads shared email at the start, and tries aga
   assert.equal(await listed(), 1);
 });
 
+async function failedPush(hub: CommsHub) {
+  const { adapters } = hub as unknown as { adapters: Map<string, Writable<ChannelAdapter>> };
+  adapters.get("gmail")!.handleWebhook = async () => { throw new Error("Gmail stopped halfway"); };
+  await assert.rejects(hub.handleWebhook({ channel: "gmail", headers: {}, body: {} }), /stopped halfway/);
+}
+
 test("a push that fails hides shared email until it is read again, because it can have found a gap", async (t) => {
   let isDown = false;
   const { hub, get, threadId } = await withMail(t, {
@@ -425,33 +431,36 @@ test("a push that fails hides shared email until it is read again, because it ca
       return stored(hub, threadId).map((message) => relabeled(message, "SPAM"));
     },
   });
-  const { adapters } = hub as unknown as { adapters: Map<string, Writable<ChannelAdapter>> };
-  adapters.get("gmail")!.handleWebhook = async () => { throw new Error("Gmail stopped halfway"); };
   t.mock.method(console, "error", () => {});
-  const push = () => assert.rejects(hub.handleWebhook({ channel: "gmail", headers: {}, body: {} }), /stopped halfway/);
   isDown = true;
-  await push();
+  await failedPush(hub);
   assert.deepEqual((await get("/api/threads")).body.threads, []);
   isDown = false;
-  await push();
+  await failedPush(hub);
   assert.deepEqual((await get(`/api/threads/${threadId}/messages`)).body.messages, []);
 });
 
-test("an answer from before Gmail lost its history does not count", async (t) => {
-  let reads = 0;
-  const { hub, client, share, get } = await setup(t, {
-    onHistory: () => {
-      reads += 1;
-      const answer = stored(hub, threadId).map((message) => reads === 1 ? message : relabeled(message, "SPAM"));
-      if (reads === 1) hub.ingestInboundEvent({ kind: "history.lost", channel: "gmail", accountId: "default" });
-      return answer;
-    },
+const gaps: Readonly<Record<string, (hub: CommsHub) => unknown>> = {
+  "Gmail lost its history": (hub) => hub.ingestInboundEvent({ kind: "history.lost", channel: "gmail", accountId: "default" }),
+  "a push failed": failedPush,
+};
+for (const [gap, happen] of Object.entries(gaps)) {
+  test(`an answer from before ${gap} does not count`, async (t) => {
+    let reads = 0;
+    const { hub, client, share, get } = await setup(t, {
+      onHistory: async () => {
+        reads += 1;
+        const answer = stored(hub, threadId).map((message) => reads === 1 ? message : relabeled(message, "SPAM"));
+        if (reads === 1) await happen(hub);
+        return answer;
+      },
+    });
+    const { threadId } = receiveMail(hub, { externalId: "m1", text: "Hello" });
+    share(person("sam", []));
+    await client.updateContractorGrants("sam", { set: [{ threadId, visibleFrom: 0 }] });
+    assert.deepEqual([reads, (await get(`/api/threads/${threadId}/messages`)).body.messages], [2, []]);
   });
-  const { threadId } = receiveMail(hub, { externalId: "m1", text: "Hello" });
-  share(person("sam", []));
-  await client.updateContractorGrants("sam", { set: [{ threadId, visibleFrom: 0 }] });
-  assert.deepEqual([reads, (await get(`/api/threads/${threadId}/messages`)).body.messages], [2, []]);
-});
+}
 
 test("the page can tell that a message it loaded earlier was taken away", async (t) => {
   const { hub, get, threadId } = await withMail(t);
