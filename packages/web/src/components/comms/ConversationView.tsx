@@ -22,7 +22,12 @@ export interface ConversationViewProps
     Omit<ThreadActionsBarProps, "thread">,
     Pick<
       MessageRowProps,
-      "onReply" | "onToggleReaction" | "onEditMessage" | "onDeleteMessage" | "attachmentUrl"
+      | "onReply"
+      | "onToggleReaction"
+      | "onEditMessage"
+      | "onDeleteMessage"
+      | "attachmentUrl"
+      | "hasEditHistory"
     > {
   thread: CommsThread | null;
   messages: readonly CommsMessage[];
@@ -33,6 +38,8 @@ export interface ConversationViewProps
   error?: Error | null;
   onLoadMore?: () => Promise<void> | void;
   onDecisionFeedback?: (req: DecisionFeedbackRequest) => Promise<unknown>;
+  /** Shown after the newest message. Keep it stable, because a new value scrolls a reader who is at the end. */
+  afterMessages?: ReactNode;
   composerSlot?: ReactNode;
   highlightMessageId?: string | null;
   className?: string;
@@ -78,6 +85,7 @@ function Timeline({
   error,
   onLoadMore,
   onDecisionFeedback,
+  afterMessages,
   composerSlot,
   highlightMessageId,
   className,
@@ -86,6 +94,7 @@ function Timeline({
   onEditMessage,
   onDeleteMessage,
   attachmentUrl,
+  hasEditHistory,
   ...actions
 }: ConversationViewProps & { thread: CommsThread }) {
   const pane = useRef<HTMLDivElement>(null);
@@ -131,7 +140,7 @@ function Timeline({
       el.scrollTop += el.scrollHeight - old.height;
     else if (pinned.current) el.scrollTop = el.scrollHeight;
     previous.current = { first, height: el.scrollHeight };
-  }, [first, last, messages, pendingOutbox, loading]);
+  }, [first, last, messages, pendingOutbox, afterMessages, loading]);
   useLayoutEffect(() => {
     if (available && highlightMessageId) jump(highlightMessageId);
   }, [available, highlightMessageId]);
@@ -271,11 +280,13 @@ function Timeline({
                   onEditMessage={onEditMessage}
                   onDeleteMessage={onDeleteMessage}
                   onJumpToMessage={jump}
+                  hasEditHistory={hasEditHistory}
                   highlighted={flash === message.id}
                 />
               </div>
             );
           })}
+          {afterMessages}
         </div>
         {away && (
           <Button

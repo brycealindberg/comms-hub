@@ -41,6 +41,8 @@ export interface ClientsViewProps {
   onSyncNow?: () => Promise<void> | void;
   syncing?: boolean;
   onSelectClient: (clientId: string) => void;
+  /** Who a message from the hub's own account is from. */
+  ownName?: string;
   className?: string;
 }
 
@@ -77,11 +79,13 @@ function ClientCard({
   entry,
   healthMap,
   now,
+  ownName,
   onSelect,
 }: {
   entry: ClientEntry;
   healthMap: ReadonlyMap<string, AdapterHealth>;
   now: number;
+  ownName: string;
   onSelect: () => void;
 }) {
   const latest = entry.latestThread;
@@ -89,12 +93,12 @@ function ClientCard({
     if (!latest) return null;
     const clean = formatMessagePreview(latest.lastMessagePreview, latest.channel, { maxLength: 140 });
     if (!clean) return null;
-    if (latest.lastMessageFromMe) return `You: ${clean}`;
+    if (latest.lastMessageFromMe) return `${ownName}: ${clean}`;
     if (latest.lastMessageSender && latest.lastMessageSender !== latest.title) {
       return `${latest.lastMessageSender}: ${clean}`;
     }
     return clean;
-  }, [latest]);
+  }, [latest, ownName]);
 
   const threadLabel =
     entry.threads.length === 0
@@ -186,6 +190,7 @@ export function ClientsView({
   onSyncNow,
   syncing = false,
   onSelectClient,
+  ownName = "You",
   className,
 }: ClientsViewProps) {
   const [query, setQuery] = useState("");
@@ -421,6 +426,7 @@ export function ClientsView({
                             entry={entry}
                             healthMap={healthMap}
                             now={now}
+                            ownName={ownName}
                             onSelect={() => onSelectClient(entry.id)}
                           />
                         ))}
@@ -439,6 +445,7 @@ export function ClientsView({
                           entry={unsortedEntry}
                           healthMap={healthMap}
                           now={now}
+                          ownName={ownName}
                           onSelect={() => onSelectClient(unsortedEntry.id)}
                         />
                       </div>

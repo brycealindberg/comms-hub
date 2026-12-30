@@ -35,16 +35,20 @@ export type SidebarConnectionState =
   | "offline";
 
 export interface CommsSidebarProps {
-  activeView: NavView;
-  onSelectView: (view: NavView) => void;
-  clientCount: number;
-  needsYouCount: number;
+  activeView?: NavView;
+  onSelectView?: (view: NavView) => void;
+  clientCount?: number;
+  needsYouCount?: number;
   /** Contractor drafts waiting for approval, or null to leave the view out. */
   draftCount?: number | null;
   /** Leaves "People & access" out unless the hub has contractor access. */
   showPeople?: boolean;
-  totalUnread: number;
-  noiseCount: number;
+  totalUnread?: number;
+  noiseCount?: number;
+  /** `NavItem`s to show instead of the owner's views. */
+  nav?: ReactNode;
+  /** A row below the channel status. */
+  footer?: ReactNode;
   channels: readonly AdapterHealth[];
   connectionState: SidebarConnectionState;
   theme: "light" | "dark";
@@ -92,7 +96,7 @@ const CONNECTION_PILL: Record<
   },
 };
 
-function NavItem({
+export function NavItem({
   icon,
   label,
   count,
@@ -136,13 +140,15 @@ function NavItem({
 
 export function CommsSidebar({
   activeView,
-  onSelectView,
-  clientCount,
-  needsYouCount,
+  onSelectView = () => {},
+  clientCount = 0,
+  needsYouCount = 0,
   draftCount = null,
   showPeople = false,
-  totalUnread,
-  noiseCount,
+  totalUnread = 0,
+  noiseCount = 0,
+  nav,
+  footer,
   channels,
   connectionState,
   theme,
@@ -229,66 +235,70 @@ export function CommsSidebar({
 
       <ScrollArea className="min-h-0 flex-1">
         <nav className="flex flex-col gap-0.5 px-2 pb-3" aria-label="Views">
-          <NavItem
-            icon={<ZapIcon />}
-            label="Needs You"
-            count={needsYouCount}
-            emphasis
-            active={isView("needs-you")}
-            onClick={() => onSelectView("needs-you")}
-          />
-          {draftCount !== null && (
-            <NavItem
-              icon={<PencilLineIcon />}
-              label="Drafts to approve"
-              count={draftCount}
-              emphasis
-              active={isView("drafts")}
-              onClick={() => onSelectView("drafts")}
-            />
+          {nav ?? (
+            <>
+              <NavItem
+                icon={<ZapIcon />}
+                label="Needs You"
+                count={needsYouCount}
+                emphasis
+                active={isView("needs-you")}
+                onClick={() => onSelectView("needs-you")}
+              />
+              {draftCount !== null && (
+                <NavItem
+                  icon={<PencilLineIcon />}
+                  label="Drafts to approve"
+                  count={draftCount}
+                  emphasis
+                  active={isView("drafts")}
+                  onClick={() => onSelectView("drafts")}
+                />
+              )}
+              {showPeople && (
+                <NavItem
+                  icon={<UsersIcon />}
+                  label="People & access"
+                  active={isView("people")}
+                  onClick={() => onSelectView("people")}
+                />
+              )}
+              <NavItem
+                icon={<InboxIcon />}
+                label="All Inbox"
+                count={totalUnread}
+                active={isView("all")}
+                onClick={() => onSelectView("all")}
+              />
+              <NavItem
+                icon={<BriefcaseIcon />}
+                label="Clients"
+                count={clientCount}
+                active={isView("clients")}
+                onClick={() => onSelectView("clients")}
+              />
+              <NavItem
+                icon={<BellOffIcon />}
+                label="Noise & Alerts"
+                count={noiseCount}
+                active={isView("noise")}
+                onClick={() => onSelectView("noise")}
+              />
+              <NavItem
+                icon={<NewspaperIcon />}
+                label="Digest"
+                active={isView("digest")}
+                onClick={() => onSelectView("digest")}
+              />
+              <NavItem
+                icon={<RadioTowerIcon />}
+                label="Channels & Bridges"
+                countLabel={channels.length > 0 ? `${connected}/${channels.length}` : undefined}
+                active={isView("channels")}
+                onClick={() => onSelectView("channels")}
+              />
+            </>
           )}
-          {showPeople && (
-            <NavItem
-              icon={<UsersIcon />}
-              label="People & access"
-              active={isView("people")}
-              onClick={() => onSelectView("people")}
-            />
-          )}
-          <NavItem
-            icon={<InboxIcon />}
-            label="All Inbox"
-            count={totalUnread}
-            active={isView("all")}
-            onClick={() => onSelectView("all")}
-          />
-          <NavItem
-            icon={<BriefcaseIcon />}
-            label="Clients"
-            count={clientCount}
-            active={isView("clients")}
-            onClick={() => onSelectView("clients")}
-          />
-          <NavItem
-            icon={<BellOffIcon />}
-            label="Noise & Alerts"
-            count={noiseCount}
-            active={isView("noise")}
-            onClick={() => onSelectView("noise")}
-          />
-          <NavItem
-            icon={<NewspaperIcon />}
-            label="Digest"
-            active={isView("digest")}
-            onClick={() => onSelectView("digest")}
-          />
-          <NavItem
-            icon={<RadioTowerIcon />}
-            label="Channels & Bridges"
-            countLabel={channels.length > 0 ? `${connected}/${channels.length}` : undefined}
-            active={isView("channels")}
-            onClick={() => onSelectView("channels")}
-          />
         </nav>
       </ScrollArea>
 
@@ -331,6 +341,7 @@ export function CommsSidebar({
           {theme === "dark" ? <SunIcon /> : <MoonIcon />}
         </Button>
       </div>
+      {footer}
     </aside>
   );
 }

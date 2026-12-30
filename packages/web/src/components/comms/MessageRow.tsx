@@ -29,13 +29,15 @@ export interface MessageRowProps {
   capabilities?: AdapterCapabilities;
   allowSends?: boolean;
   attachmentUrl: (attachmentId: string) => string;
-  onReply: (message: CommsMessage) => void;
+  onReply?: (message: CommsMessage) => void;
   onToggleReaction?: (messageId: string, emoji: string, remove?: boolean) => Promise<void> | void;
   onEditMessage?: (messageId: string, newText: string) => Promise<void> | void;
   onDeleteMessage?: (messageId: string) => Promise<void> | void;
   onJumpToMessage?: (messageId: string) => void;
   highlighted?: boolean;
   mentionNames?: Readonly<Record<string, string>>;
+  /** False when an edit is known but its earlier text is not. */
+  hasEditHistory?: boolean;
 }
 function stringList(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
@@ -48,6 +50,14 @@ export function fileSize(bytes?: number | null) {
   if (bytes == null) return "";
   if (bytes < 1024) return bytes + " B";
   return bytes < 1048576 ? (bytes / 1024).toFixed(1) + " KB" : (bytes / 1048576).toFixed(1) + " MB";
+}
+function Transcript({ text }: { text: string }) {
+  return (
+    <div className="rounded-lg bg-muted p-2 text-sm">
+      <strong>Transcript</strong>
+      <p className="whitespace-pre-wrap">{text}</p>
+    </div>
+  );
 }
 function Attachment({ att, url }: { att: CommsAttachment; url: string }) {
   const [seconds, setSeconds] = useState(0);
@@ -109,10 +119,7 @@ function Attachment({ att, url }: { att: CommsAttachment; url: string }) {
           </Badge>
         )}
         {att.transcript ? (
-          <div className="rounded-lg bg-muted p-2 text-sm">
-            <strong>Transcript</strong>
-            <p className="whitespace-pre-wrap">{att.transcript}</p>
-          </div>
+          <Transcript text={att.transcript} />
         ) : att.transcriptStatus === "pending" ? (
           "Transcribing…"
         ) : att.transcriptStatus === "unavailable" ? (
@@ -120,7 +127,7 @@ function Attachment({ att, url }: { att: CommsAttachment; url: string }) {
         ) : null}
       </div>
     );
-  return (
+  const file = (
     <div className="flex min-w-0 items-center gap-2 rounded-lg border border-border p-2">
       <Paperclip className="size-4 shrink-0" />
       <span className="min-w-0 flex-1 truncate" title={name}>
@@ -130,6 +137,13 @@ function Attachment({ att, url }: { att: CommsAttachment; url: string }) {
         {fileSize(att.size)}
       </span>
       {download}
+    </div>
+  );
+  if (!att.transcript) return file;
+  return (
+    <div className="flex min-w-0 flex-col gap-2">
+      {file}
+      <Transcript text={att.transcript} />
     </div>
   );
 }
@@ -147,6 +161,7 @@ export function MessageRow({
   onJumpToMessage,
   highlighted,
   mentionNames: threadMentionNames,
+  hasEditHistory = true,
 }: MessageRowProps) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
@@ -290,7 +305,8 @@ export function MessageRow({
               {roomBadge}
             </Badge>
           )}
-          {!m.deleted && m.edits.length > 0 && (
+          {!m.deleted && m.edits.length > 0 && !hasEditHistory && <span>(edited)</span>}
+          {!m.deleted && m.edits.length > 0 && hasEditHistory && (
             <Popover>
               <PopoverTrigger render={<Button variant="ghost" className="px-1 text-xs" />}>
                 (edited)
@@ -397,7 +413,7 @@ export function MessageRow({
       {!m.deleted && (
         <>
           <div className="flex max-w-full flex-wrap items-center gap-1">
-            {Array.from(groups, ([emoji, list]) => (
+            {Array.from(groups, ([emoji, list]) => onToggleReaction ? (
               <Button
                 key={emoji}
                 size="sm"
@@ -413,6 +429,10 @@ export function MessageRow({
               >
                 {emoji} {list.length}
               </Button>
+            ) : (
+              <Badge key={emoji} variant="outline" className="tabular-nums">
+                {emoji} {list.length}
+              </Badge>
             ))}
             {canReact && (
               <EmojiPickerPopover
@@ -448,16 +468,18 @@ export function MessageRow({
                   />
                 </>
               )}
-              <Button
-                variant="ghost"
-                size="icon"
-                disabled={!c?.reply || !allowSends}
-                aria-label="Reply"
-                title={!c?.reply || !allowSends ? "Replies disabled" : "Reply"}
-                onClick={() => onReply(m)}
-              >
-                <Reply />
-              </Button>
+              {onReply && (
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  disabled={!c?.reply || !allowSends}
+                  aria-label="Reply"
+                  title={!c?.reply || !allowSends ? "Replies disabled" : "Reply"}
+                  onClick={() => onReply(m)}
+                >
+                  <Reply />
+                </Button>
+              )}
               {canToggleRaw && !editing && (
                 <Button
                   variant="ghost"
