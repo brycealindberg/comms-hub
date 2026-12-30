@@ -101,11 +101,11 @@ curl -H "Authorization: Bearer $COMMS_HUB_TOKEN" http://127.0.0.1:4740/api/opena
 
 ## Contractor access
 
-Let a contractor read chosen conversations and write replies that you approve before anything is sent. It is off by default.
+Let a contractor read chosen conversations and write replies that you approve before anything is sent. You can also let a person [send without your approval](#let-a-contractor-send). It is off by default.
 
 It works for WhatsApp, Slack, Upwork, iMessage and Gmail. Email is shared only as a whole conversation, see [below](#share-email). A conversation from any other channel cannot be shared.
 
-It runs on its own port with its own short list of routes, so nothing else in the hub can be reached there. A contractor sees only the conversations you share, only from the date you set, and can only save drafts. Your bearer token, Tailscale login and own Cloudflare login do not work on that port, and a contractor's login does not work on yours. Do not add your own email as a contractor. That blocks your Cloudflare login, also after you remove it.
+It runs on its own port with its own short list of routes, so nothing else in the hub can be reached there. A contractor sees only the conversations you share, only from the date you set, and can only save drafts until you allow more. Your bearer token, Tailscale login and own Cloudflare login do not work on that port, and a contractor's login does not work on yours. Do not add your own email as a contractor. That blocks your Cloudflare login, also after you remove it.
 
 Update the Mac and Upwork workers together with the hub before you turn this on. iMessages stored before that stay hidden until they are imported again.
 
@@ -155,9 +155,17 @@ Drafts wait under **Drafts to approve** in the web app. You can edit the text, t
 
 A contractor can withdraw a draft until you approve or reject it, and can have at most 100 drafts waiting.
 
+### Let a contractor send
+
+Turn on **Send without approval** for a person under **People & access**, or set `canSend` with `PATCH /api/contractors/{personId}`. Their page then has a **Send** button, and a reply goes out at once, as you, in every conversation you share with them. Drafts that already wait are not sent by this.
+
+Every normal send check still runs. The person can confirm a newer message, a repeated text, a price or the writing style. They are also asked when their own first name is in the text. Anything else, such as do-not-contact or a VIP hold, waits for you under **Drafts to approve**. For email they see the one address that the reply goes to.
+
+You find what they sent under **Sent without approval** on their page in **People & access**, and in the conversation. Their AI app can still only save drafts. See [ADR 0004](adr/0004-contractor-direct-send.md).
+
 ### Connect a contractor's AI app
 
-A contractor can use the same conversations from an AI app that supports MCP, at `<publicUrl>/mcp`. The app can list, read and search their conversations, and save, list and withdraw their drafts. It cannot send or approve anything.
+A contractor can use the same conversations from an AI app that supports MCP, at `<publicUrl>/mcp`. The app can list, read and search their conversations, and save, list and withdraw their drafts. It cannot send or approve anything, also when the person can send from their page.
 
 1. In the contractor application in Cloudflare Access, open **Advanced settings**, turn on [Managed OAuth](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/managed-oauth/) and save. Its settings decide which apps may connect: allow localhost and loopback clients for apps on a computer, and add the redirect address of each web app you allow.
 2. The contractor adds the address to their app and signs in with the same email as on the page. In Claude Code, for example:

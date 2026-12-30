@@ -89,6 +89,7 @@ function PersonCard({
       <span className="flex min-w-0 flex-wrap items-center gap-1.5 pt-0.5">
         <Badge variant={person.enabled ? "success" : "secondary"}>{person.enabled ? "On" : "Off"}</Badge>
         <Badge variant="outline">AI tools {person.mcpEnabled ? "on" : "off"}</Badge>
+        {person.canSend && <Badge variant="outline">Sends without approval</Badge>}
         {waiting > 0 && <Badge>{count(waiting, "draft")} waiting</Badge>}
       </span>
     </button>
@@ -230,7 +231,7 @@ export function PeopleView({
                     <EmptyTitle>{enabled ? "No people yet" : "People & access is off"}</EmptyTitle>
                     <EmptyDescription>
                       {enabled
-                        ? "Add someone, then choose the conversations they can read. They can only save drafts, and you approve each one."
+                        ? "Add someone, then choose the conversations they can read. You approve each reply they write, until you let them send."
                         : "Set up contractorAccess in the hub's config to share conversations with other people."}
                     </EmptyDescription>
                   </EmptyHeader>

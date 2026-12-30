@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 
 import { ContractorApiError, toError } from "./client";
+import { GoesOnlyTo } from "./draftState";
 import { beginSave, endSave, failSave, getUnsent, setUnsent, subscribeUnsent } from "./unsent";
 
 /** Give it the conversation's id as `key`. */
@@ -20,6 +21,7 @@ export function DraftComposer({
   onFocused,
   onSave,
   onSaved,
+  onSend,
 }: {
   threadId: string;
   /** Where the text is kept, from `unsentKey`. */
@@ -31,6 +33,8 @@ export function DraftComposer({
   onFocused: () => void;
   onSave: (threadId: string, request: { text: string; clientRequestId: string }) => Promise<ContractorDraftView>;
   onSaved: (draft: ContractorDraftView) => void;
+  /** Sends the saved draft and says whether it went out. Null for someone whose drafts wait for the owner. */
+  onSend: ((draft: ContractorDraftView) => Promise<boolean>) | null;
 }) {
   const { text, saving = false, error } = useSyncExternalStore(
     subscribeUnsent,
@@ -71,9 +75,13 @@ export function DraftComposer({
     if (!request) return;
     try {
       const draft = await onSave(threadId, request);
+      if (onSend) {
+        setSavedNote(await onSend(draft) ? "Sent." : "");
+      } else {
+        setSavedNote(`Saved. ${ownerName} reviews it before it goes out.`);
+        onSaved(draft);
+      }
       endSave(textKey, request.text);
-      setSavedNote(`Saved. ${ownerName} reviews it before it goes out.`);
-      onSaved(draft);
     } catch (err) {
       // After a conflict the id belongs to another draft, so the next try needs a new one.
       const conflict = err instanceof ContractorApiError && err.status === 409;
@@ -116,13 +124,13 @@ export function DraftComposer({
         <p className="min-w-0 flex-1 text-xs break-words text-muted-foreground">
           {nobodyToAnswer ? "There is no email from one other person here that a reply could go to." : (
             <>
-              {replyTo && <>Goes only to <bdi className="font-medium text-foreground">{replyTo.name}</bdi>. </>}
-              {ownerName} reviews it before it goes out.
+              {replyTo && <><GoesOnlyTo replyTo={replyTo} /> </>}
+              {onSend ? `Goes out as ${ownerName}.` : `${ownerName} reviews it before it goes out.`}
             </>
           )}
         </p>
         <Button disabled={saving || nobodyToAnswer || !text.trim()} onClick={() => void save()}>
-          {saving ? "Saving…" : "Send for approval"}
+          {onSend ? (saving ? "Sending…" : "Send") : saving ? "Saving…" : "Send for approval"}
         </Button>
       </div>
       <p role="status" className="sr-only">{savedNote}</p>

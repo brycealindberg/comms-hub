@@ -69,6 +69,8 @@ export function useConnection() {
 
 export type Track = ReturnType<typeof useConnection>["track"];
 
+const isTyping = () => document.activeElement?.matches("input, textarea") ?? false;
+
 interface InboxState {
   readonly me: ContractorMe | null;
   readonly lists: ContractorThreadsResponse | null;
@@ -81,6 +83,7 @@ export function useInbox(client: ContractorClient, track: Track) {
   const latest = useRef(0);
   const busy = useRef(false);
   const personId = useRef<string | null>(null);
+  const pageVersion = useRef<string | null>(null);
 
   const load = useCallback(
     async (isPoll: boolean) => {
@@ -89,13 +92,15 @@ export function useInbox(client: ContractorClient, track: Track) {
       busy.current = true;
       let update: (old: InboxState) => InboxState;
       try {
-        const [me, lists, { drafts }] = await track(Promise.all([client.me(), client.threads(), client.drafts()]));
-        if (personId.current !== null && personId.current !== me.id) {
-          // Someone else signed in, in another tab. Nothing that is open here is theirs.
+        const [answer, lists, { drafts }] = await track(Promise.all([client.me(), client.threads(), client.drafts()]));
+        const { pageVersion: version, ...me } = answer;
+        personId.current ??= me.id;
+        pageVersion.current ??= version;
+        // Someone else signed in, in another tab, so nothing that is open here is theirs. Or the hub has a newer page.
+        if (personId.current !== me.id || (pageVersion.current !== version && !isTyping())) {
           window.location.reload();
           return;
         }
-        personId.current = me.id;
         update = (old) => keepIfSame(old, {
           me: keepIfSame(old.me, me),
           lists: keepIfSame(old.lists, lists),

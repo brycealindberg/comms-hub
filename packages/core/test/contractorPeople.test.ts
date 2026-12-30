@@ -141,8 +141,8 @@ test("a change to a person or their list applies on the next request, on both li
   await client.updateContractorGrants(kim.id, { set: [{ threadId: ana, visibleFrom: 0 }] });
   const { person: sam } = await client.createContractor({ name: " Sam Example ", email: " SAM@Example.test " });
   assert.deepEqual(sam, {
-    id: sam.id, name: "Sam Example", email: "sam@example.test", enabled: true, mcpEnabled: true, createdAt: NOW, lastSeenAt: null,
-    grants: [],
+    id: sam.id, name: "Sam Example", email: "sam@example.test", enabled: true, mcpEnabled: true, canSend: false, createdAt: NOW,
+    lastSeenAt: null, grants: [],
   });
   assert.deepEqual(await now(), [200, 404, 401]);
   await client.updateContractorGrants(sam.id, { set: [{ threadId: ana, visibleFrom: FLOOR }, { threadId: ben, visibleFrom: 0 }] });
@@ -206,7 +206,7 @@ test("a bad change is refused as a whole and stores nothing", async (t) => {
       .map((email) => [add, { ...eve, email }] as const),
     [add, { ...eve, email: "Olive@Example.test" }], [add, { ...eve, email: " SAM@example.test" }, 409],
     [sam, { name: "" }], [sam, { name: "Samuel", email: "sam" }], [sam, { email: "olive@example.test" }],
-    [sam, { name: "Samuel", email: "KIM@example.test" }, 409], [sam, { name: "Samuel", enabled: "no" }], [sam, { mcpEnabled: 0 }],
+    [sam, { name: "Samuel", email: "KIM@example.test" }, 409], [sam, { name: "Samuel", enabled: "no" }], [sam, { mcpEnabled: 0 }], [sam, { canSend: 1 }],
     ["PATCH /api/contractors/cp_none", { enabled: false }, 404], ["DELETE /api/contractors/cp_none", undefined, 404],
     ["PUT /api/contractors/cp_none/grants", { set: [good] }, 404],
     ...["th_none", mail, other, opened.threadId, 5, null].map((threadId) => [grants, { set: [good, { threadId, visibleFrom: 5 }] }] as const),
@@ -280,18 +280,18 @@ test("the history says who, what and when, with the names of that time", async (
   receive(hub, "ana", { text: "Hello again" }, { title: "Ana Ruiz" });
   clock.now = NOW + 1;
   await client.updateContractorGrants(id, { set: [{ threadId, visibleFrom: 6 }], remove: ["th_never_shared"] });
-  await client.updateContractor(id, { name: "Sam Example", enabled: false, mcpEnabled: false });
-  await client.updateContractor(id, { name: "Sam Example", enabled: true, mcpEnabled: true });
+  await client.updateContractor(id, { name: "Sam Example", enabled: false, mcpEnabled: false, canSend: true });
+  await client.updateContractor(id, { name: "Sam Example", enabled: true, mcpEnabled: true, canSend: false });
   await client.updateContractorGrants(id, { remove: [threadId] });
   await client.removeContractor(id);
 
   const { changes } = await client.listContractors();
   assert.deepEqual(kinds(changes), [
-    "person_removed", "thread_removed", "mcp_on", "access_on", "mcp_off", "access_off", "person_updated", "thread_date_changed",
-    "thread_added", "person_added",
+    "person_removed", "thread_removed", "send_off", "mcp_on", "access_on", "send_on", "mcp_off", "access_off", "person_updated",
+    "thread_date_changed", "thread_added", "person_added",
   ]);
   const line = { id: "", personId: id, threadId, threadTitle: "Ana Ruiz" };
-  assert.deepEqual([changes[1], changes[7], changes[8]].map((change) => ({ ...change, id: "" })), [
+  assert.deepEqual([changes[1], changes[9], changes[10]].map((change) => ({ ...change, id: "" })), [
     { ...line, at: NOW + 1, personName: "Sam Example", kind: "thread_removed", visibleFrom: null },
     { ...line, at: NOW + 1, personName: "Sam", kind: "thread_date_changed", visibleFrom: 6 },
     { ...line, at: NOW, personName: "Sam", kind: "thread_added", threadTitle: "Ana Lopez", visibleFrom: 5 },

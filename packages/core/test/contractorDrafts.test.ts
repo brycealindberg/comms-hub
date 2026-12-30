@@ -117,11 +117,13 @@ test("a body with no stated length is refused at the cap", async (t) => {
 });
 
 test("a draft is refused when access ends while its text is still on the way", async (t) => {
-  const { hub, baseUrl, sameOrigin, share, threadId } = await withDraft(t);
+  const { hub, baseUrl, sameOrigin, share, threadId, draftId, sent } = await withDraft(t);
   const { store } = hub;
+  store.updateContractorPerson(store.getContractorPerson("sam")!, { ...store.getContractorPerson("sam")!, canSend: true }, NOW);
   const { hostname, port } = new URL(baseUrl);
   const draft = { text: "Too late", clientRequestId: randomUUID() };
   const page = { path: `/api/threads/${threadId}/drafts`, body: JSON.stringify(draft) };
+  const send = { path: `/api/drafts/${draftId}/send`, body: JSON.stringify({ threadId }) };
   const tool = { path: "/mcp", body: JSON.stringify({
     jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "comms_save_draft", arguments: { threadId, ...draft } },
   }) };
@@ -136,6 +138,9 @@ test("a draft is refused when access ends while its text is still on the way", a
     [page, 401, ...change({ email: "someone.else@example.test" })],
     [tool, 401, ...change({ email: "someone.else@example.test" })],
     [tool, 403, ...change({ mcpEnabled: false })],
+    [send, 404, () => share(person("sam", [])), () => share(person("sam", [threadId]))],
+    [send, 401, ...change({ enabled: false })],
+    [send, 403, ...change({ canSend: false })],
     [page, 401, () => store.removeContractorPerson(sam, NOW), () => {}],
   ] as const) {
     const status = await new Promise<number | undefined>((resolve, reject) => {
@@ -156,7 +161,7 @@ test("a draft is refused when access ends while its text is still on the way", a
     assert.equal(status, expected, `${path} ${String(end)}`);
     undo();
   }
-  assert.equal(store.listContractorDrafts().length, 1);
+  assert.deepEqual([store.listContractorDrafts().map(({ state }) => state), sent], [["pending"], []]);
 });
 
 test("approving goes through the policy, sends the owner's exact text once, and a repeat returns that result", async (t) => {
@@ -165,7 +170,8 @@ test("approving goes through the policy, sends the owner's exact text once, and 
   assert.equal(enabled, true);
   assert.deepEqual(drafts, [{
     id: draftId, personId: "sam", personName: "Sam Example", threadId, threadTitle: "Ana Lopez", channel: "whatsapp", text,
-    state: "pending", sentText: null, recipient: null, delivery: null, reason: null, createdAt: NOW, decidedAt: null,
+    state: "pending", sentText: null, sentByContractor: false, recipient: null, delivery: null, reason: null, createdAt: NOW,
+    decidedAt: null,
   }]);
 
   const edited = "Thanks Ana, the plan is ready now.";
@@ -579,7 +585,7 @@ test("rejecting tells the contractor why, and the draft can no longer be approve
   const { draft } = await client.rejectContractorDraft(draftId, { reason: " Ana already knows. " });
   assert.deepEqual([draft.state, draft.reason, draft.decidedAt], ["rejected", "Ana already knows.", NOW]);
   assert.deepEqual((await get("/api/drafts")).body.drafts, [
-    { id: draftId, threadId, text, state: "not_approved", changed: false, reason: "Ana already knows.", createdAt: NOW },
+    { id: draftId, threadId, text, state: "not_approved", changed: false, sentByMe: false, failed: false, reason: "Ana already knows.", createdAt: NOW },
   ]);
   await assert.rejects(client.approveContractorDraft(draftId, { threadId, text, clientRequestId: randomUUID() }), refusedWith(409, "draft_already_decided"));
   await assert.rejects(client.rejectContractorDraft(draftId), refusedWith(409, "draft_already_decided"));
@@ -737,4 +743,24 @@ test("an existing database gains the contractor tables, and the earlier version'
   const after = new DatabaseSync(path);
   assert.deepEqual(schema(after), before);
   after.close();
+});
+
+test("a database from before sending without approval keeps its people, and nobody in it may send", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "comms-contractor-db-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "hub.db");
+  const first = new SqliteStore(path);
+  first.addContractorPerson({ id: "sam", name: "Sam Example", email: "sam@example.test" }, NOW);
+  first.close();
+  const old = new DatabaseSync(path);
+  old.exec("ALTER TABLE contractor_people DROP COLUMN can_send");
+  old.close();
+
+  for (const canSend of [false, true]) {
+    const store = new SqliteStore(path);
+    const sam = store.getContractorPerson("sam")!;
+    assert.deepEqual([sam.name, sam.canSend], ["Sam Example", canSend]);
+    store.updateContractorPerson(sam, { ...sam, canSend: true }, NOW);
+    store.close();
+  }
 });

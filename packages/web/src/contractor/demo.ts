@@ -1,12 +1,14 @@
 import type {
   ChannelId,
   ContractorDraftView,
-  ContractorMe,
+  ContractorMeResponse,
   ContractorMessageView,
   ContractorThreadView,
   ContractorThreadsResponse,
   DecisionAction,
   SaveContractorDraftRequest,
+  SendContractorDraftRequest,
+  SendContractorDraftResponse,
 } from "@comms-hub/contracts";
 
 import { ContractorApiError, type ContractorClient, type ContractorSearchQuery } from "./client.ts";
@@ -146,7 +148,9 @@ function draft(
   text: string,
   more: Partial<ContractorDraftView> = {},
 ): Omit<ContractorDraftView, "id"> {
-  return { threadId, createdAt: Date.now() - ago, state, text, changed: false, reason: null, ...more };
+  return {
+    threadId, createdAt: Date.now() - ago, state, text, changed: false, sentByMe: false, failed: false, reason: null, ...more,
+  };
 }
 
 function demoDrafts(): ContractorDraftView[] {
@@ -167,9 +171,11 @@ export class DemoContractorClient implements ContractorClient {
   private readonly saved = new Map<string, ContractorDraftView>();
   private list = demoDrafts();
   private readonly mcpUrl: string | null;
+  private readonly canSend: boolean;
 
-  constructor(mcpUrl: string | null = "https://hub.example.com/mcp") {
+  constructor(mcpUrl: string | null = "https://hub.example.com/mcp", canSend = false) {
     this.mcpUrl = mcpUrl;
+    this.canSend = canSend;
   }
 
   private messagesOf(thread: DemoThread): ContractorMessageView[] {
@@ -193,7 +199,8 @@ export class DemoContractorClient implements ContractorClient {
   /** Only an email reply goes to one person: whoever wrote the newest email that is not the owner's. */
   private replyTo(thread: DemoThread): ContractorThreadView["replyTo"] {
     if (thread.channel !== "gmail") return null;
-    return { name: thread.messages.findLast(({ from }) => from !== OWNER)?.from ?? null };
+    const name = thread.messages.findLast(({ from }) => from !== OWNER)?.from ?? null;
+    return { name, address: name && this.canSend ? `${name.toLowerCase().replace(" ", ".")}@example.com` : null };
   }
 
   private find(threadId: string): DemoThread {
@@ -202,8 +209,10 @@ export class DemoContractorClient implements ContractorClient {
     return thread;
   }
 
-  async me(): Promise<ContractorMe> {
-    return { id: "alex", name: "Alex Morgan", ownerName: OWNER, mcpUrl: this.mcpUrl };
+  async me(): Promise<ContractorMeResponse> {
+    return {
+      id: "alex", name: "Alex Morgan", ownerName: OWNER, mcpUrl: this.mcpUrl, canSend: this.canSend, pageVersion: "demo",
+    };
   }
 
   async threads(): Promise<ContractorThreadsResponse> {
@@ -278,6 +287,25 @@ export class DemoContractorClient implements ContractorClient {
     const next: ContractorDraftView = { ...current, state: "withdrawn" };
     this.list = this.list.map((item) => (item === current ? next : item));
     return next;
+  }
+
+  /** A "$" in the text asks first, and the word "contract" needs the owner. */
+  async sendDraft(
+    draftId: string, { recipient, confirmed = [] }: SendContractorDraftRequest,
+  ): Promise<SendContractorDraftResponse> {
+    const current = this.list.find(({ id }) => id === draftId);
+    if (!current) throw new ContractorApiError("refused", "This is not shared with you any more.", 404);
+    if (current.state !== "waiting") return { draft: current, confirm: [], needsOwner: false };
+    if (recipient !== (this.replyTo(this.find(current.threadId))?.address ?? undefined)) {
+      throw new ContractorApiError("refused", "This reply would now go to someone else. Check who it goes to.", 409);
+    }
+    if (/contract/i.test(current.text)) return { draft: current, confirm: [], needsOwner: true };
+    if (current.text.includes("$") && !confirmed.includes("moneyOk")) {
+      return { draft: current, confirm: ["moneyOk"], needsOwner: false };
+    }
+    const next: ContractorDraftView = { ...current, state: "approved", sentByMe: true };
+    this.list = this.list.map((item) => (item === current ? next : item));
+    return { draft: next, confirm: [], needsOwner: false };
   }
 
   async search({ q, channel, limit = 40 }: ContractorSearchQuery) {

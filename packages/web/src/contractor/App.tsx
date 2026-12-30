@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import type { ClientRoute, CommsThread, ContractorDraftView } from "@comms-hub/contracts";
+import type { ClientRoute, CommsThread, ContractorDraftView, ContractorSendCheck } from "@comms-hub/contracts";
 import {
   BriefcaseIcon,
   InboxIcon,
@@ -32,12 +32,13 @@ import { useTheme } from "@/hooks/use-theme";
 import { cn } from "@/lib/utils";
 
 import { draftsInConversation, firstView, toChannelHealth, toHeaderThread, toMessage, toThread } from "./adapt";
-import type { ContractorClient } from "./client";
+import { toError, type ContractorClient } from "./client";
 import { ConnectView } from "./ConnectView";
 import { DraftComposer } from "./DraftComposer";
 import { DraftsView } from "./DraftsView";
 import { createSearchHook, useConnection, useConversation, useInbox, type Track } from "./hooks";
 import { PendingDrafts } from "./PendingDrafts";
+import { SendDialog, type SendStop } from "./SendDialog";
 import { restoreText, unsentKey } from "./unsent";
 
 type View = "needs-reply" | "all" | "clients" | "drafts" | "connect";
@@ -139,6 +140,8 @@ function Workspace({
   const [highlightMessageId, setHighlightMessageId] = useState<string | null>(null);
   const [focusThreadId, setFocusThreadId] = useState<string | null>(null);
 
+  const [sendStop, setSendStop] = useState<SendStop | null>(null);
+
   const ownerName = me?.ownerName ?? NO_ACCOUNT_NAME;
   const personId = me?.id;
   const threads = useMemo(() => (lists?.threads ?? []).map(toThread), [lists]);
@@ -173,7 +176,7 @@ function Workspace({
     (selectedClientId ? null : threads[0]) ??
     null;
   const threadId = selectedThread?.id ?? null;
-  const replyTo = lists?.threads.find((thread) => thread.id === threadId)?.replyTo ?? null;
+  const replyToOf = useCallback((id: string) => lists?.threads.find((thread) => thread.id === id)?.replyTo ?? null, [lists]);
   if (lists && threadId !== selectedThreadId) {
     // The choice is kept, so a new order after the next poll cannot open another conversation.
     setSelectedThreadId(threadId);
@@ -278,6 +281,33 @@ function Workspace({
     [withdrawDraft, openThread, personId],
   );
 
+  const { refresh: refreshConversation } = conversation;
+  const sendDraft = useCallback(
+    async (
+      draft: ContractorDraftView,
+      recipient = replyToOf(draft.threadId)?.address ?? undefined,
+      confirmed: readonly ContractorSendCheck[] = [],
+    ) => {
+      try {
+        const answer = await track(client.sendDraft(draft.id, { threadId: draft.threadId, recipient, confirmed }));
+        putDraft(answer.draft);
+        refreshConversation();
+        setSendStop(
+          answer.needsOwner ? { kind: "owner" }
+            : answer.confirm.length > 0 ? { kind: "confirm", draft, recipient, checks: answer.confirm, confirmed } : null,
+        );
+        return answer.draft.state !== "waiting";
+      } catch (err) {
+        // Without an answer it can have gone out, so the card needs the new state.
+        refresh();
+        setSendStop({ kind: "error", message: toError(err).message });
+        return false;
+      }
+    },
+    [client, track, putDraft, refresh, refreshConversation, replyToOf],
+  );
+  const onSend = me?.canSend ? sendDraft : null;
+
   const pendingDrafts = useMemo(
     () => (threadId ? draftsInConversation(drafts, threadId, Date.now()) : []),
     [drafts, threadId],
@@ -285,9 +315,16 @@ function Workspace({
   const afterMessages = useMemo(
     () =>
       pendingDrafts.length > 0 && conversation.page ? (
-        <PendingDrafts drafts={pendingDrafts} ownerName={ownerName} onEdit={editDraft} onWithdraw={withdrawDraft} />
+        <PendingDrafts
+          drafts={pendingDrafts}
+          ownerName={ownerName}
+          onEdit={editDraft}
+          onWithdraw={withdrawDraft}
+          onSend={onSend}
+          replyToOf={replyToOf}
+        />
       ) : null,
-    [pendingDrafts, conversation.page, ownerName, editDraft, withdrawDraft],
+    [pendingDrafts, conversation.page, ownerName, editDraft, withdrawDraft, onSend, replyToOf],
   );
 
   const quickActions = useMemo(
@@ -414,6 +451,8 @@ function Workspace({
             onOpenThread={openThread}
             onEdit={editDraft}
             onWithdraw={withdrawDraft}
+            onSend={onSend}
+            replyToOf={replyToOf}
           />
         ) : activeView === "connect" ? (
           <ConnectView me={me} />
@@ -483,11 +522,12 @@ function Workspace({
                       threadId={threadId}
                       textKey={unsentKey(personId, threadId)}
                       ownerName={ownerName}
-                      replyTo={replyTo}
+                      replyTo={replyToOf(threadId)}
                       focus={focusThreadId === threadId}
                       onFocused={clearFocus}
                       onSave={saveDraft}
                       onSaved={putDraft}
+                      onSend={onSend}
                     />
                   )
                 }
@@ -515,6 +555,12 @@ function Workspace({
         onSelectThread={openThread}
         quickActions={quickActions}
         useHits={useHits}
+      />
+      <SendDialog
+        stop={sendStop}
+        ownerName={ownerName}
+        onClose={() => setSendStop(null)}
+        onConfirm={({ draft, recipient, checks, confirmed }) => sendDraft(draft, recipient, [...confirmed, ...checks])}
       />
     </div>
   );

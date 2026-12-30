@@ -1,6 +1,7 @@
 import type { AdapterStatus } from "./adapter.ts";
 import type { FormattedMessage } from "./messageFormat/index.ts";
 import type { ChannelId, DecisionAction } from "./msgschema.ts";
+import type { RequiredConfirmation } from "./policy.ts";
 
 /**
  * One conversation a contractor may open. Messages dated at or before `visibleFrom` do not exist for them. An email
@@ -18,8 +19,10 @@ export interface ContractorPerson {
   readonly email: string;
   /** While this is false the hub refuses every request from this person. */
   readonly enabled: boolean;
-  /** Lets the person connect their own AI tools over MCP. It has the same limits as the page. */
+  /** Lets the person connect their own AI tools over MCP. They read what the page shows, and only save drafts. */
   readonly mcpEnabled: boolean;
+  /** Lets the person send their replies from the page without the owner's approval. */
+  readonly canSend: boolean;
   readonly createdAt: number;
   readonly lastSeenAt: number | null;
   readonly grants: readonly ContractorGrant[];
@@ -50,6 +53,8 @@ export type ContractorChangeKind =
   | "access_off"
   | "mcp_on"
   | "mcp_off"
+  | "send_on"
+  | "send_off"
   | "thread_added"
   | "thread_removed"
   | "thread_date_changed";
@@ -89,6 +94,7 @@ export interface UpdateContractorRequest {
   readonly email?: string;
   readonly enabled?: boolean;
   readonly mcpEnabled?: boolean;
+  readonly canSend?: boolean;
 }
 
 export interface ContractorGrantChange {
@@ -123,7 +129,8 @@ export interface ListContractorThreadOptionsResponse {
   readonly nextCursor: string | null;
 }
 
-/* What a contractor's own page and tools receive. No field may hold a channel id, address or owner note. */
+/* What a contractor's own page and tools receive. Apart from `replyTo.address`, no field may hold a channel id, address or
+ * owner note. */
 
 export interface ContractorMe {
   /** The same for every login of this person, so the page can keep one person's unsaved text from another. */
@@ -132,6 +139,13 @@ export interface ContractorMe {
   readonly ownerName: string;
   /** The address for MCP clients, or null when this person may not use it. */
   readonly mcpUrl: string | null;
+  /** This person's replies go out without the owner's approval. */
+  readonly canSend: boolean;
+}
+
+export interface ContractorMeResponse extends ContractorMe {
+  /** Changes with each build of the page, so an open tab can tell that it is outdated. */
+  readonly pageVersion: string;
 }
 
 export interface ContractorThreadView {
@@ -151,8 +165,11 @@ export interface ContractorThreadView {
   /** Unread by this person, not by the owner. */
   readonly unreadCount: number;
   readonly waitingDraftCount: number;
-  /** Who a reply goes to in an email conversation. The name is null while there is nobody to answer. Null for chats. */
-  readonly replyTo: { readonly name: string | null } | null;
+  /**
+   * Who a reply goes to in an email conversation. The name is null while there is nobody to answer. Null for chats. Only a
+   * person who can send gets the address, because nobody else checks it.
+   */
+  readonly replyTo: { readonly name: string | null; readonly address: string | null } | null;
 }
 
 export interface ContractorThreadsResponse {
@@ -200,7 +217,8 @@ export interface MarkContractorReadRequest {
   readonly messageId: string;
 }
 
-export type ContractorDraftViewState = "waiting" | "approved" | "sent" | "not_approved" | "withdrawn";
+/** `uncertain`: the person sent it, and nobody knows whether it went out. */
+export type ContractorDraftViewState = "waiting" | "approved" | "sent" | "uncertain" | "not_approved" | "withdrawn";
 
 export interface ContractorDraftView {
   readonly id: string;
@@ -210,6 +228,10 @@ export interface ContractorDraftView {
   readonly state: ContractorDraftViewState;
   /** The owner approved other wording. */
   readonly changed: boolean;
+  /** The person sent it without the owner's approval. */
+  readonly sentByMe: boolean;
+  /** The last try to send it reached nobody, so it still waits. */
+  readonly failed: boolean;
   readonly reason: string | null;
   readonly createdAt: number;
 }
@@ -225,6 +247,30 @@ export interface SaveContractorDraftRequest {
 
 export interface ContractorDraftViewResponse {
   readonly draft: ContractorDraftView;
+}
+
+/**
+ * What a contractor can confirm. Every other send check needs the owner. `ownName`: their own name is in the text, which goes
+ * out as the owner.
+ */
+export type ContractorSendCheck =
+  | Extract<RequiredConfirmation, "raceOk" | "resendOk" | "moneyOk" | "overrideReason">
+  | "ownName";
+
+export interface SendContractorDraftRequest {
+  /** The conversation the page showed. A draft that has moved to another one is not sent. */
+  readonly threadId: string;
+  /** The address the page showed. Email needs it, and a reply that would now go to another one is not sent. */
+  readonly recipient?: string;
+  readonly confirmed?: readonly ContractorSendCheck[];
+}
+
+export interface SendContractorDraftResponse {
+  readonly draft: ContractorDraftView;
+  /** What to confirm before it can go out. */
+  readonly confirm: readonly ContractorSendCheck[];
+  /** Only the owner can send this one. It waits for them. */
+  readonly needsOwner: boolean;
 }
 
 export interface ContractorSearchHit {
