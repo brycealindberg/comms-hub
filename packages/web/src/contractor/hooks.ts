@@ -149,6 +149,12 @@ export function useConversation(client: ContractorClient, track: Track, threadId
   const latest = useRef(0);
   const busy = useRef(false);
 
+  const fail = useCallback((threadId: string, error: unknown, asked: boolean) => {
+    setProblem({ threadId, error: toError(error), asked });
+    // It is not shared any more, so what was loaded must not stay or come back later.
+    if (error instanceof ContractorApiError && error.status === 404) setPages(({ [threadId]: _, ...others }) => others);
+  }, []);
+
   const load = useCallback(
     async (isPoll: boolean) => {
       if (!threadId || (isPoll && busy.current)) return;
@@ -164,14 +170,12 @@ export function useConversation(client: ContractorClient, track: Track, threadId
         setProblem(null);
       } catch (error) {
         if (request !== latest.current) return;
-        setProblem({ threadId, error: toError(error), asked: false });
-        // It is not shared any more, so what was loaded must not stay or come back later.
-        if (error instanceof ContractorApiError && error.status === 404) setPages(({ [threadId]: _, ...others }) => others);
+        fail(threadId, error, false);
       } finally {
         if (request === latest.current) busy.current = false;
       }
     },
-    [client, track, threadId],
+    [client, track, threadId, fail],
   );
   usePolling(threadId ? load : null, CONVERSATION_POLL_MS);
 
@@ -189,11 +193,11 @@ export function useConversation(client: ContractorClient, track: Track, threadId
       });
       setProblem(null);
     } catch (error) {
-      setProblem({ threadId, error: toError(error), asked: true });
+      fail(threadId, error, true);
     } finally {
       setLoadingMore(false);
     }
-  }, [client, track, threadId, more]);
+  }, [client, track, threadId, more, fail]);
 
   const refresh = useCallback(() => void load(false), [load]);
   const shown = problem?.threadId === threadId ? problem : null;

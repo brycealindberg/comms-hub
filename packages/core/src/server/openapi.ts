@@ -464,7 +464,10 @@ const OPERATIONS: readonly Operation[] = [
     obj({
       enabled: { type: "boolean", description: "False when contractor access is not configured." },
       drafts: list(ref("ContractorDraft")),
-    }), { params: [query("state", oneOf(CONTRACTOR_DRAFT_STATES))] }],
+    }), {
+      description: "Every waiting draft with `state=pending`. Otherwise only the newest 200.",
+      params: [query("state", oneOf(CONTRACTOR_DRAFT_STATES))],
+    }],
   ["post", "/api/contractor-drafts/{draftId}/approve", "approveContractorDraft", "Contractor drafts",
     "Check a contractor's draft against the outbound policy and send it",
     obj({

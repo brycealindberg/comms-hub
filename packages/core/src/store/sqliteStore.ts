@@ -890,6 +890,7 @@ export class SqliteStore {
     this.db.exec("PRAGMA cache_size = -32000;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec(SCHEMA_SQL);
+    this.db.exec("INSERT OR IGNORE INTO contractor_emails (email) SELECT email FROM contractor_people");
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('outbound_webhooks') WHERE name = 'options_json'").get()) {
       this.db.exec("ALTER TABLE outbound_webhooks ADD COLUMN options_json TEXT NOT NULL DEFAULT '{}'");
     }

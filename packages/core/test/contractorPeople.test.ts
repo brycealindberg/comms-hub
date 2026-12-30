@@ -76,6 +76,20 @@ test("a database from the version that kept people in the config keeps its draft
   });
 });
 
+test("the email of someone who was already on the list never opens the owner's side", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "comms-contractor-emails-"));
+  const run = onOneDatabase(t, dir);
+  await run([person("sam", [])], () => {});
+  const old = new DatabaseSync(join(dir, "hub.db"));
+  old.exec("DROP TABLE contractor_emails");
+  old.close();
+  await run([], (store) => {
+    const [sam] = store.listContractorPeople();
+    store.updateContractorPerson(sam!, { ...sam!, email: "sam.new@example.test" }, NOW);
+    assert.deepEqual(["sam@example.test", "sam.new@example.test"].map((email) => store.wasEverContractor(email)), [true, true]);
+  });
+});
+
 test("another site cannot change anything in the owner's hub", async (t) => {
   const { client, ownerUrl } = await setup(t);
   // `fetch` does not send `Sec-Fetch-Site` as given.
@@ -88,7 +102,10 @@ test("another site cannot change anything in the owner's hub", async (t) => {
     req.end(JSON.stringify({ name: "Eve", email: "eve@example.test", url: "https://evil.example.test", events: ["message.received"] }));
   });
   assert.equal(await add("cross-site", "application/json"), 403);
-  assert.equal(await add("cross-site", "text/plain", "/api/webhooks"), 403);
+  for (const site of ["cross-site", "same-site"]) {
+    assert.equal(await add(site, "text/plain", "/api/webhooks"), 403, site);
+    assert.equal(await add(site, "text/plain", "/api/auth/google/start"), 403, site);
+  }
   assert.deepEqual([(await client.listContractors()).people, (await client.listWebhooks()).webhooks], [[], []]);
   assert.equal(await add("same-origin", "application/json"), 200);
 });
