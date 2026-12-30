@@ -151,6 +151,102 @@ test("Instagram enforces fresh login, 20 s gap, persisted 24 h restriction and r
   assert.equal(state.loginChecks, 4);
 });
 
+/** A WhatsApp adapter whose syncs return the given management notices and chat messages, one entry per sync. */
+function loginFixture(syncs: readonly { management?: object; chat?: object[] }[], history: readonly object[] = []) {
+  const { opts: base } = fixture("whatsapp");
+  const state = { historyReads: 0, historyFails: false };
+  let index = 0;
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const path = decodeURIComponent(new URL(String(input)).pathname.replace("/_matrix/client/v3", ""));
+    if (path === `/rooms/${managementRoom}/messages`) {
+      state.historyReads++;
+      return state.historyFails ? new Response(null, { status: 500 }) : Response.json({ chunk: history });
+    }
+    if (path === `/rooms/${portal}/messages`) return Response.json({ chunk: [] });
+    if (path !== "/sync") return base.fetchImpl(input, init);
+    const { management, chat } = syncs[index++] ?? {};
+    return Response.json({ next_batch: "batch" + index, rooms: { join: {
+      ...((management || index === 1) && { [managementRoom]: { timeline: management ?? {} } }),
+      ...((chat || index === 1) && { [portal]: {
+        state: { events: [{ type: "m.bridge", content: { protocol: { id: "whatsapp" }, channel: { id: "123@lid" } } }] },
+        timeline: { events: chat ?? [] },
+      } }),
+    } } });
+  };
+  const adapter = new WhatsAppMatrixAdapter({ ...base, fetchImpl });
+  const syncedHealth = async () => {
+    await collect(adapter.syncSince(null));
+    const { status, lastError } = await adapter.health();
+    return { status, lastError };
+  };
+  return { state, syncedHealth };
+}
+
+const loginNotice = (event: string, at = initial, sender = bot) => ({
+  type: "m.room.message", event_id: "$" + event + at, sender, origin_server_ts: at,
+  content: { body: "State update", "fi.mau.bridge_state": {
+    state_event: event, ...(event === "BAD_CREDENTIALS" && { error: "wa-logged-out" }),
+  } },
+});
+const chatMessage = (sender: string, at: number) =>
+  ({ type: "m.room.message", event_id: "$chat" + at, sender, origin_server_ts: at, content: { body: "Hi" } });
+const LOGGED_OUT = {
+  status: "degraded", lastError: "WhatsApp is logged out of its bridge. Link the device again (wa-logged-out)",
+};
+const LOGGED_IN = { status: "connected", lastError: null };
+
+test("Matrix WhatsApp health reports a logged-out bridge although the sync works, until the bridge reconnects", async () => {
+  const { syncedHealth } = loginFixture([
+    { management: { events: [loginNotice("CONNECTED", initial - 1), loginNotice("BAD_CREDENTIALS")] } },
+    {},
+    { management: { events: [loginNotice("CONNECTED", initial + 1)] } },
+  ]);
+  assert.deepEqual(await syncedHealth(), LOGGED_OUT);
+  assert.deepEqual(await syncedHealth(), LOGGED_OUT);
+  assert.deepEqual(await syncedHealth(), LOGGED_IN);
+});
+
+test("Matrix WhatsApp finds a logout that the sync no longer shows, and looks again after a failed look back", async () => {
+  const history = [loginNotice("BAD_CREDENTIALS"), loginNotice("CONNECTED", initial - 1)];
+  const { state, syncedHealth } = loginFixture([
+    { management: { events: [chatMessage(bot, initial + 1)], limited: true } }, {}, {},
+    { management: { events: [chatMessage(bot, initial + 2)], limited: true } },
+  ], history);
+  state.historyFails = true;
+  assert.deepEqual(await syncedHealth(), LOGGED_IN);
+  state.historyFails = false;
+  assert.deepEqual(await syncedHealth(), LOGGED_OUT);
+  assert.deepEqual(await syncedHealth(), LOGGED_OUT);
+  assert.equal(state.historyReads, 2);
+  history.unshift(loginNotice("CONNECTED", initial + 1));
+  assert.deepEqual(await syncedHealth(), LOGGED_IN);
+  assert.equal(state.historyReads, 3);
+});
+
+test("Matrix WhatsApp only lets a clearly newer message from someone else end a logout", async () => {
+  const { syncedHealth } = loginFixture([
+    { management: { events: [loginNotice("BAD_CREDENTIALS")] }, chat: [chatMessage("@ada:example", initial - 1)] },
+    { chat: [chatMessage("@ada:example", initial + 60_000)] },
+    { chat: [chatMessage(me, initial + 90_000), chatMessage("@whatsapp_lid-42:example", initial + 90_001)] },
+    { chat: [chatMessage("@ada:example", initial + 60_001)] },
+    { management: { events: [loginNotice("BAD_CREDENTIALS", initial + 120_000)] } },
+  ]);
+  for (const expected of [LOGGED_OUT, LOGGED_OUT, LOGGED_OUT, LOGGED_IN, LOGGED_OUT]) {
+    assert.deepEqual(await syncedHealth(), expected);
+  }
+});
+
+test("Matrix WhatsApp ignores login notices that the bridge bot did not send, and states that are no problem", async () => {
+  const { syncedHealth } = loginFixture([
+    { management: { events: [loginNotice("BAD_CREDENTIALS", initial, "@ada:example")] } },
+    { management: { events: [loginNotice("BACKFILLING")] } },
+    { management: { events: [loginNotice("TRANSIENT_DISCONNECT", initial + 1)] } },
+  ]);
+  assert.deepEqual(await syncedHealth(), LOGGED_IN);
+  assert.deepEqual(await syncedHealth(), LOGGED_IN);
+  assert.equal((await syncedHealth()).status, "degraded");
+});
+
 test("bootstrap config keeps shim and default Mac edge separate from Matrix and Rust modes", () => {
   const build = (channels: Record<string, object>) => buildConfiguredCloudAdapters(createDefaultConfig({ channels }), {});
   assert.deepEqual(build({ imessage: { enabled: true }, upwork: { enabled: true, mode: "edge" } }), []);
