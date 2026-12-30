@@ -20,6 +20,7 @@ import type { PeopleAccessStore } from "@/lib/peopleAccessStore";
 import { AccessHistory } from "./AccessHistory";
 import { AddConversationsSheet } from "./AddConversationsSheet";
 import { PersonDialog, RemovePersonDialog, ShareWholeDialog, StartDateDialog } from "./PersonDialogs";
+import { SentReplies } from "./SentReplies";
 import { ThreadOptionText } from "./ThreadOptionText";
 import { UNSORTED, clientLabel, count, grantFor, grantNote, isSharedWhole, notSaved, type Notify } from "./peopleMeta";
 
@@ -243,6 +244,12 @@ export function PersonPage({
                   checked={person.mcpEnabled}
                   onChange={(mcpEnabled) => save(store.update(person.id, { mcpEnabled }))}
                 />
+                <SwitchRow
+                  label="Send without approval"
+                  hint="Their replies go out at once, as you, in every conversation below. AI tools still only save drafts."
+                  checked={person.canSend}
+                  onChange={(canSend) => save(store.update(person.id, { canSend }))}
+                />
                 <SignInLink person={person} pageUrl={pageUrl} />
               </div>
             </CardContent>
@@ -428,6 +435,7 @@ export function PersonPage({
             </section>
           )}
 
+          <SentReplies personId={person.id} />
           <AccessHistory changes={changes.filter((change) => change.personId === person.id)} />
         </div>
       </div>

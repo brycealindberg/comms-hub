@@ -205,7 +205,7 @@ export interface ContractorDraftRecipient {
   readonly address: string;
 }
 
-/** A reply written by a contractor. Nothing is sent until the owner approves it. */
+/** A reply written by a contractor. It waits for the owner's approval, or for the contractor to send it if they may. */
 export interface ContractorDraft {
   readonly id: string;
   readonly personId: string;
@@ -215,8 +215,10 @@ export interface ContractorDraft {
   readonly channel: ChannelId;
   readonly text: string;
   readonly state: ContractorDraftState;
-  /** The text the owner approved, which can differ from `text`. */
+  /** The text that was approved, which can differ from `text`. */
   readonly sentText: string | null;
+  /** The contractor sent it without the owner's approval. */
+  readonly sentByContractor: boolean;
   /**
    * Who a pending email reply goes to right now. A newer email can change it. Null on other channels, after the decision,
    * and while the conversation has nobody to answer.

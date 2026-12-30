@@ -31,7 +31,7 @@ function DraftCard({
         </h4>
         <CardDescription>
           <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-            <DraftStateBadge state={draft.state} />
+            <DraftStateBadge draft={draft} canSend={handlers.onSend !== null} />
             {thread && <Badge variant="outline">{formatChannelLabel(thread.channel)}</Badge>}
             {thread?.clientName && <span className="min-w-0 truncate">{thread.clientName}</span>}
             <span className="tabular-nums">{formatRelativeTime(draft.createdAt)}</span>
@@ -71,13 +71,14 @@ export function DraftsView({
   loading: boolean;
   onOpenThread: (threadId: string) => void;
 } & DraftHandlers) {
+  const canSend = handlers.onSend !== null;
   const groups = useMemo(() => {
     const newestFirst = [...drafts].sort((a, b) => b.createdAt - a.createdAt);
     return [
-      { title: "Waiting for approval", drafts: newestFirst.filter((draft) => draft.state === "waiting") },
+      { title: canSend ? "Not sent yet" : "Waiting for approval", drafts: newestFirst.filter((draft) => draft.state === "waiting") },
       { title: "Earlier", drafts: newestFirst.filter((draft) => draft.state !== "waiting") },
     ].filter((group) => group.drafts.length > 0);
-  }, [drafts]);
+  }, [drafts, canSend]);
 
   return (
     <section className="flex h-full min-h-0 w-full min-w-0 flex-col bg-background">
@@ -116,7 +117,9 @@ export function DraftsView({
                 </EmptyMedia>
                 <EmptyTitle>No drafts yet</EmptyTitle>
                 <EmptyDescription>
-                  Write a reply in a conversation. It waits here until {ownerName} approves it.
+                  {canSend
+                    ? "Replies that you or your AI tools saved wait here until you send them."
+                    : `Write a reply in a conversation. It waits here until ${ownerName} approves it.`}
                 </EmptyDescription>
               </EmptyHeader>
             </Empty>

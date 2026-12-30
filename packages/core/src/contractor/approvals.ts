@@ -16,6 +16,8 @@ import { mailRecipient, type MailRecipient } from "./recipient.ts";
 
 const STATES: readonly string[] = ["pending", "approved", "rejected", "withdrawn"] satisfies ContractorDraftState[];
 const MAX_REASON_CHARS = 1000;
+/** The outbox `source` of a reply that its contractor sent. */
+export const SENT_BY_CONTRACTOR = "contractor-direct";
 /** Matches no message id, so the race check asks when the thread has any message. */
 const SAW_NO_MESSAGE = "none";
 
@@ -59,6 +61,7 @@ function toPublic(hub: CommsHub, draft: ContractorDraftRecord): ContractorDraft 
     text: draft.text,
     state: draft.state,
     sentText: draft.sentText,
+    sentByContractor: draft.state === "approved" && attempt?.source === SENT_BY_CONTRACTOR,
     recipient: recipient && { name: recipient.name, address: recipient.address },
     delivery: attempt && (draft.state === "approved" || attempt.state === "failed_before_send")
       ? { state: delivered!, error: attempt.state === delivered ? attempt.error : null } : null,
@@ -95,12 +98,12 @@ function retirePrepared(hub: CommsHub, outboxDraftId: string): void {
   if (outbox) hub.broker.publish({ kind: "outbox.updated", outbox });
 }
 
-/** WARNING: The reply answers the email this returns. The owner must have seen the address that email is answered at. */
+/** WARNING: The reply answers the email this returns. Whoever approves must have seen the address that email is answered at. */
 function approvedRecipient(hub: CommsHub, threadId: string, approved: unknown): MailRecipient | null {
   const thread = hub.store.getThread(threadId);
   if (thread?.channel !== "gmail") return null;
   if (typeof approved !== "string" || !approved) {
-    throw new HubError(400, "invalid_request", "recipient is required for email. Send the address the owner saw");
+    throw new HubError(400, "invalid_request", "recipient is required for email. Send the address that was shown");
   }
   const current = mailRecipient(hub.store, thread);
   if (current?.address !== approved.trim().toLowerCase()) {
@@ -111,8 +114,9 @@ function approvedRecipient(hub: CommsHub, threadId: string, approved: unknown): 
   return current;
 }
 
+/** `source` is not part of the request, so no caller of the API can set it. */
 export async function approveContractorDraft(
-  hub: CommsHub, id: string, body: unknown,
+  hub: CommsHub, id: string, body: unknown, source: "contractor" | typeof SENT_BY_CONTRACTOR = "contractor",
 ): Promise<ApproveContractorDraftResponse> {
   requireEnabled(hub);
   const { threadId, text, recipient, clientRequestId, confirmations, overrideStyleReason } =
@@ -128,19 +132,22 @@ export async function approveContractorDraft(
   const repeated = firstResult(hub, draft, clientRequestId, text);
   if (repeated) return repeated;
   if (draft.state !== "pending") throw alreadyDecided(draft);
-  // The owner approved what was on the screen. After a merge the draft would go to a conversation they did not see.
+  // The approval is for what was on the screen. After a merge the draft would go to a conversation nobody saw.
   if (draft.threadId !== threadId) throw threadChanged();
   const answered = approvedRecipient(hub, threadId, recipient);
 
   const isUnchanged = hub.store.threadHeadSeq(draft.threadId) === draft.threadHead;
   const prepared = await hub.prepareMessage({
-    threadId: draft.threadId, text, sinceMessageId: (isUnchanged && draft.sinceMessageId) || SAW_NO_MESSAGE, source: "contractor",
+    threadId: draft.threadId, text, sinceMessageId: (isUnchanged && draft.sinceMessageId) || SAW_NO_MESSAGE, source,
     ...(answered && { replyToId: answered.messageId, replyMode: "reply" as const }),
   }, id, answered?.address);
   if (prepared.verdict.hardBlocked) return { draft: toPublic(hub, draft), prepared };
-  // In report mode the policy sends without asking. A message the contractor had not seen needs the owner's yes there too.
-  const isRaceConfirmed = (confirmations as GateApprovals | undefined)?.raceOk === true;
-  if (prepared.verdict.requiredConfirmations.includes("raceOk") && !isRaceConfirmed) {
+  // In report mode the policy sends without asking. A message the contractor had not seen needs a yes there too, and so does
+  // everything in a reply that the owner did not read.
+  const given = confirmations as GateApprovals | undefined;
+  const mustAsk = prepared.verdict.requiredConfirmations.some((check) =>
+    (check === "raceOk" || source === SENT_BY_CONTRACTOR) && !given?.[check]);
+  if (mustAsk) {
     retirePrepared(hub, prepared.draftId);
     return { draft: toPublic(hub, draft), prepared };
   }
@@ -179,7 +186,7 @@ export async function approveContractorDraft(
   }
   const thread = answered && hub.store.getThread(threadId);
   if (thread && hub.store.getOutboxByDraftId(prepared.draftId)?.state === "failed_before_send") {
-    // Gmail can know something about the answered email that the hub does not, and the owner must see who is next.
+    // Gmail can know something about the answered email that the hub does not, and the next approval must show who is next.
     // WARNING: Hidden first, because the read can fail and the email can be in the trash.
     hub.store.forgetCurrentMail(thread);
     for (const { error } of await hub.refreshEmails([thread])) {

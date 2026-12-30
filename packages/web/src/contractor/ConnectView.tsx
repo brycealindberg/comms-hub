@@ -145,7 +145,7 @@ function toolGuides(url: string): readonly { id: string; name: string; steps: Re
   ];
 }
 
-function Connected({ url, ownerName }: { url: string; ownerName: string }) {
+function Connected({ url, me: { ownerName, canSend } }: { url: string; me: ContractorMe }) {
   const addressId = useId();
   const guides = toolGuides(url);
   return (
@@ -155,7 +155,7 @@ function Connected({ url, ownerName }: { url: string; ownerName: string }) {
           <CardTitle>Your address</CardTitle>
           <CardDescription>
             Your AI tool can read and search the conversations you see here, and save drafts. It cannot send anything:{" "}
-            {ownerName} still approves every draft.
+            {canSend ? "each draft waits under Drafts until you send it." : `${ownerName} still approves every draft.`}
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -207,7 +207,7 @@ export function ConnectView({ me }: { me: ContractorMe | null }) {
           {!me ? (
             <Skeleton className="h-64" />
           ) : me.mcpUrl ? (
-            <Connected url={me.mcpUrl} ownerName={me.ownerName} />
+            <Connected url={me.mcpUrl} me={me} />
           ) : (
             <Empty>
               <EmptyHeader>

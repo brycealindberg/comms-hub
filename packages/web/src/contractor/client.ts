@@ -3,12 +3,14 @@ import type {
   ContractorDraftView,
   ContractorDraftViewResponse,
   ContractorDraftsResponse,
-  ContractorMe,
+  ContractorMeResponse,
   ContractorMessagesResponse,
   ContractorSearchResponse,
   ContractorThreadsResponse,
   MarkContractorReadRequest,
   SaveContractorDraftRequest,
+  SendContractorDraftRequest,
+  SendContractorDraftResponse,
 } from "@comms-hub/contracts";
 
 export interface ContractorSearchQuery {
@@ -19,7 +21,7 @@ export interface ContractorSearchQuery {
 
 /** The contractor's API, so the live client and the demo can be swapped. */
 export interface ContractorClient {
-  me(): Promise<ContractorMe>;
+  me(): Promise<ContractorMeResponse>;
   threads(): Promise<ContractorThreadsResponse>;
   messages(threadId: string, before?: string): Promise<ContractorMessagesResponse>;
   /** Marks everything up to this message as read. */
@@ -27,6 +29,8 @@ export interface ContractorClient {
   drafts(): Promise<ContractorDraftsResponse>;
   saveDraft(threadId: string, request: SaveContractorDraftRequest): Promise<ContractorDraftView>;
   withdrawDraft(draftId: string): Promise<ContractorDraftView>;
+  /** Safe to repeat: one draft goes out once. */
+  sendDraft(draftId: string, request: SendContractorDraftRequest): Promise<SendContractorDraftResponse>;
   search(query: ContractorSearchQuery): Promise<ContractorSearchResponse>;
   attachmentUrl(attachmentId: string): string;
 }
@@ -81,7 +85,7 @@ const postJson = (body: object): RequestInit =>
 
 export class HttpContractorClient implements ContractorClient {
   me() {
-    return request<ContractorMe>("/api/me");
+    return request<ContractorMeResponse>("/api/me");
   }
 
   threads() {
@@ -110,6 +114,10 @@ export class HttpContractorClient implements ContractorClient {
   async withdrawDraft(draftId: string) {
     const { draft } = await request<ContractorDraftViewResponse>(`/api/drafts/${at(draftId)}`, { method: "DELETE" });
     return draft;
+  }
+
+  sendDraft(draftId: string, body: SendContractorDraftRequest) {
+    return request<SendContractorDraftResponse>(`/api/drafts/${at(draftId)}/send`, postJson(body));
   }
 
   search({ q, channel, limit }: ContractorSearchQuery) {

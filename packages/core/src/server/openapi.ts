@@ -160,6 +160,7 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
   ContractorDraft: obj({
     id: str, personId: str, personName: str, threadId: str, threadTitle: str, channel: str, text: str,
     state: oneOf(CONTRACTOR_DRAFT_STATES), sentText: nullable("string"),
+    sentByContractor: { ...bool, description: "The contractor sent it without the owner's approval." },
     recipient: {
       ...orNull(obj({ name: nullable("string"), address: str })), description: "Who a pending email reply goes to right now.",
     },
@@ -181,7 +182,8 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     },
   }),
   Contractor: obj({
-    id: str, name: str, email: str, enabled: bool, mcpEnabled: bool, createdAt: epochMs, lastSeenAt: orNull(epochMs),
+    id: str, name: str, email: str, enabled: bool, mcpEnabled: bool,
+    canSend: { ...bool, description: "Their replies go out from their page without the owner's approval." }, createdAt: epochMs, lastSeenAt: orNull(epochMs),
     grants: list(ref("ContractorGrant")),
   }),
   ContractorThreadOption: obj({
@@ -194,8 +196,8 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
   ContractorChange: obj({
     id: str, at: epochMs, personId: str, personName: str,
     kind: oneOf([
-      "person_added", "person_updated", "person_removed", "access_on", "access_off", "mcp_on", "mcp_off", "thread_added",
-      "thread_removed", "thread_date_changed",
+      "person_added", "person_updated", "person_removed", "access_on", "access_off", "mcp_on", "mcp_off", "send_on",
+      "send_off", "thread_added", "thread_removed", "thread_date_changed",
     ] satisfies ContractorChangeKind[]),
     threadId: nullable("string"), threadTitle: nullable("string"), visibleFrom: orNull(epochMs),
   }),
@@ -504,7 +506,7 @@ const OPERATIONS: readonly Operation[] = [
     }],
   ["patch", "/api/contractors/{personId}", "updateContractor", "Contractors", "Change a contractor or turn access on or off",
     obj({ person: ref("Contractor") }), {
-      body: body(obj({ "name?": contractorName, "email?": str, "enabled?": bool, "mcpEnabled?": bool })),
+      body: body(obj({ "name?": contractorName, "email?": str, "enabled?": bool, "mcpEnabled?": bool, "canSend?": bool })),
       responses: { 409: contractorConflict },
     }],
   ["delete", "/api/contractors/{personId}", "removeContractor", "Contractors", "Remove a contractor and everything shared with them",

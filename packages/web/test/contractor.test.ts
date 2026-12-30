@@ -85,12 +85,13 @@ test("search marks the words as typed, also with special characters", () => {
 test("a conversation shows open drafts, and a refusal only while it is the newest and recent", () => {
   const day = 86_400_000;
   const draft = (id: string, createdAt: number, state: ContractorDraftView["state"], threadId = "t"): ContractorDraftView =>
-    ({ id, threadId, createdAt, state, text: id, changed: false, reason: null });
+    ({ id, threadId, createdAt, state, text: id, changed: false, sentByMe: false, failed: false, reason: null });
   const shown = (drafts: ContractorDraftView[], now = 10 * day) => draftsInConversation(drafts, "t", now).map(({ id }) => id);
   assert.deepEqual(shown([draft("new", 3, "waiting"), draft("old", 1, "approved"), draft("sent", 2, "sent"), draft("other", 2, "waiting", "x")]), ["old", "new"]);
   assert.deepEqual(shown([draft("refused", 9 * day, "not_approved"), draft("gone", 9.5 * day, "withdrawn")]), ["refused"]);
   assert.deepEqual(shown([draft("refused", 9 * day, "not_approved"), draft("next", 9.5 * day, "waiting")]), ["next"]);
-  assert.deepEqual(shown([draft("refused", 1 * day, "not_approved")]), []);
+  assert.deepEqual(shown([draft("refused", 1 * day, "not_approved"), draft("unclear", 1 * day, "uncertain")]), []);
+  assert.deepEqual(shown([draft("unclear", 9 * day, "uncertain"), draft("next", 9.5 * day, "waiting")]), ["unclear", "next"]);
 });
 
 test("a retry of the same text reuses its request id, and other text or a conflict gets a new one", () => {
@@ -151,6 +152,17 @@ test("marking as read names the last message that was shown", async () => {
   };
   await new HttpContractorClient().markRead("t", "m3");
   assert.deepEqual(sent, [["/api/threads/t/read", "POST", "application/json", '{"messageId":"m3"}']]);
+});
+
+test("sending names the conversation, the address on the screen and what was confirmed", async () => {
+  const sent: unknown[] = [];
+  globalThis.fetch = async (path, init) => {
+    sent.push([path, init?.method, JSON.parse(String(init?.body))]);
+    return Response.json({ draft: null, confirm: [], needsOwner: false });
+  };
+  const body = { threadId: "t", recipient: "ada@example.com", confirmed: ["moneyOk"] } as const;
+  await new HttpContractorClient().sendDraft("d 1", body);
+  assert.deepEqual(sent, [["/api/drafts/d%201/send", "POST", body]]);
 });
 
 async function failure(answer: () => Response) {

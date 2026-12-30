@@ -121,7 +121,7 @@ export function createContractor(hub: CommsHub, body: unknown): ContractorPerson
 
 export function updateContractor(hub: CommsHub, id: string, body: unknown): ContractorPersonResponse {
   requireEnabled(hub);
-  const { name, email, enabled, mcpEnabled } = requireObject<UpdateContractorRequest>(body);
+  const { name, email, enabled, mcpEnabled, canSend } = requireObject<UpdateContractorRequest>(body);
   const person = requirePerson(hub, id);
   hub.store.updateContractorPerson(person, {
     ...person,
@@ -129,6 +129,7 @@ export function updateContractor(hub: CommsHub, id: string, body: unknown): Cont
     ...(email !== undefined && { email: readEmail(hub, email, id) }),
     ...(enabled !== undefined && { enabled: readFlag(enabled, "enabled") }),
     ...(mcpEnabled !== undefined && { mcpEnabled: readFlag(mcpEnabled, "mcpEnabled") }),
+    ...(canSend !== undefined && { canSend: readFlag(canSend, "canSend") }),
   }, hub.nowFn());
   return { person: toPublic(hub, requirePerson(hub, id)) };
 }

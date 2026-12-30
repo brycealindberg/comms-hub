@@ -342,7 +342,9 @@ test("responses hold exactly the allowed fields and none of the owner's private 
     assert.ok(!JSON.stringify(body).includes(MARKER), JSON.stringify(body));
     assert.ok(!/1555010007/.test(JSON.stringify(body)), JSON.stringify(body));
   }
-  assert.deepEqual(me.body, { id: "sam", name: "Sam Example", ownerName: "Olive", mcpUrl: `${PUBLIC_URL}/mcp` });
+  assert.deepEqual(me.body, {
+    id: "sam", name: "Sam Example", ownerName: "Olive", canSend: false, mcpUrl: `${PUBLIC_URL}/mcp`, pageVersion: me.body.pageVersion,
+  });
   const { decision } = threads.body.threads[0];
   assert.deepEqual(Object.keys(decision), ["action", "priority"]);
   assert.deepEqual(threads.body, {
@@ -363,7 +365,7 @@ test("responses hold exactly the allowed fields and none of the owner's private 
       "attachments[].id", "attachments[].name", "attachments[].isImage", "attachments[].size", "attachments[].transcript",
       "reactions[].emoji", "reactions[].count"].map((name) => `messages[].${name}`), "more", "visibleFrom", "revision",
   ]));
-  const draftKeys = ["id", "threadId", "text", "state", "changed", "reason", "createdAt"];
+  const draftKeys = ["id", "threadId", "text", "state", "changed", "sentByMe", "failed", "reason", "createdAt"];
   assert.deepEqual(keyPaths(drafts.body), draftKeys.map((name) => `drafts[].${name}`));
   assert.deepEqual(keyPaths(saved.body), draftKeys.map((name) => `draft.${name}`));
 
