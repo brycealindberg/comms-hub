@@ -333,6 +333,7 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
         res.destroy();
         return;
       }
+      if (!req.complete) res.setHeader("connection", "close");
       if (err instanceof Refusal) {
         sendJson(res, err.status, { code: err.code, message: err.message });
         return;
