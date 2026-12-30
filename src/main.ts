@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { CommsHub, createHubServer } from "@comms-hub/core";
+import { CommsHub, createContractorServer, createHubServer } from "@comms-hub/core";
 import { loadHubWithAdaptersAsync } from "./bootstrap.ts";
 
 async function main(): Promise<void> {
@@ -13,11 +13,16 @@ async function main(): Promise<void> {
     hub.registerAdapter(adapter);
   }
   const httpServer = createHubServer(hub);
+  const contractorServer = config.contractorAccess.enabled ? createContractorServer(hub) : null;
 
   await hub.start();
   const { baseUrl } = await httpServer.listen(config.server.port, config.server.host);
   const loaded = adapters.map((a) => a.manifest.id).join(", ") || "none (edge/API only)";
   console.log(`comms-hub listening on ${baseUrl} (db: ${config.server.dbPath}, cloud adapters: ${loaded})`);
+  if (contractorServer) {
+    const contractor = await contractorServer.listen();
+    console.log(`comms-hub contractor access listening on ${contractor.baseUrl}`);
+  }
 
   let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
@@ -25,6 +30,7 @@ async function main(): Promise<void> {
     shuttingDown = true;
     console.log(`comms-hub shutting down (${signal})...`);
     try {
+      await contractorServer?.close();
       await httpServer.close();
       await hub.stop();
     } finally {
