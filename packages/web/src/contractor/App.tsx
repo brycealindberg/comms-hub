@@ -4,7 +4,6 @@ import {
   BriefcaseIcon,
   InboxIcon,
   KeyRoundIcon,
-  LogOutIcon,
   MenuIcon,
   MoonIcon,
   PencilLineIcon,
@@ -25,7 +24,7 @@ import { compareThreadsByDecisionPriority } from "@/components/comms/decisionMet
 import { ThreadList } from "@/components/comms/ThreadList";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
@@ -98,17 +97,11 @@ function AccountRow({ name }: { name: string }) {
         <Avatar className="size-7 shrink-0">
           <AvatarFallback>{getInitials(name)}</AvatarFallback>
         </Avatar>
-        <span className="min-w-0 flex-1 truncate text-sm font-medium">{name}</span>
-        <Button
-          variant="ghost"
-          size="sm"
-          className="shrink-0"
-          nativeButton={false}
-          render={<a href={SIGN_OUT_PATH} />}
-        >
-          <LogOutIcon />
+        <span className="min-w-0 flex-1 truncate text-sm font-medium" title={name}>{name}</span>
+        {/* A plain link: Button would announce it as a button. */}
+        <a href={SIGN_OUT_PATH} className={buttonVariants({ variant: "ghost", size: "sm" })}>
           Sign out
-        </Button>
+        </a>
       </div>
     </>
   );
@@ -185,10 +178,13 @@ function Workspace({
 
   const conversation = useConversation(client, track, inboxShown ? threadId : null);
   const channel = selectedThread?.channel;
-  const messages = useMemo(
+  const converted = useMemo(
     () => (channel ? (conversation.page?.messages ?? []).map((message) => toMessage(message, channel)) : []),
     [conversation.page, channel],
   );
+  const [imagesLoaded, setImagesLoaded] = useState(0);
+  // An image makes the conversation taller when it arrives. A new list lets a reader who is at the end stay there.
+  const messages = useMemo(() => [...converted], [converted, imagesLoaded]);
   const headerThread = useMemo(() => selectedThread && toHeaderThread(selectedThread), [selectedThread]);
 
   const wide = useSyncExternalStore(subscribeWide, () => WIDE.matches);
@@ -450,6 +446,7 @@ function Workspace({
             </div>
             <div
               className={cn("min-h-0 min-w-0", mobilePane === "list" ? "hidden lg:flex lg:flex-col" : "flex flex-col")}
+              onLoadCapture={() => setImagesLoaded((count) => count + 1)}
             >
               <ConversationView
                 thread={headerThread}

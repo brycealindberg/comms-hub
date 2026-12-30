@@ -42,7 +42,7 @@ function Code({ children, label }: { children: string; label: string }) {
   );
 }
 
-const Name = ({ children }: { children: ReactNode }) => <strong className="font-medium">{children}</strong>;
+const Name = ({ children }: { children: ReactNode }) => <strong className="font-semibold">{children}</strong>;
 
 function Steps({ children }: { children: ReactNode }) {
   return <ol className="flex min-w-0 list-decimal flex-col gap-3 pl-5 marker:text-muted-foreground">{children}</ol>;
@@ -174,8 +174,8 @@ function Connected({ url, ownerName }: { url: string; ownerName: string }) {
           <CardDescription>You sign in with your own login. There is no key to copy.</CardDescription>
         </CardHeader>
         <CardContent>
-          <Tabs defaultValue="claude" className="gap-4">
-            <div className="min-w-0 overflow-x-auto">
+          <Tabs defaultValue="claude">
+            <div className="min-w-0 overflow-x-auto pb-2">
               <TabsList>
                 {guides.map((guide) => (
                   <TabsTrigger key={guide.id} value={guide.id}>
