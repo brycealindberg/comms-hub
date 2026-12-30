@@ -14,8 +14,13 @@ import {
   type CommsReaction,
   type CommsThread,
   type ContactsResponse,
+  type ContractorChange,
   type ContractorDraft,
   type ContractorDraftState,
+  type ContractorPerson,
+  type ContractorPersonResponse,
+  type ContractorThreadOption,
+  type CreateContractorRequest,
   type CreateWebhookRequest,
   type CreateWebhookResponse,
   type DecisionFeedbackRequest,
@@ -36,6 +41,9 @@ import {
   type GateVerdict,
   type HubHealthResponse,
   type ListContractorDraftsResponse,
+  type ListContractorsResponse,
+  type ListContractorThreadOptionsQuery,
+  type ListContractorThreadOptionsResponse,
   type ListProfilesResponse,
   type ListThreadsQuery,
   type ListThreadsResponse,
@@ -79,6 +87,8 @@ import {
   type WebhookDeliveriesResponse,
   type WebhookDelivery,
   type WebhookResponse,
+  type UpdateContractorGrantsRequest,
+  type UpdateContractorRequest,
 } from "@comms-hub/contracts";
 
 /** The public surface of `CommsHubClient`, so a demo or a real client can be swapped in. */
@@ -482,6 +492,56 @@ const CONTRACTOR_DRAFTS = [
   },
 ];
 
+const DAY = 24 * HOUR;
+
+/** Older conversations that only show when the owner chooses what to share. */
+const OLDER_CHATS: readonly (readonly [clientId: string, channel: string, title: string, sender: string, preview: string])[] = [
+  ["harbor", "whatsapp", "Harbor · Night shift", "Dana Whitfield", "Gate 2 is closed until Thursday, please use the yard entrance."],
+  ["harbor", "slack", "#depot-rollout", "Priya Raman", "The new depot goes live on the 14th. Floor plan is in the channel files."],
+  ["harbor", "gmail", "Depot insurance papers", "Priya Raman", "Attached are the signed papers for the new depot."],
+  ["harbor", "imessage", "Dana Whitfield", "Dana Whitfield", "Can you call me before the stand-up?"],
+  ["northstar", "slack", "#portal-build", "Jonas Weber", "The login page is ready for a first look."],
+  ["northstar", "whatsapp", "Northstar · Launch week", "Maya Okafor", "Moving the launch post to Wednesday morning."],
+  ["northstar", "gmail", "Photo rights for the portal", "Maya Okafor", "The photographer agreed to web use for two years."],
+  ["alder", "slack", "#alder-support", "Kenji Sato", "Two customers still see the old webhook errors."],
+  ["alder", "upwork", "Alder Systems · API docs", "Kenji Sato", "The docs contract is approved, you can start on Monday."],
+  ["unsorted", "whatsapp", "+1 555 0166", "+1 555 0166", "Hi, I got your number from a friend. Do you have time this month?"],
+  ["unsorted", "imessage", "Sam Birch", "Sam Birch", "Great to meet you at the workshop!"],
+];
+const OLDER_PROJECTS = [
+  "Signage", "Spring catalogue", "Stockroom labels", "Trade fair stand", "Help centre", "Holiday hours", "Staff handbook",
+  "Loading bay", "Price tags", "Delivery notes", "Newsletter", "Photo day", "Yard map", "Returns desk", "Van stickers",
+];
+
+const DEMO_PEOPLE: readonly (Omit<ContractorPerson, "createdAt" | "lastSeenAt" | "grants"> & {
+  readonly addedAgo: number;
+  readonly seenAgo: number | null;
+  /** Conversation id and how long ago it starts. Null shows all messages. */
+  readonly shares: readonly (readonly [threadId: string, ago: number | null])[];
+})[] = [
+  {
+    id: "robin", name: "Robin Hale", email: "robin.hale@example.com", enabled: true, mcpEnabled: true,
+    addedAgo: 40 * DAY, seenAgo: 8 * MINUTE,
+    shares: [
+      ["thr_harbor_ops", 14 * DAY], ["thr_harbor_upwork", null], ["thr_northstar_jonas", 3 * DAY], ["thr_harbor_merged", 30 * DAY],
+    ],
+  },
+  {
+    id: "ines", name: "Ines Duarte", email: "ines.duarte@example.com", enabled: true, mcpEnabled: false,
+    addedAgo: 21 * DAY, seenAgo: 2 * DAY, shares: [["thr_northstar_jonas", 21 * DAY], ["thr_older_5", 21 * DAY]],
+  },
+  {
+    id: "tomas", name: "Tomas Reyes", email: "tomas.reyes@example.com", enabled: false, mcpEnabled: false,
+    addedAgo: 90 * DAY, seenAgo: 45 * DAY, shares: [["thr_older_8", 90 * DAY]],
+  },
+  {
+    id: "noor", name: "Noor Haddad", email: "noor.haddad@example.com", enabled: true, mcpEnabled: false,
+    addedAgo: 3 * HOUR, seenAgo: null, shares: [],
+  },
+];
+
+const PEOPLE_DELAY_MS = 250;
+
 const PROFILES: ListProfilesResponse["profiles"] = [
   {
     id: "concise-pro",
@@ -606,6 +666,9 @@ export class DemoCommsHubClient implements CommsHubClientLike {
   private readonly contacts = new Map<string, CommsContact>();
   private readonly drafts = new Map<string, DraftRecord>();
   private readonly contractorDrafts = new Map<string, ContractorDraft>();
+  private readonly people = new Map<string, ContractorPerson>();
+  private readonly peopleThreads = new Map<string, ContractorThreadOption>();
+  private peopleChanges: readonly ContractorChange[] = [];
   private readonly outbox = new Map<string, OutboxRecord>();
   private readonly outboxByRequest = new Map<string, string>();
   private readonly subscribers = new Set<Subscriber>();
@@ -629,6 +692,170 @@ export class DemoCommsHubClient implements CommsHubClientLike {
         createdAt: now - ago, decidedAt: null,
       });
     }
+    this.seedPeople(now);
+  }
+
+  private seedPeople(now: number): void {
+    const older = [
+      ...OLDER_CHATS,
+      ...OLDER_PROJECTS.flatMap((project) => [
+        ["northstar", "slack", `Northstar · ${project}`, "Maya Okafor", `Notes on ${project.toLowerCase()} are ready.`],
+        ["alder", "whatsapp", `Alder · ${project}`, "Kenji Sato", `Thanks, ${project.toLowerCase()} is done.`],
+      ] as const),
+    ];
+    older.forEach(([clientId, channel, title, sender, preview], i) => {
+      this.peopleThreads.set(`thr_older_${i + 1}`, {
+        id: `thr_older_${i + 1}`, title, channel, clientId,
+        clientName: clientId === "unsorted" ? null : clientName(clientId),
+        isGroup: title !== sender, lastMessageAt: now - (i + 1) * 31 * HOUR, lastMessagePreview: preview,
+        lastMessageSender: sender, blocked: channel === "gmail" ? "email" : null,
+      });
+    });
+    for (const { addedAgo, seenAgo, shares, ...person } of DEMO_PEOPLE) {
+      const next: ContractorPerson = {
+        ...person, createdAt: now - addedAgo, lastSeenAt: seenAgo === null ? null : now - seenAgo,
+        grants: shares.map(([threadId, ago]) => ({ threadId, visibleFrom: ago === null ? 0 : now - ago })),
+      };
+      this.people.set(next.id, next);
+      this.recordChange(next, "person_added", { at: next.createdAt });
+      for (const grant of next.grants) this.recordChange(next, "thread_added", { ...grant, at: next.createdAt + MINUTE });
+      if (!next.enabled) this.recordChange(next, "access_off", { at: now - 44 * DAY });
+      if (next.mcpEnabled) this.recordChange(next, "mcp_on", { at: now - 6 * DAY });
+    }
+  }
+
+  private threadOption(id: string): ContractorThreadOption | null {
+    const thread = this.threads.get(id);
+    if (!thread) return this.peopleThreads.get(id) ?? null;
+    return {
+      id, title: thread.title, channel: thread.channel, clientId: thread.clientId,
+      clientName: thread.clientName ?? null, isGroup: thread.isGroup, lastMessageAt: thread.lastMessageAt,
+      lastMessagePreview: thread.lastMessagePreview, lastMessageSender: thread.lastMessageSender,
+      blocked: thread.channel === "gmail" ? "email"
+        : ["whatsapp", "slack", "upwork", "imessage"].includes(thread.channel) ? null : "unsupported_channel",
+    };
+  }
+
+  private recordChange(
+    person: ContractorPerson, kind: ContractorChange["kind"],
+    detail: { readonly at?: number; readonly threadId?: string; readonly visibleFrom?: number } = {},
+  ): void {
+    const change: ContractorChange = {
+      id: randomId("chg"), at: detail.at ?? Date.now(), personId: person.id, personName: person.name, kind,
+      threadId: detail.threadId ?? null,
+      threadTitle: detail.threadId ? (this.threadOption(detail.threadId)?.title ?? "Harbor · Weekend crew") : null,
+      visibleFrom: detail.visibleFrom ?? null,
+    };
+    this.peopleChanges = [change, ...this.peopleChanges].sort((a, b) => b.at - a.at).slice(0, 100);
+  }
+
+  private async peopleRequest(kind: "load" | "save", signal?: AbortSignal): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, PEOPLE_DELAY_MS));
+    checkAbort(signal);
+    const failing = typeof window === "undefined" ? null : new URLSearchParams(window.location.search).get("fail");
+    if (failing === kind) throw new CommsHubApiError(503, "demo_failure", "The hub did not answer. Try again.");
+  }
+
+  private requirePerson(id: string): ContractorPerson {
+    const person = this.people.get(id);
+    if (!person) throw new CommsHubApiError(404, "person_not_found", "This person was already removed.");
+    return person;
+  }
+
+  private checkPerson(req: UpdateContractorRequest, ownId?: string): void {
+    const email = req.email?.trim().toLowerCase();
+    if (email !== undefined && !/^\S+@\S+$/.test(email)) {
+      throw new CommsHubApiError(400, "invalid_email", "Enter a full email address.");
+    }
+    if ([...this.people.values()].some((other) => other.id !== ownId && other.email === email)) {
+      throw new CommsHubApiError(409, "email_in_use", "Someone else on the list has this email.");
+    }
+  }
+
+  async listContractors(signal?: AbortSignal): Promise<ListContractorsResponse> {
+    await this.peopleRequest("load", signal);
+    const people = [...this.people.values()];
+    const shared = new Set(people.flatMap((person) => person.grants.map((grant) => grant.threadId)));
+    return {
+      enabled: true, pageUrl: "https://work.hub.example.com", people, changes: this.peopleChanges,
+      threads: [...shared].map((id) => this.threadOption(id) ?? {
+        id, title: "", channel: "whatsapp", clientId: "", clientName: null, isGroup: false, lastMessageAt: 0,
+        lastMessagePreview: "", lastMessageSender: "", blocked: "missing",
+      }),
+    };
+  }
+
+  async listContractorThreadOptions(
+    query: ListContractorThreadOptionsQuery = {}, signal?: AbortSignal,
+  ): Promise<ListContractorThreadOptionsResponse> {
+    await this.peopleRequest("load", signal);
+    const q = query.q?.trim().toLowerCase();
+    const found = [...this.threads.keys(), ...this.peopleThreads.keys()]
+      .flatMap((id) => this.threadOption(id) ?? [])
+      .filter((t) => !query.clientId || t.clientId === query.clientId)
+      .filter((t) => !query.channel || t.channel === query.channel)
+      .filter((t) => !q || `${t.title} ${t.clientName ?? ""} ${t.lastMessageSender}`.toLowerCase().includes(q))
+      .sort((a, b) => b.lastMessageAt - a.lastMessageAt);
+    const start = Number(query.cursor ?? 0);
+    const end = start + (query.limit ?? 50);
+    return { threads: found.slice(start, end), nextCursor: end < found.length ? String(end) : null };
+  }
+
+  async createContractor(req: CreateContractorRequest, signal?: AbortSignal): Promise<ContractorPersonResponse> {
+    await this.peopleRequest("save", signal);
+    this.checkPerson(req);
+    const person: ContractorPerson = {
+      id: randomId("person"), name: req.name.trim(), email: req.email.trim().toLowerCase(), enabled: true,
+      mcpEnabled: false, createdAt: Date.now(), lastSeenAt: null, grants: [],
+    };
+    this.people.set(person.id, person);
+    this.recordChange(person, "person_added");
+    return { person };
+  }
+
+  async updateContractor(
+    personId: string, req: UpdateContractorRequest, signal?: AbortSignal,
+  ): Promise<ContractorPersonResponse> {
+    await this.peopleRequest("save", signal);
+    const old = this.requirePerson(personId);
+    this.checkPerson(req, personId);
+    const person = { ...old, ...req };
+    this.people.set(personId, person);
+    if (person.name !== old.name || person.email !== old.email) this.recordChange(person, "person_updated");
+    if (person.enabled !== old.enabled) this.recordChange(person, person.enabled ? "access_on" : "access_off");
+    if (person.mcpEnabled !== old.mcpEnabled) this.recordChange(person, person.mcpEnabled ? "mcp_on" : "mcp_off");
+    return { person };
+  }
+
+  async removeContractor(personId: string, signal?: AbortSignal): Promise<{ readonly ok: true }> {
+    await this.peopleRequest("save", signal);
+    this.recordChange(this.requirePerson(personId), "person_removed");
+    this.people.delete(personId);
+    return { ok: true };
+  }
+
+  async updateContractorGrants(
+    personId: string, req: UpdateContractorGrantsRequest, signal?: AbortSignal,
+  ): Promise<ContractorPersonResponse> {
+    await this.peopleRequest("save", signal);
+    const old = this.requirePerson(personId);
+    const { set = [], remove = [] } = req;
+    if (set.some(({ threadId }) => this.threadOption(threadId)?.blocked !== null)) {
+      throw new CommsHubApiError(400, "thread_not_shareable", "One of these conversations cannot be shared.");
+    }
+    const at = Date.now();
+    for (const grant of set) {
+      const before = old.grants.find(({ threadId }) => threadId === grant.threadId);
+      if (before?.visibleFrom === grant.visibleFrom) continue;
+      this.recordChange(old, before ? "thread_date_changed" : "thread_added", { ...grant, at });
+    }
+    for (const threadId of remove) this.recordChange(old, "thread_removed", { threadId, at });
+    const grants = new Map(old.grants.map((grant) => [grant.threadId, grant]));
+    for (const grant of set) grants.set(grant.threadId, grant);
+    for (const threadId of remove) grants.delete(threadId);
+    const person = { ...old, grants: [...grants.values()] };
+    this.people.set(personId, person);
+    return { person };
   }
 
   private seedThread(seed: SeedThread, now: number): void {
