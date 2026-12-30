@@ -1,6 +1,9 @@
 import { existsSync } from "node:fs";
-import { CommsHub, createContractorServer, createHubServer } from "@comms-hub/core";
+import { CommsHub, createContractorServer, createHubServer, shutDown } from "@comms-hub/core";
 import { loadHubWithAdaptersAsync } from "./bootstrap.ts";
+
+// WARNING: Keep this under systemd's 90 s stop limit and the 45 s that ops/watchdog-host/watchdog.ts gives a restart.
+const SHUTDOWN_LIMIT_MS = 40_000;
 
 async function main(): Promise<void> {
   const argPath = process.argv[2];
@@ -29,13 +32,8 @@ async function main(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`comms-hub shutting down (${signal})...`);
-    try {
-      await contractorServer?.close();
-      await httpServer.close();
-      await hub.stop();
-    } finally {
-      process.exit(0);
-    }
+    const servers = contractorServer ? [contractorServer, httpServer] : [httpServer];
+    process.exit(await shutDown(servers, hub, SHUTDOWN_LIMIT_MS) ? 0 : 1);
   };
 
   process.on("SIGINT", () => {

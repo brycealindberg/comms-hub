@@ -201,6 +201,16 @@ export function serverHandle(
   defaults: { readonly port: number; readonly host: string },
   beforeClose?: () => void,
 ): HubServerHandle {
+  let answering = 0;
+  const trackAnswer = (req: IncomingMessage, res: ServerResponse): void => {
+    answering += 1;
+    res.once("close", () => {
+      answering -= 1;
+      if (server.listening) return;
+      req.socket.destroySoon();
+      if (answering === 0) server.closeAllConnections();
+    });
+  };
   return {
     server,
     listen(port = defaults.port, host = defaults.host) {
@@ -211,6 +221,7 @@ export function serverHandle(
         };
         const onListening = () => {
           server.off("error", onError);
+          server.on("request", trackAnswer);
           const addr = server.address() as AddressInfo;
           const resolvedHost = addr.address === "::" ? "127.0.0.1" : addr.address;
           resolve({
@@ -231,6 +242,8 @@ export function serverHandle(
           if (err) reject(err);
           else resolve();
         });
+        // WARNING: Node waits for every open connection, also one that a client keeps reusing or never sent a request on.
+        if (answering === 0) server.closeAllConnections();
       });
     },
   };
@@ -252,6 +265,7 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
 
   const authRoutes = createAuthRoutes(hub, { fetchImpl, ...opts.googleAuth });
   const activeSseCleanups = new Set<() => void>();
+  let closing = false;
   const mcpServer = createHubMcpServer(hub);
 
   const authorizeStandard = async (req: IncomingMessage): Promise<boolean> => {
@@ -350,6 +364,7 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
     activeSseCleanups.add(cleanup);
     req.on("close", cleanup);
     res.on("close", cleanup);
+    if (closing) cleanup();
   };
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -910,6 +925,7 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
   server.headersTimeout = 66_000;
 
   return serverHandle(server, hub.config.server, () => {
+    closing = true;
     for (const cleanup of [...activeSseCleanups]) {
       cleanup();
     }
