@@ -84,6 +84,11 @@ export function toThread(view: ContractorThreadView): CommsThread {
   };
 }
 
+/** The view a visit starts on. An empty "Needs a reply" list next to an open conversation looks broken. */
+export function firstView(threads: readonly CommsThread[]): "needs-reply" | "all" {
+  return threads.some((thread) => thread.needsReply) ? "needs-reply" : "all";
+}
+
 /** The header shows labels as chips. The triage band and the participant count need data a contractor does not get. */
 export function toHeaderThread(thread: CommsThread): CommsThread {
   const labels = [thread.clientName, thread.isGroup ? "Group" : null].filter((label) => label != null);
