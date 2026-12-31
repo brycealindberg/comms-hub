@@ -192,6 +192,8 @@ export interface ContractorAttachmentView {
   readonly id: string;
   readonly name: string | null;
   readonly isImage: boolean;
+  /** False for a file that only the channel's own website has. */
+  readonly canOpen: boolean;
   readonly size: number | null;
   readonly transcript: string | null;
 }

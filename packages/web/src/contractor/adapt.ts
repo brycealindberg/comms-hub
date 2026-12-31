@@ -116,6 +116,7 @@ export function toMessage(view: ContractorMessageView, channel: ChannelId): Comm
       name: file.name ?? (file.isImage ? "Image" : file.transcript ? "Voice note" : "File"),
       mime: file.isImage ? "image/*" : null,
       size: file.size,
+      url: file.canOpen ? undefined : null,
       transcript: file.transcript,
       transcriptStatus: file.transcript ? "ok" : "none",
     })),

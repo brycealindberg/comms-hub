@@ -71,10 +71,13 @@ test("an unchanged answer keeps the old object", () => {
 test("a message keeps its reaction counts, and a file without a name gets one", () => {
   const result = toMessage(message(1, {
     reactions: [{ emoji: "👍", count: 2 }],
-    attachments: [{ id: "a", name: null, isImage: false, size: null, transcript: "Hello" }],
+    attachments: [
+      { id: "a", name: null, isImage: false, canOpen: true, size: null, transcript: "Hello" },
+      { id: "b", name: "Plan.pdf", isImage: false, canOpen: false, size: null, transcript: null },
+    ],
   }), "whatsapp");
   assert.equal(result.reactions.length, 2);
-  assert.equal(result.attachments[0]?.name, "Voice note");
+  assert.deepEqual(result.attachments.map(({ name, url }) => [name, url]), [["Voice note", undefined], ["Plan.pdf", null]]);
 });
 
 test("search marks the words as typed, also with special characters", () => {

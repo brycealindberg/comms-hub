@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   MAX_MESSAGE_FILES,
+  getChannelMeta,
   truncatePreview,
   type CommsMessage,
   type CommsThread,
@@ -210,6 +211,7 @@ export function createContractorWorkspace(hub: CommsHub) {
         id: `${message.id}.${index}`,
         name: fileName(file),
         isImage: IMAGE_TYPES.includes(file.mime ?? ""),
+        canOpen: !!file.url,
         size: file.size ?? null,
         transcript: file.transcript ?? null,
       })),
@@ -318,6 +320,10 @@ export function createContractorWorkspace(hub: CommsHub) {
       const found = messageId ? findMessageFile(person, messageId, Number(index)) : null;
       if (!found || !isSameClient(found.thread, thread)) {
         throw new Refusal(404, "file_not_found", "One of the files is not in this conversation. Attach it again");
+      }
+      if (!found.file.url) {
+        const { label } = getChannelMeta(found.thread.channel);
+        throw new Refusal(409, "files_refused", `One of the files is only on ${label}. Download it there and attach it here`);
       }
       return { id: String(id), attachmentId: found.file.id, name: fileName(found.file) ?? "File", size: found.file.size ?? 0 };
     });

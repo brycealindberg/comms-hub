@@ -161,6 +161,19 @@ test("an upload needs the page itself, a name, a channel that takes files and ro
   assert.equal((await upload("more.pdf")).status, 201);
 });
 
+test("a file that only the channel's website has is listed, but cannot be opened or attached", async (t) => {
+  const { hub, get, save, share, threadId, messageId } = await withFiles(t);
+  const { threadId: job, messageId: posted } = receive(hub, "job", { text: "", ts: NOW - 10, attachments: [file("offer", { externalId: null })] });
+  share(person("sam", [threadId, job], WHOLE));
+  const listed = async (thread: string) => (await get(`/api/threads/${thread}/messages`)).body.messages[0].attachments;
+  assert.deepEqual((await listed(threadId)).map(({ name, canOpen }: Json) => [name, canOpen]), [["brief.pdf", true]]);
+  assert.deepEqual((await listed(job)).map(({ name, canOpen }: Json) => [name, canOpen]), [["offer.pdf", false]]);
+  assert.deepEqual([messageId, posted].map((id) => hub.store.getMessageById(id)!.attachments[0]!.url), ["/api/attachments/brief", null]);
+  const refused = await save({ fileIds: [`${posted}.0`] }, undefined, job);
+  assert.deepEqual([refused.status, refused.body.code], [409, "files_refused"]);
+  assert.match(refused.body.message, /only on WhatsApp\. Download it there/);
+});
+
 test("a repeat of a saved reply returns it, and the same request id with other files does not", async (t) => {
   const { uploaded, save } = await withFiles(t);
   const [one, two] = [await uploaded("one.pdf"), await uploaded("two.pdf")];

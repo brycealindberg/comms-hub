@@ -3184,9 +3184,9 @@ export class SqliteStore {
       edits: safeJsonParse<CommsMessageEdit[]>(row.edits_json, []),
       deleted: Number(row.deleted) === 1,
       reactions: safeJsonParse<CommsReaction[]>(row.reactions_json, []),
-      // A channel lists a file without a link. The hub fetches it when somebody opens this one.
-      attachments: safeJsonParse<CommsAttachment[]>(row.attachments_json, [])
-        .map((file) => ({ ...file, url: file.url ?? `/api/attachments/${encodeURIComponent(file.id)}` })),
+      // A channel lists a file without a link. The hub fetches it by its external id when somebody opens this one.
+      attachments: safeJsonParse<CommsAttachment[]>(row.attachments_json, []).map((file) =>
+        ({ ...file, url: file.url ?? (file.externalId ? `/api/attachments/${encodeURIComponent(file.id)}` : null) })),
       truncated: Number(row.truncated) === 1,
       more: row.more ? String(row.more) : null,
       extra: safeJsonParse<Record<string, unknown> | undefined>(row.extra_json, undefined),

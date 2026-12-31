@@ -363,7 +363,7 @@ test("responses hold exactly the allowed fields and none of the owner's private 
   });
   assert.deepEqual(new Set(keyPaths({ ...messages.body, messages: plain })), new Set([
     ...["id", "threadId", "sender", "fromOwner", "sentAt", "text", "deleted", "edited", "quote", "quote.id", "quote.sender", "quote.text",
-      "attachments[].id", "attachments[].name", "attachments[].isImage", "attachments[].size", "attachments[].transcript",
+      "attachments[].id", "attachments[].name", "attachments[].isImage", "attachments[].canOpen", "attachments[].size", "attachments[].transcript",
       "reactions[].emoji", "reactions[].count"].map((name) => `messages[].${name}`), "more", "visibleFrom", "revision",
   ]));
   const draftKeys = ["id", "threadId", "text", "files[].id", "files[].name", "files[].size", "state", "changed", "sentByMe", "failed", "reason", "createdAt"];
