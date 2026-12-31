@@ -6,6 +6,7 @@ import {
   type McpJsonRpcServer,
   type McpHubBackend,
 } from "@comms-hub/cli";
+import { HubError } from "../errors.ts";
 import type { CommsHub } from "../supervisor/hub.ts";
 import { buildOpenApiDocument } from "./openapi.ts";
 
@@ -34,6 +35,13 @@ function createHubBackend(hub: CommsHub): McpHubBackend {
     performThreadAction: (threadId, req) => hub.performThreadAction(threadId, req),
     prepareMessage: (req) => hub.prepareMessage(req),
     sendMessage: (req) => hub.sendMessage(req),
+    uploadAttachment: async ({ name, mime, bytesBase64 }) =>
+      ({ attachment: await hub.saveAttachment({ name, mime, bytes: Buffer.from(bytesBase64, "base64") }) }),
+    downloadAttachment: async (id) => {
+      const file = await hub.readAttachment(id);
+      if (!file) throw new HubError(404, "attachment_not_found", `Attachment "${id}" not found`);
+      return file;
+    },
     markRead: async (threadId) => ({ thread: await hub.markThreadRead(threadId) }),
     digest: async (query) => hub.digest(query),
     listReceipts: async (query) => hub.store.listReceipts(query),

@@ -194,11 +194,11 @@ test("every attached file is sent, in order, and a half-sent message is never re
   const s = await setup(t, [row(1)]);
   await s.worker.runTick();
   const threadId = s.hub.listThreads({ channel: "imessage" }).threads[0]!.id;
-  const send = async () => {
+  const send = async (confirmations?: { readonly resendOk: true }) => {
     const files = await Promise.all(["one.png", "two.png"].map((name) =>
       s.hub.saveAttachment({ bytes: Buffer.from(name), name, mime: "image/png" })));
     const draft = await s.hub.prepareMessage({ threadId, text: "Here you go", attachmentIds: files.map((f) => f.id) });
-    await s.hub.sendMessage({ draftId: draft.draftId, clientRequestId: randomUUID(), textHash: draft.textHash });
+    await s.hub.sendMessage({ draftId: draft.draftId, clientRequestId: randomUUID(), textHash: draft.textHash, confirmations });
     await s.worker.runTick();
     return s.hub.store.getOutboxByDraftId(draft.draftId)!;
   };
@@ -207,8 +207,9 @@ test("every attached file is sent, in order, and a half-sent message is never re
   assert.equal(fs.statSync(s.sendFilesDir).mode & 0o077, 0);
   assert.deepEqual(s.messages().find((m) => m.isFromMe)!.attachments.map((a) => a.name), ["one.png", "two.png"]);
 
+  await assert.rejects(send(), { code: "gate_denied" }, "the same files again count as the same message");
   s.outcomes.push("sent", "failed_before_send");
-  const half = await send();
+  const half = await send({ resendOk: true });
   assert.equal(half.state, "uncertain");
   assert.match(half.error!, /Sent 1 of 2 files/);
 });

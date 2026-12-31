@@ -1,6 +1,7 @@
 import type {
   ApproveContractorDraftRequest,
   ApproveContractorDraftResponse,
+  CommsThread,
   ContractorDraft,
   ContractorDraftState,
   GateApprovals,
@@ -64,6 +65,7 @@ function toPublic(hub: CommsHub, draft: ContractorDraftRecord): ContractorDraft 
     threadTitle: thread?.title ?? "",
     channel: thread?.channel ?? "",
     text: draft.text,
+    files: draft.files.map(({ attachmentId, name, size }) => ({ id: attachmentId, name, size })),
     state: draft.state,
     sentText: draft.sentText,
     sentByContractor: draft.state === "approved" && isSentByContractor(attempt?.source),
@@ -120,21 +122,44 @@ function approvedRecipient(hub: CommsHub, threadId: string, approved: unknown): 
   return current;
 }
 
-/** `source` is not part of the request, so no caller of the API can set it. */
+/** Client A's file must not end up with client B. Conversations without a client share nothing. */
+export const isSameClient = (a: CommsThread, b: CommsThread): boolean =>
+  a.id === b.id || (a.clientId !== "unsorted" && a.clientId === b.clientId);
+
+/** The message a file came from can be deleted, or either conversation can move to another client, while the draft waits. */
+function requireFilesStillFit(hub: CommsHub, { threadId, files }: ContractorDraftRecord): void {
+  const thread = hub.store.getThread(threadId);
+  for (const { id, attachmentId, name } of files) {
+    if (id === attachmentId) continue; // An upload, which belongs to this conversation.
+    const messageId = hub.store.getAttachment(attachmentId)?.messageId;
+    const message = messageId ? hub.store.getMessageById(messageId) : null;
+    const from = message && !message.deleted ? hub.store.getThread(message.threadId) : null;
+    if (!thread || !from || !isSameClient(thread, from)) {
+      throw new HubError(409, "draft_files_changed", `"${name}" was deleted or belongs to another client now. Not sent`);
+    }
+  }
+}
+
+/**
+ * `source` is not part of the request, so no caller of the API can set it. `requireStillAllowed` throws when the contractor
+ * who sends lost their access while the files were loaded.
+ */
 export async function approveContractorDraft(
   hub: CommsHub, id: string, body: unknown, source: "contractor" | ContractorSendSource = "contractor",
+  requireStillAllowed?: () => void,
 ): Promise<ApproveContractorDraftResponse> {
   requireEnabled(hub);
   const { threadId, text, recipient, clientRequestId, confirmations, overrideStyleReason } =
     requireObject<ApproveContractorDraftRequest>(body);
   if (typeof threadId !== "string" || !threadId) throw new HubError(400, "invalid_request", "threadId is required");
-  if (typeof text !== "string" || !text.trim()) throw new HubError(400, "invalid_request", "text is required");
+  if (typeof text !== "string") throw new HubError(400, "invalid_request", "text is required");
   if (typeof clientRequestId !== "string" || !UUID_RE.test(clientRequestId)) {
     throw new HubError(400, "invalid_client_request_id", "clientRequestId must be a valid UUID");
   }
 
   hub.store.releaseFailedContractorDrafts();
   const draft = requireDraft(hub, id);
+  if (!text.trim() && draft.files.length === 0) throw new HubError(400, "invalid_request", "text is required");
   const repeated = firstResult(hub, draft, clientRequestId, text);
   if (repeated) return repeated;
   if (draft.state !== "pending") throw alreadyDecided(draft);
@@ -145,6 +170,7 @@ export async function approveContractorDraft(
   const isUnchanged = hub.store.threadHeadSeq(draft.threadId) === draft.threadHead;
   const prepared = await hub.prepareMessage({
     threadId: draft.threadId, text, sinceMessageId: (isUnchanged && draft.sinceMessageId) || SAW_NO_MESSAGE, source,
+    attachmentIds: draft.files.map(({ attachmentId }) => attachmentId),
     ...(answered && { replyToId: answered.messageId, replyMode: "reply" as const }),
   }, id, answered?.address);
   if (prepared.verdict.hardBlocked) return { draft: toPublic(hub, draft), prepared };
@@ -160,6 +186,9 @@ export async function approveContractorDraft(
 
   let claimed = false;
   try {
+    // WARNING: Loading the files took time. Nothing may wait between these checks and the claim.
+    requireStillAllowed?.();
+    requireFilesStillFit(hub, draft);
     claimed = hub.store.claimContractorDraft(id, threadId, text, prepared.draftId, hub.nowFn());
   } finally {
     if (!claimed) retirePrepared(hub, prepared.draftId);

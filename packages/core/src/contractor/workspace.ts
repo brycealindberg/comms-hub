@@ -1,11 +1,16 @@
 import { randomUUID } from "node:crypto";
 import {
+  MAX_MESSAGE_FILES,
+  getChannelMeta,
   truncatePreview,
   type CommsMessage,
   type CommsThread,
+  type ContractorDraftFile,
   type ContractorDraftsResponse,
   type ContractorDraftView,
   type ContractorDraftViewResponse,
+  type ContractorFileResponse,
+  type ContractorFilesResponse,
   type ContractorMe,
   type ContractorMessagesResponse,
   type ContractorMessageView,
@@ -21,17 +26,19 @@ import {
 import { HubError } from "../errors.ts";
 import { computeTextHash } from "../policy/gate.ts";
 import {
-  CONTRACTOR_CHANNELS, type ContractorDraftRecord, type ContractorGrantRecord, type ContractorPersonRecord,
+  CONTRACTOR_CHANNELS, type ContractorDraftFileRecord, type ContractorDraftRecord, type ContractorGrantRecord, type ContractorPersonRecord,
 } from "../store/sqliteStore.ts";
 import { UUID_RE, type CommsHub } from "../supervisor/hub.ts";
 import {
-  approveContractorDraft, isSentByContractor, SENT_BY_AI_TOOL, SENT_BY_CONTRACTOR, type ContractorSendSource,
+  approveContractorDraft, isSameClient, isSentByContractor, SENT_BY_AI_TOOL, SENT_BY_CONTRACTOR, type ContractorSendSource,
 } from "./approvals.ts";
 import { mailRecipient } from "./recipient.ts";
 import { fileName, messageBody, messagePreview, safeName, type Names } from "./redact.ts";
 
 export const MAX_CONTRACTOR_DRAFT_CHARS = 8_000;
 export const MAX_WAITING_DRAFTS = 100;
+/** Uploads stay on the hub's disk, so one person cannot fill it. */
+export const MAX_UPLOAD_BYTES_PER_DAY = 500 * 1024 * 1024;
 const MAX_PAGE_SIZE = 100;
 const DEFAULT_PAGE_SIZE = 50;
 const MAX_QUERY_CHARS = 200;
@@ -40,9 +47,13 @@ const MAX_CHECKED_MATCHES = 1_000;
 const SEND_CHECKS = ["raceOk", "resendOk", "moneyOk", "overrideReason"] as const;
 /** Makes the race check ask, whatever the conversation holds now. */
 const NEVER_THE_HEAD = -1;
+const UNREADABLE_FILE = "A file in this reply could not be read. Take the reply back and attach the file again";
 /** The hub's own words can hold an address. */
 const SEND_REFUSALS: Readonly<Record<string, string>> = {
   draft_thread_changed: "This draft now belongs to another conversation. Open it there and check it again",
+  attachment_not_found: UNREADABLE_FILE,
+  attachment_unreadable: UNREADABLE_FILE,
+  draft_files_changed: "A file in this reply is not shared with you any more. Take the reply back and attach it again",
   draft_recipient_changed: "This reply would now go to someone else. Check who it goes to, then send it again",
 };
 /** What an AI tool is told, by the state of the draft after it tried to send. */
@@ -90,7 +101,6 @@ export class Refusal extends Error {
 }
 
 export const notFound = () => new Refusal(404, "not_found", "Not found");
-export const draftTooLong = () => new Refusal(413, "too_large", "This draft is too long");
 
 /** What an AI tool learns about a send. `note` says in plain words what happened and what it may do next. */
 export interface AiToolSendResult {
@@ -103,6 +113,12 @@ type SendRequest = Partial<Record<keyof SendContractorDraftRequest, unknown>>;
 interface AllowedThread {
   readonly thread: CommsThread;
   readonly visibleFrom: number;
+}
+
+export interface UploadedFile {
+  readonly bytes: Uint8Array;
+  readonly name: string;
+  readonly mime?: string;
 }
 
 export interface ContractorFile {
@@ -139,6 +155,9 @@ export function createContractorWorkspace(hub: CommsHub) {
   const ownerName = hub.config.ownerNames?.[0] ?? "Owner";
 
   /** WARNING: A merged thread answers to its old id, so the check must use the id the store returns. */
+  /** Uploads that are being written now, by person. They count, so several at once cannot pass the daily limit. */
+  const arrivingBytes = new Map<string, number>();
+
   const findThread = (person: ContractorPersonRecord, requestedId: string): AllowedThread | null => {
     const thread = store.getThread(requestedId);
     const visibleFrom = thread && CONTRACTOR_CHANNELS.includes(thread.channel)
@@ -192,6 +211,7 @@ export function createContractorWorkspace(hub: CommsHub) {
         id: `${message.id}.${index}`,
         name: fileName(file),
         isImage: IMAGE_TYPES.includes(file.mime ?? ""),
+        canOpen: !!file.url,
         size: file.size ?? null,
         transcript: file.transcript ?? null,
       })),
@@ -235,8 +255,11 @@ export function createContractorWorkspace(hub: CommsHub) {
       unreadCount: store.countUnreadForContractor(person.id, grant),
       waitingDraftCount,
       replyTo: replyTo(person, thread),
+      filesRefused: hub.fileRefusal(thread),
     };
   };
+
+  const fileView = ({ id, name, size }: ContractorDraftFile): ContractorDraftFile => ({ id, name, size });
 
   const draftView = (draft: ContractorDraftRecord): ContractorDraftView => {
     const attempt = draft.outboxDraftId ? store.getOutboxByDraftId(draft.outboxDraftId) : null;
@@ -247,6 +270,7 @@ export function createContractorWorkspace(hub: CommsHub) {
       id: draft.id,
       threadId: draft.threadId,
       text: draft.text,
+      files: draft.files.map(fileView),
       state: draft.state === "rejected" ? "not_approved"
         : draft.state === "withdrawn" ? "withdrawn"
         : waiting ? "waiting"
@@ -268,6 +292,46 @@ export function createContractorWorkspace(hub: CommsHub) {
     return draft;
   };
 
+  const findMessage = (person: ContractorPersonRecord, messageId: string) => {
+    const threadId = store.getMessageById(messageId)?.threadId;
+    const allowed = threadId ? findThread(person, threadId) : null;
+    const message = allowed && store.getVisibleMessage(allowed.thread, allowed.visibleFrom, messageId);
+    return allowed && message && !message.deleted ? { thread: allowed.thread, message } : null;
+  };
+
+  /** WARNING: The hub's own file ids are not checked anywhere else, so an id that is not found here must never go further. */
+  const findMessageFile = (person: ContractorPersonRecord, messageId: string, index: number) => {
+    const found = findMessage(person, messageId);
+    const file = found?.message.attachments[index];
+    return found && file && store.getAttachment(file.id)?.messageId === found.message.id ? { thread: found.thread, file } : null;
+  };
+
+  /** Whatever the person or their AI tool names. */
+  const requireDraftFiles = (person: ContractorPersonRecord, thread: CommsThread, fileIds: unknown): ContractorDraftFileRecord[] => {
+    if (fileIds === undefined) return [];
+    if (!Array.isArray(fileIds) || fileIds.length > MAX_MESSAGE_FILES || new Set(fileIds).size !== fileIds.length) {
+      throw new Refusal(400, "invalid_files", `Attach at most ${MAX_MESSAGE_FILES} different files`);
+    }
+    const uploaded = store.listContractorFiles(person.id, thread.id, { unused: false });
+    const files = fileIds.map((id): ContractorDraftFileRecord => {
+      const own = uploaded.find((file) => file.id === id);
+      if (own) return own;
+      const [, messageId, index] = /^([\w-]+)\.(\d{1,4})$/.exec(String(id)) ?? [];
+      const found = messageId ? findMessageFile(person, messageId, Number(index)) : null;
+      if (!found || !isSameClient(found.thread, thread)) {
+        throw new Refusal(404, "file_not_found", "One of the files is not in this conversation. Attach it again");
+      }
+      if (!found.file.url) {
+        const { label } = getChannelMeta(found.thread.channel);
+        throw new Refusal(409, "files_refused", `One of the files is only on ${label}. Download it there and attach it here`);
+      }
+      return { id: String(id), attachmentId: found.file.id, name: fileName(found.file) ?? "File", size: found.file.size ?? 0 };
+    });
+    const refusal = hub.fileRefusal(thread, { files });
+    if (files.length > 0 && refusal) throw new Refusal(409, "files_refused", refusal);
+    return files;
+  };
+
   /** A repeat is safe: a draft that was decided is answered as it is now. */
   const send = async (
     person: ContractorPersonRecord, draftId: unknown, source: ContractorSendSource,
@@ -276,13 +340,26 @@ export function createContractorWorkspace(hub: CommsHub) {
     if (!person.canSend) throw new Refusal(403, "sending_off", `${ownerName} approves your replies before they go out`);
     // A reply that a queue could not deliver waits again. Without this it would skip the question about the person's name.
     store.releaseFailedContractorDrafts();
-    const { id, text, state } = requireOwnDraft(person, draftId);
+    const { id, text, files, state } = requireOwnDraft(person, draftId);
     const isConfirmed = (check: ContractorSendCheck) => Array.isArray(confirmed) && confirmed.includes(check);
     const answer = (confirm: readonly ContractorSendCheck[] = [], needsOwner = false) =>
       ({ draft: draftView(store.getContractorDraft(id)!), confirm, needsOwner });
-    const inText = new Set(wordsOf(text));
+    const inText = new Set([text, ...files.map(({ name }) => name)].flatMap(wordsOf));
     const isNamed = wordsOf(person.name).some((word) => word.length > 1 && inText.has(word));
     if (state === "pending" && isNamed && !isConfirmed("ownName")) return answer(["ownName"]);
+    const requireStillAllowed = () => {
+      const now = store.getContractorPerson(person.id);
+      if (!now?.enabled || !now.canSend || (source === SENT_BY_AI_TOOL && !(now.mcpEnabled && now.aiCanSend))) {
+        throw new Refusal(403, "sending_off", "Not sent. Sending was turned off for this account");
+      }
+      requireOwnDraft(now, id);
+      // By the stored file, because a sync can split a message, and then the file has another place.
+      const isShared = ({ id: fileId, attachmentId }: ContractorDraftFileRecord) => {
+        const messageId = fileId === attachmentId ? null : store.getAttachment(attachmentId)?.messageId;
+        return messageId === null || (messageId !== undefined && findMessage(now, messageId) !== null);
+      };
+      if (!files.every(isShared)) throw new HubError(409, "draft_files_changed", "A file in this reply is not shared any more");
+    };
     try {
       const { prepared } = await approveContractorDraft(hub, id, {
         threadId, text, recipient, clientRequestId: randomUUID(),
@@ -290,7 +367,7 @@ export function createContractorWorkspace(hub: CommsHub) {
           raceOk: isConfirmed("raceOk"), resendOk: isConfirmed("resendOk"), moneyOk: isConfirmed("moneyOk"),
           ...(isConfirmed("overrideReason") && { overrideReason: `Confirmed by ${person.name}` }),
         },
-      }, source);
+      }, source, requireStillAllowed);
       if (!prepared) return answer();
       const { hardBlocked, requiredConfirmations } = prepared.verdict;
       const confirm = SEND_CHECKS.filter((check) => requiredConfirmations.includes(check));
@@ -300,7 +377,7 @@ export function createContractorWorkspace(hub: CommsHub) {
       if (!(err instanceof HubError)) throw err;
       if (err.code === "draft_already_decided") return answer();
       if (store.getContractorDraft(id)?.state !== "pending") throw err;
-      const refusal = SEND_REFUSALS[err.code];
+      const refusal = err.code === "files_refused" ? err.message : SEND_REFUSALS[err.code];
       if (!refusal) console.error("comms-hub: a contractor's reply was not sent:", err);
       throw new Refusal(409, refusal ? err.code : "not_sent", refusal ?? "It was not sent. Try again in a moment");
     }
@@ -353,15 +430,17 @@ export function createContractorWorkspace(hub: CommsHub) {
 
     saveDraft(
       person: ContractorPersonRecord, threadId: unknown,
-      { text, clientRequestId, lastShownMessageId }: Partial<Record<keyof SaveContractorDraftRequest, unknown>>,
+      { text, fileIds, clientRequestId, lastShownMessageId }: Partial<Record<keyof SaveContractorDraftRequest, unknown>>,
     ): ContractorDraftViewResponse & { readonly created: boolean } {
-      if (typeof text !== "string" || !text.trim()) throw new Refusal(400, "invalid_text", "Write a reply first");
-      if (text.length > MAX_CONTRACTOR_DRAFT_CHARS) throw draftTooLong();
+      const hasFiles = Array.isArray(fileIds) && fileIds.length > 0;
+      if (typeof text !== "string" || (!text.trim() && !hasFiles)) throw new Refusal(400, "invalid_text", "Write a reply first");
+      if (text.length > MAX_CONTRACTOR_DRAFT_CHARS) throw new Refusal(413, "too_large", "This draft is too long");
       if (typeof clientRequestId !== "string" || !UUID_RE.test(clientRequestId)) {
         throw new Refusal(400, "invalid_client_request_id", "clientRequestId must be a valid UUID");
       }
       const allowed = requireThread(person, threadId);
       const { thread, visibleFrom } = allowed;
+      const files = requireDraftFiles(person, thread, fileIds);
       // A repeat of a request that was saved gets the same draft back, also when there is no one to answer any more.
       if (thread.channel === "gmail" && !store.hasContractorDraft(person.id, clientRequestId) && !mailRecipient(store, thread)) {
         throw new Refusal(409, "no_recipient",
@@ -375,6 +454,7 @@ export function createContractorWorkspace(hub: CommsHub) {
         threadId: thread.id,
         text,
         textHash: computeTextHash(text),
+        files,
         sinceMessageId: latestId,
         threadHead: sawLatest ? store.threadHeadSeq(thread.id) : NEVER_THE_HEAD,
         clientRequestId,
@@ -385,10 +465,44 @@ export function createContractorWorkspace(hub: CommsHub) {
           `You already have ${MAX_WAITING_DRAFTS} drafts waiting for approval. Withdraw one first`);
       }
       const { draft, created } = saved;
-      if (draft.text !== text || draft.threadId !== thread.id || (!created && draft.createdAt < visibleFrom)) {
+      const hasSameFiles = draft.files.map(({ id }) => id).join() === files.map(({ id }) => id).join();
+      if (draft.text !== text || !hasSameFiles || draft.threadId !== thread.id || (!created && draft.createdAt < visibleFrom)) {
         throw new Refusal(409, "client_request_id_conflict", "This request id was already used for another draft");
       }
       return { draft: draftView(draft), created };
+    },
+
+    /** The upload belongs to this one conversation. Nothing is sent. */
+    async uploadFile(
+      person: ContractorPersonRecord, threadId: unknown, { bytes, name, mime }: UploadedFile,
+    ): Promise<ContractorFileResponse> {
+      const { thread } = requireThread(person, threadId);
+      const refusal = hub.fileRefusal(thread, { files: [{ name, size: bytes.byteLength }] });
+      if (refusal) throw new Refusal(409, "files_refused", refusal);
+      const arriving = arrivingBytes.get(person.id) ?? 0;
+      const uploaded = store.contractorBytesUploadedSince(person.id, hub.nowFn() - 86_400_000);
+      if (uploaded + arriving + bytes.byteLength > MAX_UPLOAD_BYTES_PER_DAY) {
+        throw new Refusal(429, "upload_limit", "You uploaded a lot today. Try again tomorrow");
+      }
+      arrivingBytes.set(person.id, arriving + bytes.byteLength);
+      try {
+        const saved = await hub.saveAttachment({ bytes, name, mime, skipTranscription: true });
+        // Writing the file takes time, and the conversation can be taken away or merged meanwhile.
+        store.addContractorFile({
+          attachmentId: saved.id, personId: person.id, threadId: requireThread(person, threadId).thread.id, createdAt: hub.nowFn(),
+        });
+        return { file: { id: saved.id, name: saved.name ?? name, size: bytes.byteLength } };
+      } catch (err) {
+        if (err instanceof HubError) throw new Refusal(err.status, "file_refused", `"${name}" could not be added: ${err.message}`);
+        throw err;
+      } finally {
+        arrivingBytes.set(person.id, arrivingBytes.get(person.id)! - bytes.byteLength);
+      }
+    },
+
+    listFiles(person: ContractorPersonRecord, threadId: unknown): ContractorFilesResponse {
+      const { thread } = requireThread(person, threadId);
+      return { files: store.listContractorFiles(person.id, thread.id, { unused: true }).map(fileView) };
     },
 
     listDrafts: (person: ContractorPersonRecord): ContractorDraftsResponse =>
@@ -469,12 +583,9 @@ export function createContractorWorkspace(hub: CommsHub) {
 
     async loadFile(person: ContractorPersonRecord, messageId: string, index: number): Promise<ContractorFile> {
       const findFile = () => {
-        const threadId = store.getMessageById(messageId)?.threadId;
-        const allowed = threadId ? findThread(person, threadId) : null;
-        const message = allowed && store.getVisibleMessage(allowed.thread, allowed.visibleFrom, messageId);
-        const file = message && !message.deleted ? message.attachments[index] : undefined;
-        if (!message || !file || store.getAttachment(file.id)?.messageId !== message.id) throw notFound();
-        return file;
+        const found = findMessageFile(person, messageId, index);
+        if (!found) throw notFound();
+        return found.file;
       };
       const file = findFile();
       const loaded = await hub.readAttachment(file.id).catch(() => null);

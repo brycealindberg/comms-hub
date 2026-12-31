@@ -388,7 +388,7 @@ test("Streamable HTTP MCP lists tools, reads resources and sends only through pr
   assert.deepEqual((await call("ping")).result, {});
   const tools = (await call("tools/list")).result as { tools: { name: string }[]; nextCursor?: string };
   assert.equal(tools.nextCursor, undefined);
-  assert.equal(tools.tools.length, 22);
+  assert.equal(tools.tools.length, 24);
 
   const read = await tool("comms_read_thread", { threadId: thread!.id });
   const [first] = read.value.messages as { id: string; text: string; links: string[] }[];

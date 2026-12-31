@@ -1,5 +1,6 @@
 import type {
   ChannelId,
+  ContractorDraftFile,
   ContractorDraftView,
   ContractorMeResponse,
   ContractorMessageView,
@@ -56,14 +57,14 @@ const THREADS: readonly DemoThread[] = [
     unread: 2,
     messages: [
       { from: "Maya Okafor", ago: 26 * HOUR, text: "The new dashboard is on staging. Here is how the first screen looks.", more: {
-        attachments: [{ id: "demo-image", name: "dashboard.svg", isImage: true, size: 48_200, transcript: null }],
+        attachments: [{ id: "demo-image", name: "dashboard.svg", isImage: true, canOpen: true, size: 48_200, transcript: null }],
       } },
       { from: OWNER, ago: 25 * HOUR, text: "Looks good. Can we make the *totals* a bit bigger?", more: { reactions: [{ emoji: "👍", count: 2 }] } },
       { from: "Maya Okafor", ago: 24.5 * HOUR, text: "Sure, I'll change it.", more: {
         quote: { id: "demo-portal-1", sender: OWNER, text: "Looks good. Can we make the *totals* a bit bigger?" },
       } },
       { from: "Tomas Lind", ago: 3 * HOUR, text: "", more: {
-        attachments: [{ id: "demo-voice", name: "voice-note.ogg", isImage: false, size: 91_000, transcript: "Hey, quick one. The export button does nothing on my phone, can you check it before Thursday?" }],
+        attachments: [{ id: "demo-voice", name: "voice-note.ogg", isImage: false, canOpen: true, size: 91_000, transcript: "Hey, quick one. The export button does nothing on my phone, can you check it before Thursday?" }],
       } },
       { from: "Maya Okafor", ago: 38 * MINUTE, text: "I can see it on my phone too. When do you think it will be fixed?\n\n- iPhone, Safari\n- the *CSV export* button", more: { edited: true } },
     ],
@@ -101,7 +102,7 @@ const THREADS: readonly DemoThread[] = [
     decision: ["waiting_on_other", 2],
     messages: [
       { from: "Kenji Sato", ago: 4 * DAY, text: "Here are the notes for the API change.", more: {
-        attachments: [{ id: "demo-file", name: "api-notes.pdf", isImage: false, size: 312_000, transcript: null }],
+        attachments: [{ id: "demo-file", name: "api-notes.pdf", isImage: false, canOpen: true, size: 312_000, transcript: null }],
       } },
       { from: OWNER, ago: 3 * DAY, text: "Got them, we will start on Monday." },
     ],
@@ -149,7 +150,7 @@ function draft(
   more: Partial<ContractorDraftView> = {},
 ): Omit<ContractorDraftView, "id"> {
   return {
-    threadId, createdAt: Date.now() - ago, state, text, changed: false, sentByMe: false, failed: false, reason: null, ...more,
+    threadId, createdAt: Date.now() - ago, state, text, files: [], changed: false, sentByMe: false, failed: false, reason: null, ...more,
   };
 }
 
@@ -169,6 +170,7 @@ export class DemoContractorClient implements ContractorClient {
   private readonly startedAt = Date.now();
   private readonly unread = new Map(THREADS.map(({ id, unread }) => [id, unread ?? 0]));
   private readonly saved = new Map<string, ContractorDraftView>();
+  private readonly files = new Map<string, ContractorDraftFile>();
   private list = demoDrafts();
   private readonly mcpUrl: string | null;
   private readonly canSend: boolean;
@@ -237,6 +239,7 @@ export class DemoContractorClient implements ContractorClient {
         unreadCount: this.unread.get(thread.id) ?? 0,
         waitingDraftCount: this.list.filter((d) => d.threadId === thread.id && d.state === "waiting").length,
         replyTo: this.replyTo(thread),
+        filesRefused: thread.channel === "upwork" ? "Upwork takes files only on its own website" : null,
       };
     }).sort((a, b) => (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0));
     return {
@@ -266,7 +269,15 @@ export class DemoContractorClient implements ContractorClient {
     return { drafts: this.list };
   }
 
-  async saveDraft(threadId: string, { text, clientRequestId }: SaveContractorDraftRequest) {
+  async uploadFile(threadId: string, { name, size }: File): Promise<ContractorDraftFile> {
+    this.find(threadId);
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    const file = { id: `demo-file-${crypto.randomUUID()}`, name, size };
+    this.files.set(file.id, file);
+    return file;
+  }
+
+  async saveDraft(threadId: string, { text, fileIds = [], clientRequestId }: SaveContractorDraftRequest) {
     const known = this.saved.get(clientRequestId);
     if (known) return known;
     const thread = this.find(threadId);
@@ -276,6 +287,7 @@ export class DemoContractorClient implements ContractorClient {
     const saved: ContractorDraftView = {
       ...draft(thread.id, 0, "waiting", text),
       id: `demo-draft-${clientRequestId}`,
+      files: fileIds.flatMap((id) => this.files.get(id) ?? []),
     };
     this.saved.set(clientRequestId, saved);
     this.list = [saved, ...this.list];

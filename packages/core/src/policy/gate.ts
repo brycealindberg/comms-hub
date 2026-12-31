@@ -791,7 +791,7 @@ export class PolicyGate {
       accountId: input.thread.accountId,
       externalThreadId: input.thread.externalId,
       text: input.text,
-      attachmentIds: input.attachmentIds,
+      files: this.store.fileKeys(input.attachmentIds ?? []),
     });
     const normLen = normalizeForMatching(input.text).replace(/\s+/g, " ").trim().length;
     const isShort =

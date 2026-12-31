@@ -184,6 +184,11 @@ test("Matrix keeps Instagram to one event per send so pacing limits hold", async
   await collect(adapter.syncSince(null));
   assert.equal((await adapter.send(request({ attachments: [image, image] }))).outcome, "failed_before_send");
   assert.equal((await adapter.send(request({ text: "Look", attachments: [image] }))).outcome, "failed_before_send");
+  const refused = (count: number, hasText: boolean) =>
+    adapter.refuseFiles({ files: Array(count).fill({ name: image.name, size: 4 }), hasText });
+  assert.deepEqual([refused(0, true), refused(1, false)], [null, null]);
+  for (const refusal of [refused(2, false), refused(1, true)]) assert.match(refusal!, /one attachment or text at a time/);
+  assert.equal(fixture("whatsapp").adapter.refuseFiles({ files: [{ name: "a", size: 1 }, { name: "b", size: 1 }], hasText: true }), null);
   assert.equal(uploads().length, 0);
   assert.equal((await adapter.send(request({ attachments: [image] }))).outcome, "sent");
   assert.equal(sends().length, 1);

@@ -169,7 +169,7 @@ test("approving goes through the policy, sends the owner's exact text once, and 
   const { enabled, drafts } = await client.listContractorDrafts({ state: "pending" });
   assert.equal(enabled, true);
   assert.deepEqual(drafts, [{
-    id: draftId, personId: "sam", personName: "Sam Example", threadId, threadTitle: "Ana Lopez", channel: "whatsapp", text,
+    id: draftId, personId: "sam", personName: "Sam Example", threadId, threadTitle: "Ana Lopez", channel: "whatsapp", text, files: [],
     state: "pending", sentText: null, sentByContractor: false, sentByAiTool: false, recipient: null, delivery: null, reason: null, createdAt: NOW,
     decidedAt: null,
   }]);
@@ -585,7 +585,7 @@ test("rejecting tells the contractor why, and the draft can no longer be approve
   const { draft } = await client.rejectContractorDraft(draftId, { reason: " Ana already knows. " });
   assert.deepEqual([draft.state, draft.reason, draft.decidedAt], ["rejected", "Ana already knows.", NOW]);
   assert.deepEqual((await get("/api/drafts")).body.drafts, [
-    { id: draftId, threadId, text, state: "not_approved", changed: false, sentByMe: false, failed: false, reason: "Ana already knows.", createdAt: NOW },
+    { id: draftId, threadId, text, files: [], state: "not_approved", changed: false, sentByMe: false, failed: false, reason: "Ana already knows.", createdAt: NOW },
   ]);
   await assert.rejects(client.approveContractorDraft(draftId, { threadId, text, clientRequestId: randomUUID() }), refusedWith(409, "draft_already_decided"));
   await assert.rejects(client.rejectContractorDraft(draftId), refusedWith(409, "draft_already_decided"));
@@ -674,7 +674,7 @@ test("a draft that waits stays on both lists, however many newer ones there are"
   const { hub, get, client, share, threadId, draftId } = await withDraft(t);
   const gone = receive(hub, "gone", { text: "Hello" }).threadId;
   const add = (thread: string, personId: string, createdAt: number) => hub.store.addContractorDraft({
-    personId, personName: personId, threadId: thread, text: "Hi", textHash: "", sinceMessageId: null, threadHead: 0,
+    personId, personName: personId, threadId: thread, text: "Hi", textHash: "", files: [], sinceMessageId: null, threadHead: 0,
     clientRequestId: randomUUID(), createdAt,
   }, 100)!.draft.id;
   const decided = Array.from({ length: 402 }, (_, i) => {

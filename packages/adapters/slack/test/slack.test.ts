@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,14 +13,9 @@ import {
 } from "../src/index.ts";
 
 interface RecordedUpload {
-  readonly workspace: string | null;
-  readonly channel: string | null;
-  readonly threadTs: string | null;
-  readonly initialComment: string | null;
-  readonly filename: string | null;
-  readonly fileBytes: Uint8Array;
-  readonly fileMime: string;
-  readonly contentTypeHeader: string | null;
+  readonly body: Record<string, unknown>;
+  readonly contentType: string | null;
+  readonly key: string | null;
 }
 
 interface FakeSlackState {
@@ -36,6 +32,8 @@ function createFakeSlackBridge(opts: {
   readonly channels?: readonly Record<string, unknown>[];
   readonly messagesByKey?: Readonly<Record<string, readonly Record<string, unknown>[]>>;
   readonly messageActions?: boolean;
+  /** Stands in for the answer to the nth upload. The live bridge answers with the file and no message time. */
+  readonly onUpload?: (count: number) => Response | undefined;
 } = {}): { readonly fetchImpl: FetchLike; readonly state: FakeSlackState } {
   const expectedApiKey = opts.apiKey ?? "test-slack-key";
   const expectedBearer = opts.bearerToken ?? null;
@@ -193,33 +191,10 @@ function createFakeSlackBridge(opts: {
     }
 
     if (parsed.pathname === "/files/upload" && method === "POST") {
-      assert.ok(
-        init?.body instanceof FormData,
-        "Slack attachment upload MUST use multipart FormData, never base64 JSON",
-      );
-      const form = init.body;
-      const filePart = form.get("file");
-      assert.ok(filePart instanceof Blob, "multipart form must include binary Blob 'file' part");
-      const fileBytes = new Uint8Array(await filePart.arrayBuffer());
-      state.uploads.push({
-        workspace: typeof form.get("workspace") === "string" ? (form.get("workspace") as string) : null,
-        channel: typeof form.get("channel") === "string" ? (form.get("channel") as string) : null,
-        threadTs: typeof form.get("thread_ts") === "string" ? (form.get("thread_ts") as string) : null,
-        initialComment:
-          typeof form.get("initial_comment") === "string"
-            ? (form.get("initial_comment") as string)
-            : null,
-        filename: typeof form.get("filename") === "string" ? (form.get("filename") as string) : null,
-        fileBytes,
-        fileMime: filePart.type,
-        contentTypeHeader: headers.get("Content-Type"),
-      });
-      const seq = state.nextTsSeq++;
-      return Response.json({
-        ok: true,
-        ts: `1734569${seq}.000200`,
-        file: { id: `F${seq}` },
-      });
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      state.uploads.push({ body, contentType: headers.get("Content-Type"), key: headers.get("Idempotency-Key") });
+      return opts.onUpload?.(state.uploads.length) ??
+        Response.json({ ok: true, files: [{ id: `F${state.uploads.length}`, title: body.filename }] });
     }
 
     if (parsed.pathname === "/react" && method === "POST") {
@@ -372,81 +347,88 @@ test("slack: handles multi-workspace thread IDs (ws:channel[:thread_ts]) across 
   assert.equal(state.sendPayloads[1]?.["thread_ts"], "1734567890.123456");
 });
 
-test("slack: uploads binary attachments via multipart FormData (never base64 JSON) and enforces size cap", async () => {
-  const { fetchImpl, state } = createFakeSlackBridge();
-  const adapter = new SlackAdapter({
-    bridgeBaseUrl: "http://slack-bridge.local:3200",
-    apiKey: "test-slack-key",
-    allowSends: true,
-    maxAttachmentBytes: 1024,
-    fetchImpl,
-  });
+const uploadFile = (name: string, content: string | Uint8Array = `content of ${name}`) => ({
+  id: `att-${name}`, name, mime: "application/pdf", bytesBase64: Buffer.from(content).toString("base64"),
+});
+const uploadRequest = (attachments: ReturnType<typeof uploadFile>[], more: object = {}) => ({
+  clientRequestId: randomUUID(), accountId: "globex", externalThreadId: "globex:D09CLIENT", text: "Here you go", isGroup: false,
+  attachments, ...more,
+});
+function uploader(opts: Parameters<typeof createFakeSlackBridge>[0] = {}, maxAttachmentBytes?: number) {
+  const { fetchImpl, state } = createFakeSlackBridge(opts);
+  return { state, adapter: new SlackAdapter({
+    bridgeBaseUrl: "http://slack-bridge.local:3200", apiKey: "test-slack-key", allowSends: true, fetchImpl, maxAttachmentBytes,
+  }) };
+}
 
+test("slack: every file goes to the bridge as base64 JSON, in order, with the text on the first", async () => {
+  const { adapter, state } = uploader();
   const tempDir = await mkdtemp(join(tmpdir(), "slack-adapter-test-"));
   try {
-    const rawBinary = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xde, 0xad, 0xbe, 0xef]);
-    const filePath = join(tempDir, "screenshot.png");
-    await writeFile(filePath, rawBinary);
-
-    const req = {
-      clientRequestId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
-      accountId: "globex",
-      externalThreadId: "globex:D09CLIENT:1734567900.000100",
-      text: "Here is the build screenshot",
-      isGroup: false,
-      attachments: [
-        {
-          id: "att-1",
-          name: "screenshot.png",
-          mime: "image/png",
-          localPath: filePath,
-        },
-      ],
-    };
-
+    const binary = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0xde, 0xad, 0xbe, 0xef]);
+    const localPath = join(tempDir, "shot.png");
+    await writeFile(localPath, binary);
+    const req = uploadRequest([{ ...uploadFile("shot.png"), bytesBase64: undefined, localPath } as never, uploadFile("plan.pdf", "plan")]);
     const res = await adapter.send(req);
-    assert.equal(res.outcome, "sent");
-    assert.equal(state.uploads.length, 1);
-    const upload = state.uploads[0];
-    assert.ok(upload);
-    assert.equal(upload.workspace, "globex");
-    assert.equal(upload.channel, "D09CLIENT");
-    assert.equal(upload.threadTs, "1734567900.000100");
-    assert.equal(upload.filename, "screenshot.png");
-    assert.equal(upload.initialComment, "Here is the build screenshot");
-    assert.equal(upload.fileMime, "image/png");
-    assert.equal(upload.contentTypeHeader, null);
-    assert.deepEqual(upload.fileBytes, rawBinary);
+    assert.deepEqual([res.outcome, res.externalMessageId], ["sent", "globex:D09CLIENT:file:F1"]);
+    assert.deepEqual(state.uploads.map(({ body }) => body), [
+      { workspace: "globex", channel: "D09CLIENT", filename: "shot.png", initial_comment: "Here you go", data_base64: Buffer.from(binary).toString("base64") },
+      { workspace: "globex", channel: "D09CLIENT", filename: "plan.pdf", data_base64: Buffer.from("plan").toString("base64") },
+    ]);
+    assert.deepEqual(state.uploads.map(({ contentType }) => contentType), ["application/json", "application/json"]);
+    assert.equal(new Set(state.uploads.map(({ key }) => key)).size, 2);
+    assert.deepEqual(await adapter.send(req), res);
+    assert.equal(state.uploads.length, 2, "a retry of the same request uploads nothing again");
 
-    const retryRes = await adapter.send(req);
-    assert.equal(retryRes.outcome, "sent");
-    assert.equal(retryRes.externalMessageId, res.externalMessageId);
-    assert.equal(state.uploads.length, 1);
-
-    const oversized = new Uint8Array(2048);
-    const bigPath = join(tempDir, "too-big.bin");
-    await writeFile(bigPath, oversized);
-    const bigRes = await adapter.send({
-      clientRequestId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
-      accountId: "globex",
-      externalThreadId: "globex:D09CLIENT",
-      text: "Too large",
-      isGroup: false,
-      attachments: [
-        {
-          id: "att-big",
-          name: "too-big.bin",
-          mime: "application/octet-stream",
-          localPath: bigPath,
-        },
-      ],
-    });
-    assert.equal(bigRes.outcome, "failed_before_send");
-    assert.match(bigRes.error ?? "", /exceeds maxAttachmentBytes/);
-    assert.equal(state.uploads.length, 1);
+    await adapter.send(uploadRequest([uploadFile("alone.pdf")], { text: "" }));
+    assert.equal("initial_comment" in state.uploads[2]!.body, false);
   } finally {
     await rm(tempDir, { recursive: true, force: true });
   }
+});
+
+test("slack: a failed upload never looks unsent once a file is out, and never looks sent before", async () => {
+  const files = ["one.pdf", "two.pdf", "three.pdf"].map((name) => uploadFile(name));
+  const broken = () => Response.json({ ok: false, error: "slack said no" }, { status: 502 });
+  const half = uploader({ onUpload: (count) => count === 2 ? broken() : undefined });
+  const stopped = await half.adapter.send(uploadRequest(files));
+  assert.equal(stopped.outcome, "uncertain");
+  assert.match(stopped.error ?? "", /^Sent 1 of 3 files: .*slack said no/);
+  assert.equal(half.state.uploads.length, 2, "nothing goes out after the failure");
+
+  const none = uploader({ onUpload: (count) => count === 1 ? broken() : undefined });
+  const req = uploadRequest(files);
+  assert.equal((await none.adapter.send(req)).outcome, "failed_before_send");
+  assert.equal((await none.adapter.send(req)).outcome, "sent", "the same request can be tried again");
+});
+
+test("slack: files that cannot arrive are refused before anything is sent", async () => {
+  const { adapter, state } = uploader({}, 1024);
+  const refusal = async (attachments: ReturnType<typeof uploadFile>[], more?: object) => {
+    const { outcome, error } = await adapter.send(uploadRequest(attachments, more));
+    assert.equal(outcome, "failed_before_send");
+    return error;
+  };
+  assert.match(await refusal([uploadFile("ok.pdf"), uploadFile("big.pdf", "x".repeat(2048))]) ?? "", /"big\.pdf" is too large for Slack/);
+  assert.match(await refusal([uploadFile("ok.pdf")], { externalThreadId: "globex:D09CLIENT:1734567900.000100" }) ?? "", /reply thread/);
+  assert.match(await refusal([uploadFile("ok.pdf")], { replyToExternalId: "globex:D09CLIENT:1734567900.000100" }) ?? "", /reply thread/);
+  assert.deepEqual(state.uploads, []);
+  const size = 19 * 1024 * 1024;
+  assert.match(uploader().adapter.refuseFiles({ externalThreadId: "globex:D09CLIENT", files: [{ name: "video.mp4", size }] }) ?? "", /18 MB at most/);
+});
+
+test("slack: a sent file that Slack lists later names the id it was stored under, and other people's files do not", async () => {
+  const row = (ts: string, more: object) => ({ ts, workspace: "globex", channel: "D09CLIENT", user: "U0ME", sender_name: "Me", text: "Here you go", ...more });
+  const { adapter } = uploader({ messagesByKey: { "globex:D09CLIENT": [
+    row("1734567910.000100", { is_from_me: true, files: [{ id: "F1", name: "plan.pdf", mimetype: "application/pdf", size: 4 }] }),
+    row("1734567911.000100", { is_from_me: false, user: "U09DANA", files: [{ id: "F2", name: "reply.pdf", mimetype: "application/pdf", size: 4 }] }),
+    row("1734567912.000100", { is_from_me: true }),
+  ] } });
+  const sentIds = [];
+  for await (const event of adapter.syncSince(null)) {
+    if (event.kind === "message.upserted" && event.thread.externalId === "globex:D09CLIENT") sentIds.push(event.sentExternalId);
+  }
+  assert.deepEqual(sentIds, ["globex:D09CLIENT:file:F1", undefined, undefined]);
 });
 
 test("slack: kill-switch denies text sends, uploads, and reactions with zero HTTP calls", async () => {

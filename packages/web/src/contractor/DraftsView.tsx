@@ -3,6 +3,7 @@ import { PencilLineIcon } from "lucide-react";
 import { useMemo } from "react";
 
 import { formatChannelLabel, formatRelativeTime } from "@/components/comms/channelMeta";
+import { FileChips } from "@/components/comms/FileChips";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader } from "@/components/ui/card";
@@ -47,9 +48,12 @@ function DraftCard({
       </CardHeader>
       <CardContent>
         <div className="flex min-w-0 flex-col gap-3">
-          <p dir="auto" className="rounded-lg bg-muted p-3 text-sm break-words whitespace-pre-wrap">
-            {draft.text}
-          </p>
+          {draft.text.trim() && (
+            <p dir="auto" className="rounded-lg bg-muted p-3 text-sm break-words whitespace-pre-wrap">
+              {draft.text}
+            </p>
+          )}
+          <FileChips files={draft.files} />
           <DraftOutcome draft={draft} ownerName={ownerName} {...handlers} />
         </div>
       </CardContent>

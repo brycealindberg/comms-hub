@@ -257,8 +257,32 @@ function normalizeReferences(
   return list.join(" ");
 }
 
-function sanitizeFilename(name: string): string {
-  return sanitizeHeaderValue(name).replaceAll('"', "'");
+/** Old mail apps read the plain name, and the encoded one keeps accents and other scripts. */
+function filenameParameters(key: "name" | "filename", raw: string): string {
+  const name = sanitizeHeaderValue(raw).replaceAll('"', "'").replaceAll("\\", "_") || "attachment";
+  if (/^[\x20-\x7e]*$/.test(name)) return `${key}="${name}"`;
+  const encoded = encodeURIComponent(Buffer.from(name).toString()).replace(/['()*!]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `${key}="${name.replace(/[^\x20-\x7e]+/g, "_")}"; ${key}*=UTF-8''${encoded}`;
+}
+
+/** Gmail takes a large email as the raw message next to its metadata. */
+export function buildUploadBody(metadata: object, message: string): { contentType: string; bytes: Uint8Array<ArrayBuffer> } {
+  const boundary = `upload_${crypto.randomBytes(18).toString("hex")}`;
+  return {
+    contentType: `multipart/related; boundary="${boundary}"`,
+    bytes: new TextEncoder().encode([
+      `--${boundary}`,
+      "Content-Type: application/json; charset=UTF-8",
+      "",
+      JSON.stringify(metadata),
+      `--${boundary}`,
+      "Content-Type: message/rfc822",
+      "",
+      message,
+      `--${boundary}--`,
+      "",
+    ].join("\r\n")),
+  };
 }
 
 /**
@@ -274,14 +298,15 @@ export function buildRfc2822Message(input: Rfc2822MessageInput): string {
   }
 
   const text = input.text ?? "";
-  if (!text.trim() && !(input.html && input.html.trim())) {
+  const hasAttachments = Boolean(input.attachments && input.attachments.length > 0);
+  const isBlank = !text.trim() && !(input.html && input.html.trim());
+  if (isBlank && !hasAttachments) {
     throw new Error("email body is blank");
   }
-  const html = input.html !== undefined && input.html !== null ? input.html : textToGmailHtml(text);
+  const html = input.html ?? (isBlank ? '<div dir="ltr"><br></div>' : textToGmailHtml(text));
 
   const baseBoundary = input.boundary ?? `comms_${crypto.randomBytes(12).toString("hex")}`;
   const altBoundary = `${baseBoundary}_alt`;
-  const hasAttachments = Boolean(input.attachments && input.attachments.length > 0);
 
   const headers: string[] = ["MIME-Version: 1.0"];
   if (input.from) {
@@ -342,12 +367,11 @@ export function buildRfc2822Message(input: Rfc2822MessageInput): string {
   ];
 
   for (const att of input.attachments!) {
-    const safeName = sanitizeFilename(att.name || "attachment");
     const safeMime = sanitizeHeaderValue(att.mime || "application/octet-stream");
     parts.push(
       `--${mixedBoundary}`,
-      `Content-Type: ${safeMime}; name="${safeName}"`,
-      `Content-Disposition: attachment; filename="${safeName}"`,
+      `Content-Type: ${safeMime}; ${filenameParameters("name", att.name)}`,
+      `Content-Disposition: attachment; ${filenameParameters("filename", att.name)}`,
       "Content-Transfer-Encoding: base64",
       "",
       wrapBase64(att.bytesBase64),

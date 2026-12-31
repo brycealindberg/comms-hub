@@ -58,7 +58,7 @@ test("a database from the version that kept people in the config keeps its draft
   const threadId = await run(undefined, (store, hub) => {
     const { threadId } = receive(hub, "ana", { text: "Hello" });
     store.addContractorDraft({
-      personId: "sam", personName: "Sam", threadId, text: "Hi", textHash: "", sinceMessageId: null, threadHead: 0,
+      personId: "sam", personName: "Sam", threadId, text: "Hi", textHash: "", files: [], sinceMessageId: null, threadHead: 0,
       clientRequestId: "r-1", createdAt: NOW,
     }, 100);
     return threadId;

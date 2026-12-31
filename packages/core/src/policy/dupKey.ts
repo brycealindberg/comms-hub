@@ -12,16 +12,17 @@ export function computeDupKey(input: {
   readonly accountId: string;
   readonly externalThreadId: string;
   readonly text: string;
-  readonly attachmentIds?: readonly string[];
+  /** The content of each file, so the same file uploaded twice counts as the same message. */
+  readonly files?: readonly string[];
 }): string {
   const normText = normalizeForMatching(input.text).toLowerCase().replace(/\s+/g, " ").trim();
-  const attachments = [...(input.attachmentIds ?? [])].sort().join(",");
+  const files = [...(input.files ?? [])].sort().join(",");
   const raw = [
     input.channel,
     input.accountId,
     input.externalThreadId,
     normText,
-    attachments,
+    files,
   ].join("\x1f");
   return createHash("sha256").update(raw, "utf8").digest("hex");
 }

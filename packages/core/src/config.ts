@@ -2,6 +2,7 @@ import type { VoiceConfig } from "@comms-hub/voice";
 import type { StyleConfig } from "@comms-hub/style";
 import { isIP } from "node:net";
 import { existsSync, readFileSync } from "node:fs";
+import { MAX_MESSAGE_FILE_BYTES } from "@comms-hub/contracts";
 import type {
   AdapterDisplayMeta,
   AdapterTransport,
@@ -538,7 +539,7 @@ export function validateConfig(
   const media: MediaConfig = {
     maxAttachmentBytes: asPositiveInt(
       input.media?.maxAttachmentBytes,
-      26_214_400,
+      MAX_MESSAGE_FILE_BYTES,
       "media.maxAttachmentBytes",
     ),
     whisperUrl: String(input.media?.whisperUrl ?? "").trim(),

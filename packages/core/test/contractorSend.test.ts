@@ -8,7 +8,8 @@ import { KIM, NOW, SAM, builtPage, fetchImpl, person, receive, receiveMail, setu
 type Options = Parameters<typeof setup>[1];
 type Rpc = Awaited<ReturnType<typeof setup>>["rpc"];
 const DRAFT_TOOLS = [
-  "comms_list_threads", "comms_read_thread", "comms_search", "comms_save_draft", "comms_list_drafts", "comms_withdraw_draft",
+  "comms_list_threads", "comms_read_thread", "comms_search", "comms_save_draft", "comms_list_files", "comms_upload_file",
+  "comms_list_drafts", "comms_withdraw_draft",
 ];
 const toolNames = async (rpc: Rpc): Promise<string[]> =>
   (await rpc("tools/list")).body.result.tools.map(({ name }: { name: string }) => name);

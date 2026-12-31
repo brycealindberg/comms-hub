@@ -1,3 +1,5 @@
+import { readFile } from "node:fs/promises";
+import { basename } from "node:path";
 import {
   DECISION_ACTIONS,
   THREAD_ACTIONS,
@@ -7,9 +9,11 @@ import {
   webhookFilterError,
   blocksToPlainText,
   formatMessage,
+  type AttachmentUploadRequest,
   type BlockNode,
   type CommsHubClient,
   type CommsMessage,
+  type DownloadedAttachment,
   type GateApprovals,
   type ListThreadsQuery,
   type PrepareMessageRequest,
@@ -67,8 +71,13 @@ export interface McpToolDefinition {
   readonly inputSchema: Readonly<Record<string, unknown>>;
 }
 
+export type McpContent =
+  | { readonly type: "text"; readonly text: string }
+  | { readonly type: "image"; readonly data: string; readonly mimeType: string }
+  | { readonly type: "resource"; readonly resource: { readonly uri: string; readonly mimeType: string; readonly blob: string } };
+
 export interface McpToolCallResult {
-  readonly content: readonly { readonly type: "text"; readonly text: string }[];
+  readonly content: readonly McpContent[];
   readonly isError?: boolean;
 }
 
@@ -104,7 +113,7 @@ const BASE_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "comms_read_thread",
     description:
-      "Read a thread's messages as clean text with ids, senders, links and attachments, plus pending outbox items. Quoted email history is left out and flagged. Set includeRaw for the full msgschema/2 records.",
+      "Read a thread's messages as clean text with ids, senders, links and attachments, plus pending outbox items. Quoted email history is left out and flagged. Set includeRaw for the full msgschema/2 records. An attachment's id works in comms_open_file, and in comms_prepare_message to send the same file on, also to another thread or channel.",
     inputSchema: {
       type: "object",
       properties: {
@@ -134,6 +143,17 @@ const BASE_TOOLS: readonly McpToolDefinition[] = [
     },
   },
   {
+    name: "comms_open_file",
+    description:
+      "Open a file from a message or an upload. You get an image or text to read, and any other file as a download of at most 10 MB.",
+    inputSchema: {
+      type: "object",
+      properties: { attachmentId: { type: "string", minLength: 1, description: "Attachment ID from comms_read_thread." } },
+      required: ["attachmentId"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "comms_prepare_message",
     description:
       "Safe dry-run outbound policy check. Never sends a message; returns draftId, SHA-256 textHash, expiration, and full GateVerdict (findings and requiredConfirmations).",
@@ -141,11 +161,11 @@ const BASE_TOOLS: readonly McpToolDefinition[] = [
       type: "object",
       properties: {
         threadId: { type: "string", minLength: 1, description: "Target thread ID." },
-        text: { type: "string", minLength: 1, description: "Exact message text to evaluate." },
+        text: { type: "string", description: "Exact message text to evaluate. It can be empty when there are attachments." },
         subject: { type: "string", description: "Optional email subject line." },
         cc: { type: "array", items: { type: "string" }, description: "Optional CC addresses." },
         replyToId: { type: "string", description: "Optional message ID being replied to." },
-        attachmentIds: { type: "array", items: { type: "string" }, description: "Optional uploaded attachment IDs." },
+        attachmentIds: { type: "array", items: { type: "string" }, description: "Files to send: IDs from comms_upload_file, or of attachments in comms_read_thread from any thread." },
         sinceMessageId: { type: "string", description: "Latest seen message ID for race-guard checks." },
         kind: { type: "string", enum: ["text", "voice"] },
         voicePreset: { type: "string" },
@@ -378,6 +398,30 @@ const PARITY_TOOLS: readonly McpToolDefinition[] = [
   },
 ];
 
+export type LocalFileReader = (path: string) => Promise<Uint8Array>;
+
+/** With `canReadFiles` it also takes a path on the computer this server runs on. */
+function uploadTool(canReadFiles: boolean): McpToolDefinition {
+  return {
+    name: "comms_upload_file",
+    description: "Upload a file and get its ID for attachmentIds in comms_prepare_message. This sends nothing. " +
+      "A file that is already in a message needs no upload. Use that attachment's ID.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...(canReadFiles && {
+          path: { type: "string", description: "Path of the file on this computer. Only a file the user asked you to send." },
+        }),
+        contentBase64: { type: "string", description: `The whole file in base64${canReadFiles ? ", instead of path" : ". Small files only"}.` },
+        name: { type: "string", description: `File name with its ending.${canReadFiles ? " The default is the name in path." : ""}` },
+        mimeType: { type: "string", description: "Such as application/pdf." },
+      },
+      ...(!canReadFiles && { required: ["contentBase64", "name"] }),
+      additionalProperties: false,
+    },
+  };
+}
+
 const MORE_TOOLS = [...EXTENSION_TOOLS, ...PARITY_TOOLS];
 
 /** What the MCP server needs from the hub. `CommsHubClient` satisfies it over HTTP. */
@@ -386,6 +430,7 @@ export type McpHubBackend = Pick<CommsHubClient,
   | "performThreadAction" | "prepareMessage" | "sendMessage" | "markRead" | "digest" | "syncNow"
   | "reactMessage" | "editMessage" | "deleteMessage" | "submitDecisionFeedback" | "recomputeDecisions"
   | "listReceipts" | "listWebhookDeliveries"
+  | "uploadAttachment" | "downloadAttachment"
   | "getDecisionStats" | "listWebhooks" | "createWebhook" | "deleteWebhook" | "testWebhook" | "getOpenApi">;
 
 const JSON_MIME = "application/json";
@@ -441,7 +486,7 @@ function toReadableThread(res: ThreadMessagesResponse): Record<string, unknown> 
   return { ...res, messages: res.messages.map(toReadableMessage) };
 }
 
-export const MCP_TOOLS: readonly McpToolDefinition[] = [...BASE_TOOLS, ...MORE_TOOLS];
+export const MCP_TOOLS: readonly McpToolDefinition[] = [...BASE_TOOLS, uploadTool(false), ...MORE_TOOLS];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -518,6 +563,38 @@ function webhookFilters(value: unknown): WebhookFilters | undefined {
   const error = webhookFilterError(value);
   if (error) throw new ToolArgError(error);
   return value as WebhookFilters;
+}
+
+/** Null when the value is not base64 or holds nothing. */
+export function decodeBase64(value: unknown): Buffer | null {
+  const text = typeof value === "string" ? value.replace(/\s+/g, "") : "";
+  return /^[A-Za-z0-9+/]+={0,2}$/.test(text) && text.length % 4 !== 1 ? Buffer.from(text, "base64") : null;
+}
+
+/** An AI model reads these itself. Every other file goes to its app as a download. */
+const MODEL_IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+const TEXT_TYPE_RE = /^text\/|[/+](json|xml|yaml|csv)$/;
+const MAX_INLINE_IMAGE_BYTES = 3_500_000;
+const MAX_INLINE_TEXT_BYTES = 200_000;
+const MAX_INLINE_FILE_BYTES = 10_000_000;
+
+function fileContent(id: string, { bytes, mime }: DownloadedAttachment): McpToolCallResult {
+  const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const type = mime.split(";")[0]!.trim().toLowerCase();
+  if (MODEL_IMAGE_TYPES.includes(type) && data.byteLength <= MAX_INLINE_IMAGE_BYTES) {
+    return { content: [{ type: "image", data: data.toString("base64"), mimeType: type }] };
+  }
+  if (TEXT_TYPE_RE.test(type) && data.byteLength <= MAX_INLINE_TEXT_BYTES) {
+    return { content: [{ type: "text", text: data.toString("utf8") }] };
+  }
+  if (data.byteLength > MAX_INLINE_FILE_BYTES) {
+    return toolErr({ code: "file_too_large", error: "This file is too large for a tool. Open it in the hub's inbox" });
+  }
+  return {
+    content: [{
+      type: "resource", resource: { uri: `comms://attachments/${encodeURIComponent(id)}`, mimeType: type, blob: data.toString("base64") },
+    }],
+  };
 }
 
 function isApiError(err: unknown): err is Error & { code: string; status: number; details?: unknown } {
@@ -769,13 +846,31 @@ export class McpJsonRpcServer {
 }
 
 class HubToolSet implements McpToolSet {
-  readonly tools = BASE_TOOLS;
+  readonly tools: readonly McpToolDefinition[];
   readonly moreTools = MORE_TOOLS;
   readonly resources = MCP_RESOURCES;
   private readonly client: McpHubBackend;
+  private readonly readLocalFile?: LocalFileReader;
 
-  constructor(client: McpHubBackend) {
+  constructor(client: McpHubBackend, readLocalFile?: LocalFileReader) {
     this.client = client;
+    this.readLocalFile = readLocalFile;
+    this.tools = [...BASE_TOOLS, uploadTool(readLocalFile !== undefined)];
+  }
+
+  private async uploadRequest(args: Record<string, unknown>): Promise<AttachmentUploadRequest> {
+    const path = this.readLocalFile && asOptionalString(args.path, "path");
+    if ((path === undefined) === (args.contentBase64 === undefined)) {
+      throw new ToolArgError(this.readLocalFile ? 'Give either "path" or "contentBase64"' : '"contentBase64" is required');
+    }
+    const bytes = path === undefined ? decodeBase64(args.contentBase64) : await this.readLocalFile!(path);
+    if (!bytes) throw new ToolArgError('"contentBase64" must be the whole file in base64');
+    const name = asOptionalString(args.name, "name") ?? (path && basename(path));
+    return {
+      name: asNonEmptyString(name, "name"),
+      mime: asOptionalString(args.mimeType, "mimeType") ?? "application/octet-stream",
+      bytesBase64: Buffer.from(bytes).toString("base64"),
+    };
   }
 
   readResource(uri: string, signal?: AbortSignal): Promise<unknown> {
@@ -852,14 +947,21 @@ class HubToolSet implements McpToolSet {
             to: asOptionalStringArray(args.to, "to")?.slice(),
           }, signal));
         }
+        case "comms_upload_file":
+          return toolOk(await this.client.uploadAttachment(await this.uploadRequest(args), signal));
+        case "comms_open_file": {
+          const id = asNonEmptyString(args.attachmentId, "attachmentId");
+          return fileContent(id, await this.client.downloadAttachment(id, signal));
+        }
         case "comms_prepare_message": {
+          const attachmentIds = asOptionalStringArray(args.attachmentIds, "attachmentIds");
           const req: PrepareMessageRequest = {
             threadId: asNonEmptyString(args.threadId, "threadId"),
-            text: asNonEmptyString(args.text, "text"),
+            text: attachmentIds?.length && args.text === "" ? "" : asNonEmptyString(args.text, "text"),
             subject: asOptionalString(args.subject, "subject"),
             cc: asOptionalStringArray(args.cc, "cc"),
             replyToId: asOptionalString(args.replyToId, "replyToId"),
-            attachmentIds: asOptionalStringArray(args.attachmentIds, "attachmentIds"),
+            attachmentIds,
             sinceMessageId: asOptionalString(args.sinceMessageId, "sinceMessageId"),
             kind: asOptionalString(args.kind, "kind") as PrepareMessageRequest["kind"],
             voicePreset: asOptionalString(args.voicePreset, "voicePreset"),
@@ -1016,8 +1118,9 @@ class HubToolSet implements McpToolSet {
 }
 
 export class CommsHubMcpServer extends McpJsonRpcServer {
-  constructor(client: McpHubBackend, opts: McpServerOptions = {}) {
-    super(new HubToolSet(client), opts);
+  /** WARNING: `readLocalFile` opens any path on this computer. Pass it only when the client runs on the same computer. */
+  constructor(client: McpHubBackend, opts: McpServerOptions = {}, readLocalFile?: LocalFileReader) {
+    super(new HubToolSet(client, readLocalFile), opts);
   }
 }
 
@@ -1029,7 +1132,7 @@ export interface RunStdioMcpOptions {
 }
 
 export async function runStdioMcpServer(opts: RunStdioMcpOptions): Promise<void> {
-  const server = new CommsHubMcpServer(opts.client);
+  const server = new CommsHubMcpServer(opts.client, {}, readFile);
   const decoder = new TextDecoder();
   let buffer = "";
 

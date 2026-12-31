@@ -129,8 +129,12 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     })),
   }),
   PrepareMessageRequest: obj({
-    threadId: str, text: str, "subject?": nullable("string"), "cc?": list(str), "replyToId?": nullable("string"),
-    "attachmentIds?": list(str), "sinceMessageId?": nullable("string"), "kind?": oneOf(["text", "voice"]),
+    threadId: str, text: { type: "string", description: "The exact text. It can be empty when there are files." },
+    "subject?": nullable("string"), "cc?": list(str), "replyToId?": nullable("string"),
+    "attachmentIds?": {
+      ...list(str), description: "Files in the order they go out: uploads, or files of earlier messages, which are copied. At most 20.",
+    },
+    "sinceMessageId?": nullable("string"), "kind?": oneOf(["text", "voice"]),
     "voicePreset?": str, "expressive?": bool, "profileId?": str,
     "replyMode?": oneOf(["reply", "reply_all", "forward_draft"]), "excludeRecipients?": list(str), "source?": str,
   }),
@@ -159,6 +163,9 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
   }),
   ContractorDraft: obj({
     id: str, personId: str, personName: str, threadId: str, threadTitle: str, channel: str, text: str,
+    files: {
+      ...list(obj({ id: str, name: str, size: int })), description: "Files that go out with it. Open one with GET /api/attachments/{id}.",
+    },
     state: oneOf(CONTRACTOR_DRAFT_STATES), sentText: nullable("string"),
     sentByContractor: { ...bool, description: "The contractor sent it without the owner's approval." },
     sentByAiTool: { ...bool, description: "The contractor's AI tool sent it. Then sentByContractor is true too." },
@@ -439,6 +446,10 @@ const OPERATIONS: readonly Operation[] = [
     ref("PrepareMessageResponse"), {
       description: "Never sends. Returns the draftId and textHash that send requires.",
       body: body(ref("PrepareMessageRequest")),
+      responses: {
+        400: failure("files_refused: this channel or conversation cannot take these files. The message says why."),
+        404: failure("The conversation or a file does not exist."),
+      },
     }],
   ["get", "/api/new-chat/options", "listNewChatOptions", "Messages", "Ways to write to a contact or address",
     obj({ options: list(ref("NewChatOption")) }), {
@@ -482,7 +493,7 @@ const OPERATIONS: readonly Operation[] = [
       description: "When the policy stops the send, prepared holds the verdict and the draft stays pending.",
       body: body(obj({
         threadId: { type: "string", description: "The draft's threadId, as shown to the owner." },
-        text: { type: "string", description: "The exact text to send." },
+        text: { type: "string", description: "The exact text to send. It can be empty when the draft has files." },
         "recipient?": { type: "string", description: "The recipient's address, as shown to the owner. Required for email." },
         clientRequestId: { type: "string", format: "uuid", description: "Idempotency key." },
         "confirmations?": confirmations, "overrideStyleReason?": str,
