@@ -308,7 +308,23 @@ export interface AdapterReactionResult {
   readonly externalReactionId?: string;
 }
 
+/** The most one message can carry, all its files together. Gmail takes no more. */
+export const MAX_MESSAGE_FILE_BYTES = 25 * 1024 * 1024;
+/** The most files in one message. */
+export const MAX_MESSAGE_FILES = 20;
+
+/** The files a message would carry, before anything is sent. */
+export interface OutgoingFiles {
+  readonly externalThreadId: string;
+  readonly replyToExternalId?: string | null;
+  readonly files: readonly { readonly name: string; readonly size: number }[];
+  /** The message has words too. */
+  readonly hasText?: boolean;
+}
+
 export interface ChannelAdapter {
+  /** Why this conversation cannot take these files, or null when it can. Without files it answers for any file. */
+  refuseFiles?(message: OutgoingFiles): string | null;
   /** One spelling for an emoji the channel knows by several, such as Slack's "+1" and "thumbsup". */
   canonicalEmoji?(emoji: string): string;
   react?(externalThreadId: string, externalMessageId: string, emoji: string,

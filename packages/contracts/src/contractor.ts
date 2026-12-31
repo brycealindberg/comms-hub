@@ -178,6 +178,8 @@ export interface ContractorThreadView {
    * person who can send gets the address, because nobody else checks it.
    */
   readonly replyTo: { readonly name: string | null; readonly address: string | null } | null;
+  /** Why a reply here cannot carry files, or null when it can. */
+  readonly filesRefused: string | null;
 }
 
 export interface ContractorThreadsResponse {
@@ -225,6 +227,22 @@ export interface MarkContractorReadRequest {
   readonly messageId: string;
 }
 
+/** A file in a reply. */
+export interface ContractorDraftFile {
+  readonly id: string;
+  readonly name: string;
+  readonly size: number;
+}
+
+/** What the person uploaded for one conversation and has not put in a reply yet. */
+export interface ContractorFilesResponse {
+  readonly files: readonly ContractorDraftFile[];
+}
+
+export interface ContractorFileResponse {
+  readonly file: ContractorDraftFile;
+}
+
 /** `uncertain`: the person sent it, and nobody knows whether it went out. */
 export type ContractorDraftViewState = "waiting" | "approved" | "sent" | "uncertain" | "not_approved" | "withdrawn";
 
@@ -233,6 +251,7 @@ export interface ContractorDraftView {
   readonly threadId: string;
   /** The contractor's own words. The chat shows what was sent. */
   readonly text: string;
+  readonly files: readonly ContractorDraftFile[];
   readonly state: ContractorDraftViewState;
   /** The owner approved other wording. */
   readonly changed: boolean;
@@ -249,7 +268,13 @@ export interface ContractorDraftsResponse {
 }
 
 export interface SaveContractorDraftRequest {
+  /** Can be blank when there are files. */
   readonly text: string;
+  /**
+   * Files the person uploaded for this conversation, and files in messages they can see. A file from another conversation
+   * needs the same client.
+   */
+  readonly fileIds?: readonly string[];
   readonly clientRequestId: string;
   /** The newest message on the screen, or null when there was none. A newer one makes the race check ask. */
   readonly lastShownMessageId?: string | null;

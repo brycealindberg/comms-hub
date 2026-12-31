@@ -1,4 +1,4 @@
-import { ATTACHMENT_FAILURES, THREAD_ACTIONS } from "@comms-hub/contracts";
+import { ATTACHMENT_FAILURES, MAX_MESSAGE_FILES, THREAD_ACTIONS, getChannelMeta } from "@comms-hub/contracts";
 import { createVoiceProviders, resolveVoiceId, type TtsProvider, type SttProvider } from "@comms-hub/voice";
 import { DraftRewriter, loadProfiles, type VoiceProfile } from "@comms-hub/style";
 import { createHash, randomUUID } from "node:crypto";
@@ -24,6 +24,7 @@ import type {
   ThreadActionResponse,
   AdapterSendRequest,
   AdapterSendResult,
+  OutgoingFiles,
   AttachmentFailure,
   EdgeAnswerAttachmentResponse,
   ChannelAdapter,
@@ -190,6 +191,10 @@ export interface CommsHubOptions {
 const confirmationKey = (
   channel: ChannelId, accountId: string, externalThreadId: string, externalMessageId: string,
 ): string => `${channel}\n${accountId}\n${externalThreadId}\n${externalMessageId}`;
+
+function megabytes(bytes: number): number {
+  return Math.round(bytes / 1024 / 1024 * 10) / 10;
+}
 
 function toAttachment(rec: StoredAttachmentRecord): CommsAttachment {
   const { id, externalId, name, mime, size, transcript, transcriptStatus } = rec;
@@ -813,6 +818,8 @@ export class CommsHub {
     for (const h of this.store.listChannelHealth()) {
       persisted.set(h.channel, {
         ...h,
+        // A worker reports what the channel can do. It has no way to send a file, whatever it says.
+        capabilities: { ...h.capabilities, attachments: h.capabilities.attachments && this.canSendFiles(h.channel) },
         queueDepth: this.store.countQueuedOutbox(h.channel),
       });
     }
@@ -1085,6 +1092,65 @@ export class CommsHub {
     const persisted = this.store.listChannelHealth().find((h) => h.channel === channel);
     if (persisted?.hostAffinity === "mac") return "mac-edge";
     return "cloud";
+  }
+
+  /** Why a message here cannot carry these files, or null when it can. Without files: why it can carry none. */
+  fileRefusal(
+    { channel, externalId }: Pick<CommsThread, "channel" | "externalId">,
+    { files = [], ...message }: Partial<Omit<OutgoingFiles, "externalThreadId">> = {},
+  ): string | null {
+    if (!this.canSendFiles(channel)) {
+      return channel === "upwork"
+        ? "Upwork takes files only on its own website"
+        : `Files cannot be sent on ${getChannelMeta(channel).label} from here`;
+    }
+    const { maxAttachmentBytes } = this.config.media;
+    const total = files.reduce((sum, { size }) => sum + size, 0);
+    if (total > maxAttachmentBytes) {
+      return `These files are ${megabytes(total)} MB together. One message can carry ${megabytes(maxAttachmentBytes)} MB`;
+    }
+    return this.adapters.get(channel)?.refuseFiles?.({ ...message, externalThreadId: externalId, files }) ?? null;
+  }
+
+  private canSendFiles(channel: ChannelId): boolean {
+    const host = this.resolveTargetHost(channel);
+    if (host === "upwork-edge" || host.startsWith(CUSTOM_EDGE_PREFIX)) return false;
+    const caps = this.adapters.get(channel)?.manifest.capabilities ??
+      this.store.listChannelHealth().find((health) => health.channel === channel)?.capabilities;
+    return caps?.attachments !== false;
+  }
+
+  /** Checks the files of a message before anything is sent. A file from an earlier message is copied, so it stays there too. */
+  private async prepareFiles(
+    thread: CommsThread, requested: readonly string[] | undefined, message: Pick<OutgoingFiles, "replyToExternalId" | "hasText">,
+  ): Promise<string[]> {
+    if (!requested?.length) return [];
+    if (!Array.isArray(requested) || !requested.every((id) => typeof id === "string" && id) || requested.length > MAX_MESSAGE_FILES) {
+      throw new HubError(400, "invalid_attachments", `Attach at most ${MAX_MESSAGE_FILES} files, each by its ID`);
+    }
+    const requireAccepted = (files: OutgoingFiles["files"]) => {
+      const refusal = this.fileRefusal(thread, { ...message, files });
+      if (refusal) throw new HubError(400, "files_refused", refusal);
+    };
+    requireAccepted([]);
+    const ids: string[] = [];
+    const files: { name: string; size: number }[] = [];
+    for (const id of new Set(requested)) {
+      let record = this.store.getAttachment(id);
+      if (record?.messageId || !record?.storagePath) {
+        const label = record?.name ?? id;
+        const loaded = await this.readAttachment(id).catch((err: unknown) => {
+          throw err instanceof HubError ? err : new HubError(502, "attachment_unreadable", `The file "${label}" could not be read`);
+        });
+        if (!loaded) throw new HubError(404, "attachment_not_found", `The file "${label}" is not here. Attach it again`);
+        const copy = await this.saveAttachment({ ...loaded, skipTranscription: true });
+        record = this.store.getAttachment(copy.id)!;
+      }
+      ids.push(record.id);
+      files.push({ name: record.name ?? record.id, size: record.size ?? 0 });
+    }
+    requireAccepted(files);
+    return ids;
   }
 
   private collectAttachmentTexts(attachmentIds?: readonly string[]): string[] {
@@ -1502,17 +1568,6 @@ export class CommsHub {
     const newChatTo = this.store.newChatAddress(thread.id) ?? undefined;
     if (newChatTo) this.assertFirstMessage(thread.channel, req);
 
-    const now = this.nowFn();
-    const draftId = `dr_${randomUUID()}`;
-    const textHash = computeTextHash(req.text);
-    const dupKey = computeDupKey({
-      channel: thread.channel,
-      accountId: thread.accountId,
-      externalThreadId: thread.externalId,
-      text: req.text,
-      attachmentIds: req.attachmentIds,
-    });
-
     let replyToExternalId: string | null = null;
     if (req.replyToId) {
       const replyMsg = this.store.getMessageById(req.replyToId);
@@ -1522,13 +1577,26 @@ export class CommsHub {
       replyToExternalId = replyMsg?.externalId ?? req.replyToId;
     }
 
-    const attachmentTexts = this.collectAttachmentTexts(req.attachmentIds);
+    const attachmentIds = await this.prepareFiles(thread, req.attachmentIds, {
+      replyToExternalId, hasText: req.text.trim() !== "",
+    });
+    const now = this.nowFn();
+    const draftId = `dr_${randomUUID()}`;
+    const textHash = computeTextHash(req.text);
+    const dupKey = computeDupKey({
+      channel: thread.channel,
+      accountId: thread.accountId,
+      externalThreadId: thread.externalId,
+      text: req.text,
+      files: this.store.fileKeys(attachmentIds),
+    });
+    const attachmentTexts = this.collectAttachmentTexts(attachmentIds);
     const verdict = this.gate.evaluate({
       draftId,
       thread,
       text: req.text,
       subject: req.subject,
-      attachmentIds: req.attachmentIds,
+      attachmentIds,
       attachmentTexts,
       sinceMessageId: req.sinceMessageId,
       newChatTo,
@@ -1562,7 +1630,7 @@ export class CommsHub {
       cc: req.cc ?? [],
       replyToId: req.replyToId ?? null,
       replyToExternalId,
-      attachmentIds: req.attachmentIds ?? [],
+      attachmentIds,
       sinceMessageId: req.sinceMessageId ?? null,
       voiceNote: voice,
       options: { audio, profileId: profile.id, replyMode: req.replyMode, excludeRecipients: req.excludeRecipients, newChatTo, expectedRecipient },
@@ -1923,11 +1991,13 @@ export class CommsHub {
     },
     audio?: CommsAttachment,
   ): void {
-    const files = draft.attachmentIds.filter((id) => id !== audio?.id)
-      .flatMap((id) => this.store.getAttachment(id) ?? []).map(toAttachment);
     const extId = externalMessageId ?? `local_${draft.clientRequestId ?? draft.draftId}`;
     // A sync can store the channel's own copy first. That one has the exact date, and any edits and reactions since.
-    if (this.store.findExternalMessage(draft.channel, draft.accountId, extId)) return;
+    if (this.store.holdsSentMessage(draft.channel, draft.accountId, extId)) return;
+    // A file belongs to one message. Two that were prepared with the same upload each get their own.
+    const files = draft.attachmentIds.filter((id) => id !== audio?.id).flatMap((id) => this.store.getAttachment(id) ?? [])
+      .map((file) => file.messageId
+        ? this.store.saveAttachment({ ...file, id: `att_${randomUUID()}`, messageId: null, externalId: null }) : toAttachment(file));
     this.ingestInboundEvent({
       kind: "message.upserted",
       channel: draft.channel,

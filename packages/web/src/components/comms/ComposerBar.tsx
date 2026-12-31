@@ -24,8 +24,9 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
+import { tooManyFiles } from "./attachFiles";
 import { EmojiPickerPopover } from "./EmojiPickerPopover";
-import { fileSize } from "./MessageRow";
+import { FileChips } from "./FileChips";
 import { PolicyGateDialog } from "./PolicyGateDialog";
 
 export interface ComposerBarProps {
@@ -114,7 +115,7 @@ function Editor({
   const [all, setAll] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [files, setFiles] = useState<CommsAttachment[]>([]);
-  const [uploading, setUploading] = useState(false);
+  const [uploading, setUploading] = useState<readonly string[]>([]);
   const [failure, setFailure] = useState("");
   const [profile, setProfile] = useState("");
   const [instruction, setInstruction] = useState("");
@@ -151,7 +152,7 @@ function Editor({
               ? "Email fields are no longer supported. Clear them to continue."
               : "");
   const busy =
-    uploading ||
+    uploading.length > 0 ||
     composer.preparing ||
     composer.sending ||
     composer.rewriting ||
@@ -186,9 +187,11 @@ function Editor({
     });
   }
   async function upload(selected: File[]) {
-    if (disabled || !c?.attachments || voice) return;
-    setUploading(true);
-    setFailure("");
+    if (disabled || !c?.attachments || voice || selected.length === 0) return;
+    const problem = tooManyFiles(files, selected);
+    setFailure(problem ?? "");
+    if (problem) return;
+    setUploading(selected.map(({ name }) => name));
     try {
       for (const file of selected) {
         const bytesBase64 = await base64(file);
@@ -201,11 +204,12 @@ function Editor({
         setFiles((prev) =>
           prev.some((f) => f.id === attachment.id) ? prev : [...prev, attachment],
         );
+        setUploading((names) => names.slice(1));
       }
     } catch (e) {
-      setFailure(String(e));
+      setFailure(e instanceof Error ? e.message : String(e));
     } finally {
-      setUploading(false);
+      setUploading([]);
     }
   }
   async function review() {
@@ -235,7 +239,7 @@ function Editor({
     try {
       await composer.prepare(request);
     } catch (e) {
-      setFailure(String(e));
+      setFailure(e instanceof Error ? e.message : String(e));
     }
   }
   async function suggest() {
@@ -250,7 +254,7 @@ function Editor({
       if (!result.ok) throw new Error("Unable to rewrite this message");
       setRewrite(result);
     } catch (e) {
-      setFailure(String(e));
+      setFailure(e instanceof Error ? e.message : String(e));
     }
   }
   return (
@@ -330,28 +334,12 @@ function Editor({
           )}
         </>
       )}
-      {!!files.length && (
-        <div className="flex min-w-0 flex-wrap gap-1">
-          {files.map((f) => (
-            <div
-              key={f.id}
-              className="flex max-w-full min-w-0 items-center gap-1 rounded-lg bg-muted pl-2 text-xs"
-            >
-              <span className="min-w-0 truncate">{f.name || "File"}</span>
-              <span className="whitespace-nowrap tabular-nums">{fileSize(f.size)}</span>
-              <Button
-                variant="ghost"
-                size="icon"
-                aria-label={"Remove " + f.name}
-                disabled={busy}
-                onClick={() => setFiles(files.filter((item) => item.id !== f.id))}
-              >
-                <X />
-              </Button>
-            </div>
-          ))}
-        </div>
-      )}
+      <FileChips
+        files={files}
+        uploading={uploading}
+        disabled={busy}
+        onRemove={(id) => setFiles(files.filter((file) => file.id !== id))}
+      />
       {voice && (
         <div className="flex min-w-0 flex-wrap items-center gap-3 rounded-lg bg-muted p-2 text-sm">
           {preset ? (
@@ -517,7 +505,7 @@ function Editor({
           </Button>
         )}
         <Button className="ml-auto" disabled={!ready} onClick={review}>
-          {uploading ? "Uploading…" : composer.preparing ? "Preparing…" : "Review & Send"}
+          {uploading.length > 0 ? "Uploading…" : composer.preparing ? "Preparing…" : "Review & Send"}
         </Button>
       </div>
       <PolicyGateDialog

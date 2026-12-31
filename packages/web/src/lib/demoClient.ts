@@ -93,7 +93,7 @@ import {
 
 /** The public surface of `CommsHubClient`, so a demo or a real client can be swapped in. */
 export type CommsHubClientLike = {
-  [K in Exclude<keyof CommsHubClient, "listNewChatOptions" | "prepareNewChat" | "getContactLatestThread">]: CommsHubClient[K]
+  [K in Exclude<keyof CommsHubClient, "listNewChatOptions" | "prepareNewChat" | "getContactLatestThread" | "downloadAttachment">]: CommsHubClient[K]
 };
 
 const MINUTE = 60_000;
@@ -131,6 +131,7 @@ interface DraftRecord {
   readonly response: PrepareMessageResponse;
   readonly text: string;
   readonly subject: string | null;
+  readonly attachments: readonly CommsAttachment[];
 }
 
 interface Subscriber {
@@ -681,7 +682,7 @@ export class DemoCommsHubClient implements CommsHubClientLike {
   private readonly outbox = new Map<string, OutboxRecord>();
   private readonly outboxByRequest = new Map<string, string>();
   private readonly subscribers = new Set<Subscriber>();
-  private readonly uploadedAttachments = new Map<string, string>();
+  private readonly uploadedAttachments = new Map<string, { readonly attachment: CommsAttachment; readonly dataUrl: string }>();
   private readonly lastSyncedOverride = new Map<string, number>();
   private nextWebhookId = 1;
   private readonly webhooks = new Map<string, OutboundWebhook>();
@@ -699,7 +700,7 @@ export class DemoCommsHubClient implements CommsHubClientLike {
       const recipient = this.contractorRecipient(draft.threadId);
       this.contractorDrafts.set(draft.id, {
         ...draft, threadTitle: title, channel, recipient, state: "pending", sentText: null, sentByContractor: false,
-        sentByAiTool: false,
+        sentByAiTool: false, files: [],
         delivery: null, reason: null,
         createdAt: now - ago, decidedAt: null,
       });
@@ -1290,7 +1291,8 @@ export class DemoCommsHubClient implements CommsHubClientLike {
       threadHeadSeq: this.messages.get(thread.id)?.length ?? 0,
       kind: req.kind ?? "text",
     };
-    this.drafts.set(response.draftId, { response, text: req.text, subject: req.subject ?? null });
+    const attachments = (req.attachmentIds ?? []).flatMap((id) => this.uploadedAttachments.get(id)?.attachment ?? []);
+    this.drafts.set(response.draftId, { response, text: req.text, subject: req.subject ?? null, attachments });
     return response;
   }
 
@@ -1298,7 +1300,7 @@ export class DemoCommsHubClient implements CommsHubClientLike {
     const out: GateFinding[] = [];
     const text = req.text;
 
-    if (!text.trim()) {
+    if (!text.trim() && !req.attachmentIds?.length) {
       out.push({ stage: "markup_and_secrets", severity: "hard_block", code: "empty_text", message: "Message is empty." });
     }
     if (SECRET_RE.test(text)) {
@@ -1466,7 +1468,7 @@ export class DemoCommsHubClient implements CommsHubClientLike {
         edits: [],
         deleted: false,
         reactions: [],
-        attachments: [],
+        attachments: draft.attachments,
         truncated: false,
       };
       this.messages.set(thread.id, [...(this.messages.get(thread.id) ?? []), message]);
@@ -1689,7 +1691,6 @@ export class DemoCommsHubClient implements CommsHubClientLike {
     const id = randomId("att");
     const approxBytes = Math.floor((req.bytesBase64.length * 3) / 4);
     const dataUrl = `data:${req.mime || "application/octet-stream"};base64,${req.bytesBase64}`;
-    this.uploadedAttachments.set(id, dataUrl);
     const attachment: CommsAttachment = {
       id,
       name: req.name,
@@ -1698,6 +1699,7 @@ export class DemoCommsHubClient implements CommsHubClientLike {
       transcriptStatus: "none",
       url: null,
     };
+    this.uploadedAttachments.set(id, { attachment, dataUrl });
     return { attachment };
   }
 
@@ -1716,7 +1718,7 @@ export class DemoCommsHubClient implements CommsHubClientLike {
 
   attachmentUrl(attachmentId: string): string {
     return (
-      this.uploadedAttachments.get(attachmentId) ??
+      this.uploadedAttachments.get(attachmentId)?.dataUrl ??
       `data:text/plain;charset=utf-8,${encodeURIComponent(`Demo attachment ${attachmentId}`)}`
     );
   }

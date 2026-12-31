@@ -1,8 +1,10 @@
 import type {
   ChannelId,
+  ContractorDraftFile,
   ContractorDraftView,
   ContractorDraftViewResponse,
   ContractorDraftsResponse,
+  ContractorFileResponse,
   ContractorMeResponse,
   ContractorMessagesResponse,
   ContractorSearchResponse,
@@ -27,6 +29,8 @@ export interface ContractorClient {
   /** Marks everything up to this message as read. */
   markRead(threadId: string, messageId: string): Promise<void>;
   drafts(): Promise<ContractorDraftsResponse>;
+  /** Puts a file on the hub for a reply in this conversation. It sends nothing. */
+  uploadFile(threadId: string, file: File): Promise<ContractorDraftFile>;
   saveDraft(threadId: string, request: SaveContractorDraftRequest): Promise<ContractorDraftView>;
   withdrawDraft(draftId: string): Promise<ContractorDraftView>;
   /** Safe to repeat: one draft goes out once. */
@@ -55,6 +59,9 @@ export function toError(value: unknown): Error {
 }
 
 const TIMEOUT_MS = 30_000;
+/** A reply with large files goes out while the page waits. */
+const SEND_TIMEOUT_MS = 150_000;
+const UPLOAD_TIMEOUT_MS = 5 * 60_000;
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   let response: Response;
@@ -106,6 +113,19 @@ export class HttpContractorClient implements ContractorClient {
     return request<ContractorDraftsResponse>("/api/drafts");
   }
 
+  async uploadFile(threadId: string, file: File) {
+    const { file: uploaded } = await request<ContractorFileResponse>(`/api/threads/${at(threadId)}/files`, {
+      method: "POST",
+      headers: {
+        "content-type": file.type || "application/octet-stream",
+        "x-file-name": encodeURIComponent(file.name),
+      },
+      body: file,
+      signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+    });
+    return uploaded;
+  }
+
   async saveDraft(threadId: string, body: SaveContractorDraftRequest) {
     const { draft } = await request<ContractorDraftViewResponse>(`/api/threads/${at(threadId)}/drafts`, postJson(body));
     return draft;
@@ -117,7 +137,9 @@ export class HttpContractorClient implements ContractorClient {
   }
 
   sendDraft(draftId: string, body: SendContractorDraftRequest) {
-    return request<SendContractorDraftResponse>(`/api/drafts/${at(draftId)}/send`, postJson(body));
+    return request<SendContractorDraftResponse>(`/api/drafts/${at(draftId)}/send`, {
+      ...postJson(body), signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+    });
   }
 
   search({ q, channel, limit }: ContractorSearchQuery) {

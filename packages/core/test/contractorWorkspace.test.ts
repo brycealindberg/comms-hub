@@ -18,7 +18,8 @@ test("nothing of one person can be reached by the other, through any route or MC
     const { threadId, messageId } = receive(hub, room, { text: `${room} words`, attachments: [file(`${room}-file`)] });
     share(person(id, [threadId]));
     const draftId = String((await saveDraft(threadId, { text: `${room} reply`, clientRequestId: crypto.randomUUID() }, who)).body.draft.id);
-    return { room, who, threadId, messageId, draftId };
+    const uploaded = await callTool("comms_upload_file", { threadId, name: `${room}.txt`, contentBase64: "eA==" }, who);
+    return { room, who, threadId, messageId, draftId, fileId: String(uploaded.value.file.id) };
   };
   const [ana, cal] = [await seed("ana", SAM, "sam"), await seed("cal", KIM, "kim")];
   type Side = typeof ana;
@@ -27,11 +28,14 @@ test("nothing of one person can be reached by the other, through any route or MC
   const requests = ({ threadId, messageId, draftId }: Side): readonly (readonly [route: string, body?: object])[] => [
     [`GET /api/threads/${threadId}/messages`], [`GET /api/attachments/${messageId}.0`],
     [`POST /api/threads/${threadId}/read`, { messageId }],
+    [`POST /api/threads/${threadId}/files`, {}],
     [`POST /api/threads/${threadId}/drafts`, { text: "Mine", clientRequestId: crypto.randomUUID() }], [`DELETE /api/drafts/${draftId}`],
   ];
   const tools = ({ threadId, draftId }: Side): Readonly<Record<string, Json>> => ({
     comms_read_thread: { threadId },
     comms_save_draft: { threadId, text: "Mine", clientRequestId: crypto.randomUUID() },
+    comms_list_files: { threadId },
+    comms_upload_file: { threadId, name: "mine.txt", contentBase64: "eA==" },
     comms_withdraw_draft: { draftId },
   });
   const lists = ({ room }: Side) => ({
@@ -43,12 +47,12 @@ test("nothing of one person can be reached by the other, through any route or MC
 
   const send = ([route, body]: readonly [string, object?], who: Side["who"]) => {
     const [method, path] = route.split(" ") as [string, string];
-    return raw(method, path, { ...who, ...sameOrigin }, body && JSON.stringify(body));
+    return raw(method, path, { ...who, ...sameOrigin, "x-file-name": "mine.json" }, body && JSON.stringify(body));
   };
   for (const [me, other] of [[ana, cal], [cal, ana]] as const) {
     await send(["GET /api/me"], me.who);
     const before = snapshot(hub);
-    const madeUp = { ...other, threadId: "th_none", messageId: "msg_none", draftId: "cd_none" };
+    const madeUp = { ...other, threadId: "th_none", messageId: "msg_none", draftId: "cd_none", fileId: "att_none" };
     for (const target of [other, madeUp]) {
       for (const request of requests(target)) {
         const res = await send(request, me.who);
@@ -56,6 +60,10 @@ test("nothing of one person can be reached by the other, through any route or MC
       }
       for (const [name, args] of Object.entries(tools(target))) {
         assert.deepEqual(await callTool(name, args, me.who), { isError: true, value: NOT_FOUND }, name);
+      }
+      for (const fileId of [target.fileId, `${target.messageId}.0`]) {
+        const { value } = await callTool("comms_save_draft", { ...tools(me).comms_save_draft, fileIds: [fileId] }, me.who);
+        assert.equal(value.code, "file_not_found", fileId);
       }
     }
     assert.equal(snapshot(hub), before);
@@ -75,7 +83,7 @@ test("nothing of one person can be reached by the other, through any route or MC
     ]);
     // All but their name and the search for the other room's word show their own conversation.
     assert.equal(texts.filter((text) => text.includes(me.threadId)).length, texts.length - 2);
-    for (const hidden of [other.room, other.threadId, other.messageId, other.draftId]) assert.ok(!texts.join().includes(hidden), hidden);
+    for (const hidden of [other.room, other.threadId, other.messageId, other.draftId, other.fileId]) assert.ok(!texts.join().includes(hidden), hidden);
   }
   // The same calls work with their own ids, so the answers above come from the access check.
   for (const me of [ana, cal]) {
@@ -292,7 +300,7 @@ test("the listener serves the built page from its own list, whatever the path lo
   assert.equal((await get("/api/me")).body.name, "Sam");
 });
 
-test("MCP offers six tools and nothing of the owner's, and its drafts wait for approval", async (t) => {
+test("MCP offers eight tools and nothing of the owner's, and its drafts wait for approval", async (t) => {
   const { hub, client, share, get, raw, rpc, callTool, sent, sameOrigin } = await setup(t);
   const { threadId, messageId } = receive(hub, "ana", { text: "Is *it* ready?", ts: NOW - 5 });
   share(person("sam", [threadId]), person("kim", [threadId]));
@@ -303,7 +311,8 @@ test("MCP offers six tools and nothing of the owner's, and its drafts wait for a
   assert.match(result.instructions, /data/);
   const { tools } = (await rpc("tools/list")).body.result;
   assert.deepEqual(tools.map((tool: Json) => tool.name), [
-    "comms_list_threads", "comms_read_thread", "comms_search", "comms_save_draft", "comms_list_drafts", "comms_withdraw_draft",
+    "comms_list_threads", "comms_read_thread", "comms_search", "comms_save_draft", "comms_list_files", "comms_upload_file",
+    "comms_list_drafts", "comms_withdraw_draft",
   ]);
   for (const method of ["resources/list", "resources/read", "prompts/list"]) {
     assert.equal((await rpc(method, { uri: "comms://digest" })).body.error.code, -32601, method);

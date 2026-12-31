@@ -423,7 +423,7 @@ export class WhatsAppAdapter implements ChannelAdapter {
         edit: false,
         delete: false,
         markRead: false,
-        attachments: true,
+        attachments: false,
         voiceNotes: true,
         subject: false,
         threads: false,
@@ -754,6 +754,10 @@ export class WhatsAppAdapter implements ChannelAdapter {
         outcome: "failed_before_send",
         error: "whatsapp sends are disabled (allowSends=false)",
       };
+    }
+
+    if (req.attachments?.length) {
+      return { outcome: "failed_before_send", error: "This WhatsApp connection cannot send files" };
     }
 
     const target = normalizeWhatsAppJid(req.externalThreadId);

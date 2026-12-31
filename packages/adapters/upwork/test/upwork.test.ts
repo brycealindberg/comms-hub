@@ -288,6 +288,16 @@ test("upwork send enforces allowSends kill-switch and allowGroupSends guard", as
   });
   assert.equal(groupDenied.outcome, "failed_before_send");
   assert.match(groupDenied.error ?? "", /allowGroupSends=false/);
+
+  const withFile = await groupLocked.send({
+    clientRequestId: "00000000-0000-4000-8000-000000000203",
+    accountId: "upwork:owner",
+    externalThreadId: "room_abc123",
+    text: "The plan is attached",
+    isGroup: false,
+    attachments: [{ id: "att-1", name: "plan.pdf", mime: "application/pdf", bytesBase64: "eA==" }],
+  });
+  assert.equal(withFile.outcome, "failed_before_send", "the text must not go out without its file");
   assert.equal(transport.sentMessages.length, 0);
 });
 

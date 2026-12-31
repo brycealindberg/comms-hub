@@ -1,11 +1,13 @@
 import { createVoiceProviders, type SttProvider } from "@comms-hub/voice";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { CommsAttachment, TranscriptStatus } from "@comms-hub/contracts";
 import type { MediaConfig } from "../config.ts";
 import { HubError } from "../errors.ts";
 import type { SqliteStore, StoredAttachmentRecord } from "../store/sqliteStore.ts";
+
+const sha256Of = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 
 const VALID_MIME_RE = /^[a-z0-9][a-z0-9.+-]*\/[a-z0-9][a-z0-9.+-]*$/i;
 
@@ -94,7 +96,7 @@ export class MediaStore {
 
     const mime = normalizeMime(input.mime);
     const name = sanitizeFilename(input.name);
-    const sha256 = createHash("sha256").update(input.bytes).digest("hex");
+    const sha256 = sha256Of(input.bytes);
     const id = `att_${randomUUID()}`;
     const storagePath = await this.writeBlob(sha256, input.bytes);
 
@@ -134,6 +136,7 @@ export class MediaStore {
     return saved;
   }
 
+  /** WARNING: Files with the same content share one path, so a file is put there whole. Someone can be reading it right now. */
   private async writeBlob(sha256: string, bytes: Uint8Array): Promise<string> {
     if (this.isMemory) {
       this.memoryBlobs.set(sha256, Uint8Array.from(bytes));
@@ -142,19 +145,27 @@ export class MediaStore {
     const bucketDir = join(this.mediaDir, sha256.slice(0, 2));
     await mkdir(bucketDir, { recursive: true });
     const storagePath = join(bucketDir, sha256);
-    await writeFile(storagePath, bytes);
+    const partial = `${storagePath}.${randomUUID()}`;
+    try {
+      await writeFile(partial, bytes);
+      await rename(partial, storagePath);
+    } catch (err) {
+      await rm(partial, { force: true });
+      throw err;
+    }
     return storagePath;
   }
 
   /** Keeps the bytes of a file the channel only listed, so opening it again needs no second fetch. */
   async cacheAttachment(id: string, file: { bytes: Uint8Array; name: string; mime: string }): Promise<void> {
-    const sha256 = createHash("sha256").update(file.bytes).digest("hex");
+    const sha256 = sha256Of(file.bytes);
     this.store.setAttachmentFile(id, {
       name: sanitizeFilename(file.name), mime: normalizeMime(file.mime), size: file.bytes.byteLength, sha256,
       storagePath: await this.writeBlob(sha256, file.bytes),
     });
   }
 
+  /** Null also for a file that is damaged on the disk, so it is fetched again or refused, and never sent. */
   async readAttachment(id: string): Promise<LoadedAttachment | null> {
     const rec = this.store.getAttachment(id);
     if (!rec || !rec.storagePath) return null;
@@ -173,7 +184,7 @@ export class MediaStore {
         return null;
       }
     }
-    if (!bytes) return null;
+    if (!bytes || (rec.sha256 && sha256Of(bytes) !== rec.sha256)) return null;
 
     const mime = rec.mime ?? "application/octet-stream";
     const name = sanitizeFilename(rec.name);

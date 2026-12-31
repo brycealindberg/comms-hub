@@ -29,7 +29,7 @@ test("a signed-in contractor reaches no owner route with any method, and nothing
   const { threadId, messageId } = receive(hub, "ana", { text: "Hello", attachments: [file("plan")] });
   share(person("sam", [threadId]));
   const { draft } = hub.store.addContractorDraft({
-    personId: "sam", personName: "Sam", threadId, text: "Draft", textHash: "", sinceMessageId: messageId, threadHead: 1,
+    personId: "sam", personName: "Sam", threadId, text: "Draft", textHash: "", files: [], sinceMessageId: messageId, threadHead: 1,
     clientRequestId: "6f0a1c1e-5d1c-4f7e-9b0a-0d7c6f1c2a01", createdAt: NOW,
   }, 1)!;
   const ids: Record<string, string> = {
@@ -329,12 +329,12 @@ test("responses hold exactly the allowed fields and none of the owner's private 
   await hub.prepareMessage({ threadId, text: `${MARKER} unsent owner draft` });
   assert.equal(hub.getThreadMessages(threadId).pendingOutbox.length, 1);
   hub.store.addContractorDraft({
-    personId: "kim", personName: MARKER, threadId, text: MARKER, textHash: MARKER, sinceMessageId: null, threadHead: 0,
+    personId: "kim", personName: MARKER, threadId, text: MARKER, textHash: MARKER, files: [], sinceMessageId: null, threadHead: 0,
     clientRequestId: MARKER, createdAt: NOW,
   }, 1);
   share(person("sam", [threadId]));
 
-  const saved = await saveDraft(threadId, { text: "My reply", clientRequestId: crypto.randomUUID() });
+  const saved = await saveDraft(threadId, { text: "My reply", fileIds: [`${messageId}.0`], clientRequestId: crypto.randomUUID() });
   const [me, threads, messages, drafts] = [
     await get("/api/me"), await get("/api/threads"), await get(`/api/threads/${threadId}/messages`), await get("/api/drafts"),
   ];
@@ -352,7 +352,7 @@ test("responses hold exactly the allowed fields and none of the owner's private 
     threads: [{
       id: threadId, title: "Ana Lopez", channel: "whatsapp", clientId: "acme", clientName: "Acme", isGroup: false,
       lastMessageAt: NOW, lastMessagePreview: "Our answer", lastMessageSender: "Olive", lastMessageFromOwner: true,
-      needsReply: false, decision, unreadCount: 0, waitingDraftCount: 1, replyTo: null,
+      needsReply: false, decision, unreadCount: 0, waitingDraftCount: 1, replyTo: null, filesRefused: null,
     }],
     channels: [{ channel: "whatsapp", status: "connected" }],
   });
@@ -366,7 +366,7 @@ test("responses hold exactly the allowed fields and none of the owner's private 
       "attachments[].id", "attachments[].name", "attachments[].isImage", "attachments[].size", "attachments[].transcript",
       "reactions[].emoji", "reactions[].count"].map((name) => `messages[].${name}`), "more", "visibleFrom", "revision",
   ]));
-  const draftKeys = ["id", "threadId", "text", "state", "changed", "sentByMe", "failed", "reason", "createdAt"];
+  const draftKeys = ["id", "threadId", "text", "files[].id", "files[].name", "files[].size", "state", "changed", "sentByMe", "failed", "reason", "createdAt"];
   assert.deepEqual(keyPaths(drafts.body), draftKeys.map((name) => `drafts[].${name}`));
   assert.deepEqual(keyPaths(saved.body), draftKeys.map((name) => `draft.${name}`));
 
@@ -375,6 +375,7 @@ test("responses hold exactly the allowed fields and none of the owner's private 
   ]);
   assert.deepEqual(messages.body.messages[0].reactions, [{ emoji: "👍", count: 2 }]);
   assert.equal(messages.body.messages[0].attachments[0].id, `${messageId}.0`);
+  assert.deepEqual(saved.body.draft.files, [{ id: `${messageId}.0`, name: "plan.pdf", size: 5 }]);
 });
 
 test("a chat that only has a number or an id for a title shows none", async (t) => {

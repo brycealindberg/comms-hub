@@ -19,6 +19,7 @@ import type {
   ContactIdentity,
   ContactRole,
   ContractorChange,
+  ContractorDraftFile,
   ContractorDraftState,
   ContractorGrant,
   ContractorPerson,
@@ -70,6 +71,11 @@ import {
 import { computeDupKey } from "../policy/dupKey.ts";
 import { classifyThread } from "./classifier.ts";
 
+/** `id` is what the contractor knows the file by. */
+export interface ContractorDraftFileRecord extends ContractorDraftFile {
+  readonly attachmentId: string;
+}
+
 export interface ContractorDraftRecord {
   readonly id: string;
   readonly personId: string;
@@ -77,6 +83,7 @@ export interface ContractorDraftRecord {
   readonly threadId: string;
   readonly text: string;
   readonly textHash: string;
+  readonly files: readonly ContractorDraftFileRecord[];
   /** The newest message the contractor could see when they saved this. */
   readonly sinceMessageId: string | null;
   /** `threadHeadSeq` when this was saved. A message that arrives late can have an older date than the newest one. */
@@ -565,6 +572,7 @@ CREATE TABLE IF NOT EXISTS contractor_drafts (
   reason TEXT,
   created_at INTEGER NOT NULL,
   decided_at INTEGER,
+  files_json TEXT NOT NULL DEFAULT '[]',
   UNIQUE (person_id, client_request_id)
 );
 CREATE INDEX IF NOT EXISTS idx_contractor_drafts_state ON contractor_drafts(state, created_at);
@@ -575,6 +583,15 @@ CREATE TABLE IF NOT EXISTS contractor_sends (
   contractor_draft_id TEXT NOT NULL REFERENCES contractor_drafts(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_contractor_sends_draft ON contractor_sends(contractor_draft_id);
+
+CREATE TABLE IF NOT EXISTS contractor_files (
+  attachment_id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,
+  person_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_contractor_files_person ON contractor_files(person_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_contractor_files_thread ON contractor_files(thread_id);
 
 CREATE TABLE IF NOT EXISTS contractor_people (
   id TEXT PRIMARY KEY,
@@ -937,6 +954,9 @@ export class SqliteStore {
     }
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('contractor_people') WHERE name = 'ai_can_send'").get()) {
       this.db.exec("ALTER TABLE contractor_people ADD COLUMN ai_can_send INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('contractor_drafts') WHERE name = 'files_json'").get()) {
+      this.db.exec("ALTER TABLE contractor_drafts ADD COLUMN files_json TEXT NOT NULL DEFAULT '[]'");
     }
     // An earlier version can turn off the two switches this one needs, and does not know this one.
     this.db.exec("UPDATE contractor_people SET ai_can_send = 0 WHERE ai_can_send = 1 AND (can_send = 0 OR mcp_enabled = 0)");
@@ -2002,7 +2022,7 @@ export class SqliteStore {
         WHERE draft_id = ?
       `).run(computeDupKey({
         channel, accountId, externalThreadId: externalId, text: String(draft.text),
-        attachmentIds: safeJsonParse<string[]>(draft.attachment_ids_json, []),
+        files: this.fileKeys(safeJsonParse<string[]>(draft.attachment_ids_json, [])),
       }), externalId, String(draft.draft_id));
     }
     if (!reported) {
@@ -2021,7 +2041,7 @@ export class SqliteStore {
       UPDATE messages_fts SET thread_id = ? WHERE rowid IN (
         SELECT f.fts_rowid FROM messages_fts_map f JOIN messages m ON m.id = f.message_id WHERE m.thread_id = ?)
     `).run(to, from);
-    for (const table of ["messages", "outbox", "gate_audit", "decision_feedback", "thread_aliases", "contractor_drafts"]) {
+    for (const table of ["messages", "outbox", "gate_audit", "decision_feedback", "thread_aliases", "contractor_drafts", "contractor_files"]) {
       this.db.prepare(`UPDATE ${table} SET thread_id = ? WHERE thread_id = ?`).run(to, from);
     }
     this.db.prepare("DELETE FROM threads WHERE id = ?").run(from);
@@ -2552,6 +2572,13 @@ export class SqliteStore {
     return this.db
       .prepare("SELECT id, thread_id FROM messages WHERE channel = ? AND account_id = ? AND external_id = ?")
       .get(channel, accountId, externalId) as SqlRow | undefined;
+  }
+
+  /** Also by the id that a send reported, when the channel lists the message under another one. */
+  holdsSentMessage(channel: ChannelId, accountId: string, externalId: string): boolean {
+    return this.db.prepare(`
+      SELECT 1 FROM messages WHERE channel = ? AND account_id = ? AND (external_id = ? OR sent_external_id = ?)
+    `).get(channel, accountId, externalId, externalId) !== undefined;
   }
 
   private removeReactionByExternalId(ev: InboundEvent & { kind: "message.deleted" }): IngestResult {
@@ -3157,7 +3184,9 @@ export class SqliteStore {
       edits: safeJsonParse<CommsMessageEdit[]>(row.edits_json, []),
       deleted: Number(row.deleted) === 1,
       reactions: safeJsonParse<CommsReaction[]>(row.reactions_json, []),
-      attachments: safeJsonParse<CommsAttachment[]>(row.attachments_json, []),
+      // A channel lists a file without a link. The hub fetches it when somebody opens this one.
+      attachments: safeJsonParse<CommsAttachment[]>(row.attachments_json, [])
+        .map((file) => ({ ...file, url: file.url ?? `/api/attachments/${encodeURIComponent(file.id)}` })),
       truncated: Number(row.truncated) === 1,
       more: row.more ? String(row.more) : null,
       extra: safeJsonParse<Record<string, unknown> | undefined>(row.extra_json, undefined),
@@ -3476,6 +3505,7 @@ export class SqliteStore {
       threadId: String(row.thread_id),
       text: String(row.text),
       textHash: String(row.text_hash),
+      files: safeJsonParse<ContractorDraftFileRecord[]>(row.files_json, []),
       sinceMessageId: text(row.since_message_id),
       threadHead: Number(row.thread_head),
       clientRequestId: String(row.client_request_id),
@@ -3494,8 +3524,8 @@ export class SqliteStore {
    * `maxWaiting` drafts that wait.
    */
   addContractorDraft(input: Pick<ContractorDraftRecord,
-    "personId" | "personName" | "threadId" | "text" | "textHash" | "sinceMessageId" | "threadHead" | "clientRequestId" |
-    "createdAt">, maxWaiting: number,
+    "personId" | "personName" | "threadId" | "text" | "textHash" | "files" | "sinceMessageId" | "threadHead" |
+    "clientRequestId" | "createdAt">, maxWaiting: number,
   ): { readonly draft: ContractorDraftRecord; readonly created: boolean } | null {
     return this.withTransaction(() => {
       const saved = () => this.db.prepare("SELECT * FROM contractor_drafts WHERE person_id = ? AND client_request_id = ?")
@@ -3507,12 +3537,39 @@ export class SqliteStore {
       if (Number(waiting.count) >= maxWaiting) return null;
       this.db.prepare(`
         INSERT INTO contractor_drafts
-          (id, person_id, person_name, thread_id, text, text_hash, since_message_id, thread_head, client_request_id, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(`cd_${randomUUID()}`, input.personId, input.personName, input.threadId, input.text,
-        input.textHash, input.sinceMessageId, input.threadHead, input.clientRequestId, input.createdAt);
+          (id, person_id, person_name, thread_id, text, text_hash, files_json, since_message_id, thread_head, client_request_id,
+           created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(`cd_${randomUUID()}`, input.personId, input.personName, input.threadId, input.text, input.textHash,
+        JSON.stringify(input.files), input.sinceMessageId, input.threadHead, input.clientRequestId, input.createdAt);
       return { draft: this.mapContractorDraft(saved()!), created: true };
     });
+  }
+
+  addContractorFile(file: { readonly attachmentId: string; readonly personId: string; readonly threadId: string; readonly createdAt: number }): void {
+    this.db.prepare("INSERT INTO contractor_files (attachment_id, person_id, thread_id, created_at) VALUES (?, ?, ?, ?)")
+      .run(file.attachmentId, file.personId, file.threadId, file.createdAt);
+  }
+
+  /** The files this person uploaded for this conversation. `unused` leaves out the ones in a reply that waits or went out. */
+  listContractorFiles(personId: string, threadId: string, { unused }: { readonly unused: boolean }): ContractorDraftFileRecord[] {
+    const rows = this.db.prepare(`
+      SELECT a.id, a.name, a.size FROM contractor_files f JOIN attachments a ON a.id = f.attachment_id
+      WHERE f.person_id = ? AND f.thread_id = ? ${unused ? `AND NOT EXISTS (
+        SELECT 1 FROM contractor_drafts d, json_each(d.files_json) used
+        WHERE d.person_id = f.person_id AND d.state IN ('pending', 'approved') AND used.value ->> 'attachmentId' = a.id)` : ""}
+      ORDER BY f.created_at, f.rowid
+    `).all(personId, threadId) as SqlRow[];
+    return rows.map(({ id, name, size }) =>
+      ({ id: String(id), attachmentId: String(id), name: String(name), size: Number(size) }));
+  }
+
+  contractorBytesUploadedSince(personId: string, since: number): number {
+    const row = this.db.prepare(`
+      SELECT COALESCE(SUM(a.size), 0) AS total FROM contractor_files f JOIN attachments a ON a.id = f.attachment_id
+      WHERE f.person_id = ? AND f.created_at > ?
+    `).get(personId, since) as SqlRow;
+    return Number(row.total);
   }
 
   hasContractorDraft(personId: string, clientRequestId: string): boolean {
@@ -4116,6 +4173,11 @@ export class SqliteStore {
          WHERE target_host = 'mac-edge' AND state = 'dispatching' AND instr(attachment_ids_json, ?) > 0`,
       )
       .all(JSON.stringify(id)).length > 0;
+  }
+
+  /** What each file holds, for telling the same message apart from a new one. */
+  fileKeys(attachmentIds: readonly string[]): string[] {
+    return attachmentIds.map((id) => this.getAttachment(id)?.sha256 ?? id);
   }
 
   getAttachment(id: string): StoredAttachmentRecord | null {

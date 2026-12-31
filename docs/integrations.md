@@ -38,7 +38,7 @@ Every channel in `comms.config.json` is off until `enabled` is `true`, and sendi
 | WhatsApp | Matrix bridge (`mode: "matrix"`) or `wa-shim` |
 | Slack | A Slack bridge at `bridgeBaseUrl` |
 | iMessage | The Mac Edge worker (`packages/edge-mac`). With SIP on, sending text and files works, and tapbacks, replies and files others send are shown. A file opens only if Messages has downloaded it to the Mac. Adding tapbacks and editing require macOS SIP off |
-| Upwork | Upwork bridge, or `mode: "edge"` on another host |
+| Upwork | Upwork bridge, or `mode: "edge"` on another host. Text only: Upwork takes files only on its own website |
 | Anything else | `matrix`, `http-bridge`, `webhook`, `edge` or `plugin` mode: see [plugins-and-bridges.md](plugins-and-bridges.md) |
 
 ## Google permissions
@@ -89,6 +89,23 @@ The dashboard's **MCP & API** tab gives copyable snippets for Claude Desktop, Cl
 **Streamable HTTP:** point the client at `http://127.0.0.1:4740/api/mcp` with `Authorization: Bearer <YOUR_COMMS_HUB_TOKEN>`.
 
 Sends from MCP go through the same fail-closed `prepare` → `send` gate as every other client.
+
+## Send files
+
+Attach files with the paperclip in the web app, or drop or paste them. The files go out in the order shown, and the text can be empty. A file from an earlier message needs no upload.
+
+- **AI apps:** `comms_upload_file` returns an ID for `attachmentIds` in `comms_prepare_message`. Over stdio it takes a `path` on that computer. Over HTTP the file has to be in the call as base64, so it suits small files. `comms_open_file` opens a file from a message.
+- **REST:** `POST /api/attachments`, then `attachmentIds` in `POST /api/messages/prepare`.
+
+One message carries at most 20 files and 25 MB together (`media.maxAttachmentBytes`). The hub refuses files that cannot arrive with `files_refused` and the reason, before anything is sent:
+
+| Channel | Files |
+| --- | --- |
+| Gmail, iMessage, WhatsApp through Matrix | Yes |
+| Slack | Yes, up to 18 MB each. Not into a reply thread, because the bridge would post them in the main conversation |
+| Upwork, `wa-shim`, custom workers | No |
+
+A proxy in front of the hub must accept bodies of 36 MB, because base64 makes a file a third larger. If a channel fails after the first file, the message is marked as uncertain and says how many files went out. See [ADR 0006](adr/0006-files-in-messages.md).
 
 ## REST and OpenAPI 3.1
 
@@ -155,6 +172,8 @@ Drafts wait under **Drafts to approve** in the web app. You can edit the text, t
 
 A contractor can withdraw a draft until you approve or reject it, and can have at most 100 drafts waiting.
 
+A draft can carry files. Open them from the draft before you approve it. A contractor can attach files from their computer, or a file from a conversation that you share with them for the same client. The hub refuses a file from another client. One person can upload 500 MB in 24 hours.
+
 ### Let a contractor send
 
 Turn on **Send without approval** for a person under **People & access**, or set `canSend` with `PATCH /api/contractors/{personId}`. Their page then has a **Send** button, and a reply goes out at once, as you, in every conversation you share with them. Drafts that already wait are not sent by this.
@@ -175,7 +194,7 @@ See [ADR 0005](adr/0005-contractor-ai-tools-send.md).
 
 ### Connect a contractor's AI app
 
-A contractor can use the same conversations from an AI app that supports MCP, at `<publicUrl>/mcp`. The app can list, read and search their conversations, and save, list and withdraw their drafts. It cannot approve anything, and it sends only when you [turned that on](#let-a-contractors-ai-app-send).
+A contractor can use the same conversations from an AI app that supports MCP, at `<publicUrl>/mcp`. The app can list, read and search their conversations, save, list and withdraw their drafts, and attach files to them. It cannot approve anything, and it sends only when you [turned that on](#let-a-contractors-ai-app-send).
 
 1. In the contractor application in Cloudflare Access, open **Advanced settings**, turn on [Managed OAuth](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/managed-oauth/) and save. Its settings decide which apps may connect: allow localhost and loopback clients for apps on a computer, and add the redirect address of each web app you allow.
 2. The contractor adds the address to their app and signs in with the same email as on the page. In Claude Code, for example:
@@ -187,6 +206,8 @@ A contractor can use the same conversations from an AI app that supports MCP, at
 Cloudflare signs the person in and passes the hub the same signed login as for the page, so the same limits apply. The hub stores no token for this. To stop it for one person, turn MCP off under **People & access**.
 
 The AI app sends what it reads to its own provider, as with anything the contractor copies there.
+
+An AI app can hardly pass on a file from the contractor's computer, because it would have to write out the whole file. So the contractor adds the file to the conversation on their page, and the app finds it with `comms_list_files` and puts it in a draft. For a small file that the app made itself there is `comms_upload_file`.
 
 ### Turn it off
 

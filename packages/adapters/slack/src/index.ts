@@ -15,6 +15,7 @@ import {
   type FullReadEnvelope,
   type HistoryOptions,
   type InboundEvent,
+  type OutgoingFiles,
 } from "@comms-hub/contracts";
 import { createHealthSnapshot } from "@comms-hub/adapter-sdk";
 import { emojiToSlackName, slackNameToEmoji } from "./emojiNames.ts";
@@ -128,6 +129,7 @@ interface SlackBridgeSendResponse {
   readonly message_ts?: string | null;
   readonly id?: string | null;
   readonly file?: { readonly id?: string | null } | null;
+  readonly files?: readonly ({ readonly id?: string | null } | null)[] | null;
   readonly error?: string | null;
 }
 
@@ -137,6 +139,9 @@ interface CachedSendEntry {
 }
 
 const DEFAULT_MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+
+/** The bridge reads at most 25 MB of JSON, and base64 makes a file a third larger. */
+const MAX_UPLOAD_BYTES = 18 * 1024 * 1024;
 const MAX_KNOWN_USERS = 5000;
 const SLACK_USER_ID_RE = /^[UW][A-Z0-9]{2,}$/;
 const SLACK_ID_LIKE_NAME_RE = /^[DUW][A-Z0-9]{8,}$/;
@@ -232,6 +237,16 @@ function slackMessageId({ workspace, channelId }: SlackChannelRef, ts: string): 
   return `${workspace}:${channelId}:${ts}`;
 }
 
+/** The bridge names the file it posted and not the message, so a sent file is stored under this id until the message arrives. */
+function sentFileId({ workspace, channelId }: SlackChannelRef, fileId: string): string {
+  return `${workspace}:${channelId}:file:${fileId}`;
+}
+
+function sentFileOf(message: CommsMessage, channel: SlackChannelRef): { sentExternalId?: string } {
+  const fileId = message.isFromMe ? message.attachments[0]?.externalId : null;
+  return fileId ? { sentExternalId: sentFileId(channel, fileId) } : {};
+}
+
 function slackMessageTs(channel: SlackChannelRef, id: string): string {
   const prefix = slackMessageId(channel, "");
   return id.startsWith(prefix) ? id.slice(prefix.length) : id;
@@ -323,6 +338,30 @@ function parseErrorText(payload: unknown, fallback: string): string {
     }
   }
   return fallback;
+}
+
+function readSendResponse(
+  res: Response,
+  data: SlackBridgeSendResponse | null,
+  target: ParsedSlackThreadId,
+  endpoint: string,
+): AdapterSendResult {
+  if (res.ok && data?.ok !== false) {
+    const ts = data?.ts ?? data?.message_ts;
+    return {
+      outcome: "sent",
+      externalMessageId: ts ? slackMessageId(target, ts) : null,
+      ts: parseSlackTsMs(ts) || Date.now(),
+    };
+  }
+  if (res.ok && data?.uncertain) {
+    return { outcome: "uncertain", error: data.error ?? `slack bridge ${endpoint} delivery uncertain` };
+  }
+  const refused = (res.status >= 400 && res.status < 500) || [501, 502, 503].includes(res.status);
+  return {
+    outcome: refused ? "failed_before_send" : "uncertain",
+    error: parseErrorText(data, `slack bridge ${endpoint} HTTP ${res.status}`),
+  };
 }
 
 export class SlackAdapter implements ChannelAdapter {
@@ -675,6 +714,7 @@ export class SlackAdapter implements ChannelAdapter {
           kind: "message.upserted",
           channel: "slack",
           accountId: ch.workspace,
+          ...sentFileOf(mapped, { workspace: ch.workspace, channelId: ch.id }),
           thread: {
             externalId: threadExternalId,
             accountId: ch.workspace,
@@ -786,6 +826,7 @@ export class SlackAdapter implements ChannelAdapter {
             kind: "message.upserted",
             channel: "slack",
             accountId: ch.workspace,
+            ...sentFileOf(mapped, { workspace: ch.workspace, channelId: ch.id }),
             thread: {
               externalId: threadExternalId,
               accountId: ch.workspace,
@@ -843,6 +884,7 @@ export class SlackAdapter implements ChannelAdapter {
             kind: "message.upserted",
             channel: "slack",
             accountId: ch.workspace,
+            ...sentFileOf(mapped, { workspace: ch.workspace, channelId: ch.id }),
             thread: {
               externalId: threadExternalId,
               accountId: ch.workspace,
@@ -1006,7 +1048,7 @@ export class SlackAdapter implements ChannelAdapter {
     }
 
     if (req.attachments && req.attachments.length > 0) {
-      return this.sendMultipartAttachments(parsed, threadTs, req, payloadHash);
+      return this.sendFiles(parsed, threadTs, req, payloadHash);
     }
 
     return this.sendTextMessage(parsed, threadTs, req, payloadHash);
@@ -1037,7 +1079,15 @@ export class SlackAdapter implements ChannelAdapter {
         }),
         body: JSON.stringify(body),
       });
-      return this.handleSendResponse(res, parsed, req.clientRequestId, payloadHash, "/send");
+      const data = (await res.json().catch(() => null)) as SlackBridgeSendResponse | null;
+      const read = readSendResponse(res, data, parsed, "/send");
+      const result = read.outcome === "sent"
+        ? { ...read, externalMessageId: read.externalMessageId ?? data?.id ?? req.clientRequestId }
+        : read;
+      if (result.outcome !== "failed_before_send") {
+        this.idempotencyCache.set(req.clientRequestId, { payloadHash, result });
+      }
+      return result;
     } catch (err) {
       const uncertain: AdapterSendResult = {
         outcome: "uncertain",
@@ -1048,148 +1098,82 @@ export class SlackAdapter implements ChannelAdapter {
     }
   }
 
-  private async sendMultipartAttachments(
+  refuseFiles({ externalThreadId, replyToExternalId, files }: OutgoingFiles): string | null {
+    // WARNING: The bridge ignores a reply thread when it posts a file, so the file would land in the main channel.
+    if (replyToExternalId || parseSlackThreadId(externalThreadId, this.defaultWorkspace)?.threadTs) {
+      return "Files cannot go into a Slack reply thread from here. Send them in the main conversation";
+    }
+    const max = Math.min(MAX_UPLOAD_BYTES, this.maxAttachmentBytes);
+    const large = files.find(({ size }) => size > max);
+    return large ? `"${large.name}" is too large for Slack. One file can be ${Math.floor(max / 1024 / 1024)} MB at most` : null;
+  }
+
+  /** Slack gets every file as a message of its own, with the text on the first. */
+  private async sendFiles(
     parsed: ParsedSlackThreadId,
     threadTs: string | null,
     req: AdapterSendRequest,
     payloadHash: string,
   ): Promise<AdapterSendResult> {
-    const attachments = req.attachments ?? [];
-    const prepared: {
-      readonly att: NonNullable<AdapterSendRequest["attachments"]>[number];
-      readonly bytes: Uint8Array<ArrayBuffer>;
-    }[] = [];
-
-    for (const att of attachments) {
-      let bytes: Uint8Array<ArrayBuffer>;
-      try {
-        bytes = await this.resolveAttachmentBytes(att);
-      } catch (err) {
-        return {
-          outcome: "failed_before_send",
-          error: err instanceof Error ? err.message : String(err),
-        };
-      }
-      if (bytes.byteLength > this.maxAttachmentBytes) {
-        return {
-          outcome: "failed_before_send",
-          error: `attachment "${att.name}" exceeds maxAttachmentBytes (${bytes.byteLength} > ${this.maxAttachmentBytes})`,
-        };
-      }
-      prepared.push({ att, bytes });
+    const files: { readonly name: string; readonly bytes: Uint8Array<ArrayBuffer> }[] = [];
+    try {
+      for (const att of req.attachments ?? []) files.push({ name: att.name, bytes: await this.resolveAttachmentBytes(att) });
+    } catch (err) {
+      return { outcome: "failed_before_send", error: err instanceof Error ? err.message : String(err) };
     }
+    const refusal = this.refuseFiles({
+      externalThreadId: req.externalThreadId,
+      replyToExternalId: threadTs,
+      files: files.map(({ name, bytes }) => ({ name, size: bytes.byteLength })),
+    });
+    if (refusal) return { outcome: "failed_before_send", error: refusal };
 
-    let lastResult: AdapterSendResult = {
-      outcome: "failed_before_send",
-      error: "no attachments provided",
-    };
-
-    for (let i = 0; i < prepared.length; i++) {
-      const item = prepared[i];
-      if (!item) continue;
-      const form = new FormData();
-      form.set("workspace", parsed.workspace);
-      form.set("channel", parsed.channelId);
-      form.set("filename", item.att.name);
-      form.set("clientRequestId", req.clientRequestId);
-      if (threadTs) {
-        form.set("thread_ts", threadTs);
+    let result: AdapterSendResult = { outcome: "failed_before_send", error: "no attachments provided" };
+    for (const [index, file] of files.entries()) {
+      const next = await this.uploadFile(parsed, file, index, req);
+      if (index === 0) result = next;
+      // The first file is already out, so a later failure can never count as "not sent".
+      else if (next.outcome !== "sent") {
+        result = { ...result, outcome: "uncertain", error: `Sent ${index} of ${files.length} files: ${next.error ?? "unknown error"}` };
       }
-      if (i === 0 && req.text.length > 0) {
-        form.set("initial_comment", req.text);
-      }
-      const blob = new Blob([item.bytes], {
-        type: item.att.mime || "application/octet-stream",
-      });
-      form.set("file", blob, item.att.name);
-
-      try {
-        const res = await this.fetchImpl(`${this.bridgeBaseUrl}/files/upload`, {
-          method: "POST",
-          headers: this.authHeaders({
-            "Idempotency-Key":
-              prepared.length === 1
-                ? req.clientRequestId
-                : `${req.clientRequestId}:${i}`,
-          }),
-          body: form,
-        });
-        lastResult = await this.handleSendResponse(
-          res,
-          parsed,
-          req.clientRequestId,
-          payloadHash,
-          "/files/upload",
-          i === prepared.length - 1,
-        );
-        if (lastResult.outcome !== "sent") {
-          return lastResult;
-        }
-      } catch (err) {
-        const uncertain: AdapterSendResult = {
-          outcome: "uncertain",
-          error: err instanceof Error ? err.message : String(err),
-        };
-        this.idempotencyCache.set(req.clientRequestId, { payloadHash, result: uncertain });
-        return uncertain;
-      }
+      if (result.outcome !== "sent") break;
     }
-
-    return lastResult;
+    if (result.outcome !== "failed_before_send") {
+      this.idempotencyCache.set(req.clientRequestId, { payloadHash, result });
+    }
+    return result;
   }
 
-  private async handleSendResponse(
-    res: Response,
-    target: ParsedSlackThreadId,
-    clientRequestId: string,
-    payloadHash: string,
-    endpoint: string,
-    cacheSuccess = true,
+  private async uploadFile(
+    parsed: ParsedSlackThreadId,
+    file: { readonly name: string; readonly bytes: Uint8Array<ArrayBuffer> },
+    index: number,
+    { text, clientRequestId }: AdapterSendRequest,
   ): Promise<AdapterSendResult> {
-    const data = (await res.json().catch(() => null)) as SlackBridgeSendResponse | null;
-    if (res.ok && data?.ok !== false) {
-      const ts = data?.ts ?? data?.message_ts;
-      const externalMessageId = ts
-        ? slackMessageId(target, ts)
-        : data?.file?.id ?? data?.id ?? clientRequestId;
-      const result: AdapterSendResult = {
-        outcome: "sent",
-        externalMessageId: String(externalMessageId),
-        ts: parseSlackTsMs(ts) || Date.now(),
-      };
-      if (cacheSuccess) {
-        this.idempotencyCache.set(clientRequestId, { payloadHash, result });
-      }
-      return result;
+    const startedAt = Date.now();
+    try {
+      const res = await this.fetchImpl(`${this.bridgeBaseUrl}/files/upload`, {
+        method: "POST",
+        headers: this.authHeaders({
+          "Content-Type": "application/json",
+          "Idempotency-Key": index === 0 ? clientRequestId : `${clientRequestId}:${index}`,
+        }),
+        body: JSON.stringify({
+          workspace: parsed.workspace,
+          channel: parsed.channelId,
+          filename: file.name,
+          ...(index === 0 && text.trim() && { initial_comment: text }),
+          data_base64: Buffer.from(file.bytes.buffer).toString("base64"),
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as SlackBridgeSendResponse | null;
+      const result = readSendResponse(res, data, parsed, "/files/upload");
+      if (result.outcome !== "sent" || result.externalMessageId) return result;
+      const fileId = data?.files?.find((posted) => posted?.id)?.id ?? data?.file?.id;
+      return { ...result, externalMessageId: fileId ? sentFileId(parsed, fileId) : null, ts: startedAt };
+    } catch (err) {
+      return { outcome: "uncertain", error: err instanceof Error ? err.message : String(err) };
     }
-
-    if (res.ok && data?.uncertain) {
-      const result: AdapterSendResult = {
-        outcome: "uncertain",
-        error: data.error ?? `slack bridge ${endpoint} delivery uncertain`,
-      };
-      this.idempotencyCache.set(clientRequestId, { payloadHash, result });
-      return result;
-    }
-
-    if (
-      (res.status >= 400 && res.status < 500) ||
-      res.status === 501 ||
-      res.status === 502 ||
-      res.status === 503
-    ) {
-      return {
-        outcome: "failed_before_send",
-        error: parseErrorText(data, `slack bridge ${endpoint} HTTP ${res.status}`),
-      };
-    }
-
-    const uncertain: AdapterSendResult = {
-      outcome: "uncertain",
-      error: parseErrorText(data, `slack bridge ${endpoint} HTTP ${res.status}`),
-    };
-    this.idempotencyCache.set(clientRequestId, { payloadHash, result: uncertain });
-    return uncertain;
   }
 
   editMessage(thread: string, id: string, text: string, opts?: { accountId?: string }) {

@@ -26,9 +26,9 @@ export interface DashboardServerOptions {
   readonly host?: string;
   /** Default bind port for listen(). */
   readonly port?: number;
-  /** Maximum request body size forwarded to upstream (bytes). Defaults to 10 MiB. */
+  /** Maximum request body size forwarded to upstream (bytes). Defaults to 40 MiB. */
   readonly maxBodyBytes?: number;
-  /** Upstream timeout for non-SSE requests (ms). Defaults to 30_000. */
+  /** Upstream timeout for non-SSE requests (ms). Defaults to 120_000. */
   readonly proxyTimeoutMs?: number;
 }
 
@@ -45,8 +45,10 @@ export interface DashboardServerHandle {
 }
 
 const DEFAULT_PUBLIC_DIR = fileURLToPath(new URL("../public", import.meta.url));
-const DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024;
-const DEFAULT_PROXY_TIMEOUT_MS = 30_000;
+/** The hub takes 25 MB of files, and base64 makes them a third larger. */
+const DEFAULT_MAX_BODY_BYTES = 40 * 1024 * 1024;
+/** A message with large files goes out while the page waits. */
+const DEFAULT_PROXY_TIMEOUT_MS = 120_000;
 
 const MIME_TYPES: Readonly<Record<string, string>> = {
   ".html": "text/html; charset=utf-8",

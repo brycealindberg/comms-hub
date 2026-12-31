@@ -5,7 +5,7 @@ import type { ContractorDraftView, ContractorMessageView, ContractorThreadView }
 
 import { draftsInConversation, firstView, keepIfSame, mergeEarlier, mergeLatest, toMessage, toSearchHit, toThread } from "../src/contractor/adapt.ts";
 import { ContractorApiError, HttpContractorClient } from "../src/contractor/client.ts";
-import { beginSave, endSave, failSave, getUnsent, restoreText, setUnsent, unsentKey } from "../src/contractor/unsent.ts";
+import { addFiles, beginSave, changeUnsent, endSave, failSave, getUnsent, restoreDraft, unsentKey } from "../src/contractor/unsent.ts";
 
 const message = (n: number, more: Partial<ContractorMessageView> = {}): ContractorMessageView => ({
   id: `m${n}`, threadId: "t", sender: "Ada", fromOwner: false, sentAt: n, text: `text ${n}`, formatted: null,
@@ -85,7 +85,7 @@ test("search marks the words as typed, also with special characters", () => {
 test("a conversation shows open drafts, and a refusal only while it is the newest and recent", () => {
   const day = 86_400_000;
   const draft = (id: string, createdAt: number, state: ContractorDraftView["state"], threadId = "t"): ContractorDraftView =>
-    ({ id, threadId, createdAt, state, text: id, changed: false, sentByMe: false, failed: false, reason: null });
+    ({ id, threadId, createdAt, state, text: id, files: [], changed: false, sentByMe: false, failed: false, reason: null });
   const shown = (drafts: ContractorDraftView[], now = 10 * day) => draftsInConversation(drafts, "t", now).map(({ id }) => id);
   assert.deepEqual(shown([draft("new", 3, "waiting"), draft("old", 1, "approved"), draft("sent", 2, "sent"), draft("other", 2, "waiting", "x")]), ["old", "new"]);
   assert.deepEqual(shown([draft("refused", 9 * day, "not_approved"), draft("gone", 9.5 * day, "withdrawn")]), ["refused"]);
@@ -95,7 +95,7 @@ test("a conversation shows open drafts, and a refusal only while it is the newes
 });
 
 test("a retry of the same text reuses its request id, and other text or a conflict gets a new one", () => {
-  setUnsent("a", { text: "Hello" });
+  changeUnsent("a", { text: "Hello" });
   const first = beginSave("a");
   assert.equal(beginSave("a"), null, "no second save while one is running");
   failSave("a", "no connection", true);
@@ -106,16 +106,49 @@ test("a retry of the same text reuses its request id, and other text or a confli
   const afterConflict = beginSave("a");
   assert.notEqual(afterConflict?.clientRequestId, first?.clientRequestId);
   failSave("a", "no connection", true);
-  setUnsent("a", { ...getUnsent("a"), text: "Hello again" });
-  assert.notEqual(beginSave("a")?.clientRequestId, afterConflict?.clientRequestId);
-  endSave("a", "Hello again");
+  changeUnsent("a", { text: "Hello again" });
+  const other = beginSave("a")!;
+  assert.notEqual(other.clientRequestId, afterConflict?.clientRequestId);
+  endSave("a", other);
   assert.equal(getUnsent("a").text, "");
 });
 
+test("files upload one after another, a failed one is named, and nothing is saved before they are there", async () => {
+  const running: string[] = [];
+  const upload = async ({ name }: { name: string }) => {
+    running.push(name);
+    assert.equal(beginSave("f"), null, "a reply does not leave without its files");
+    await Promise.resolve();
+    if (name === "b.pdf") throw new Error("Too large");
+    return { id: `id-${name}`, name, size: 5 };
+  };
+  changeUnsent("f", { text: "See these" });
+  const added = addFiles("f", [{ name: "a.pdf" }, { name: "b.pdf" }, { name: "c.pdf" }], upload);
+  assert.deepEqual(getUnsent("f").uploading, ["a.pdf", "b.pdf", "c.pdf"]);
+  await added;
+  assert.deepEqual(running, ["a.pdf", "b.pdf", "c.pdf"]);
+  assert.deepEqual([getUnsent("f").uploading, getUnsent("f").error], [[], '"b.pdf" was not attached. Too large']);
+
+  const first = beginSave("f")!;
+  assert.deepEqual(first.fileIds, ["id-a.pdf", "id-c.pdf"]);
+  failSave("f", "no connection", true);
+  changeUnsent("f", { files: getUnsent("f").files.slice(0, 1) });
+  const second = beginSave("f")!;
+  assert.notEqual(second.clientRequestId, first.clientRequestId, "other files are another reply");
+  await addFiles("f", [{ name: "late.pdf" }], async ({ name }) => ({ id: name, name, size: 1 }));
+  endSave("f", second);
+  assert.deepEqual([getUnsent("f").text, getUnsent("f").files.map(({ id }) => id)], ["", ["late.pdf"]]);
+
+  changeUnsent("f", { text: " " });
+  assert.deepEqual(beginSave("f")?.fileIds, ["late.pdf"], "files can go out without words");
+});
+
 test("a draft that is put back does not replace text that was typed since", () => {
-  setUnsent("b", { text: "typed" });
-  restoreText("b", "draft");
+  const file = (id: string) => ({ id, name: `${id}.pdf`, size: 1 });
+  changeUnsent("b", { text: "typed", files: [file("new"), file("both")] });
+  restoreDraft("b", { text: "draft", files: [file("both"), file("old")] });
   assert.equal(getUnsent("b").text, "draft\n\ntyped");
+  assert.deepEqual(getUnsent("b").files.map(({ id }) => id), ["both", "old", "new"]);
 });
 
 test("text that was typed belongs to one person, also after a reload", (t) => {
@@ -130,7 +163,7 @@ test("text that was typed belongs to one person, also after a reload", (t) => {
     if (before) Object.defineProperty(globalThis, "localStorage", before);
     else Reflect.deleteProperty(globalThis, "localStorage");
   });
-  setUnsent(unsentKey("sam", "t"), { text: "Sam's words" });
+  changeUnsent(unsentKey("sam", "t"), { text: "Sam's words" });
   assert.equal(getUnsent(unsentKey("kim", "t")).text, "");
   assert.equal(getUnsent(unsentKey("sam", "t")).text, "Sam's words");
   assert.equal(stored.size, 1);
@@ -186,7 +219,7 @@ test("a visit starts on the conversations that need a reply, or on all of them w
   const thread = (id: string, needsReply: boolean) => toThread({
     id, title: id, channel: "slack", clientId: null, clientName: null, isGroup: false, lastMessageAt: 1,
     lastMessagePreview: "Hi", lastMessageSender: "Ada", lastMessageFromOwner: false, needsReply, decision: null,
-    unreadCount: 0, waitingDraftCount: 0, replyTo: null,
+    unreadCount: 0, waitingDraftCount: 0, replyTo: null, filesRefused: null,
   } satisfies ContractorThreadView);
   assert.equal(firstView([thread("a", false), thread("b", true)]), "needs-reply");
   assert.equal(firstView([thread("a", false), thread("b", false)]), "all");

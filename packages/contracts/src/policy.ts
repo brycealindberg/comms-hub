@@ -1,3 +1,4 @@
+import type { ContractorDraftFile } from "./contractor.ts";
 import type { ChannelId } from "./msgschema.ts";
 
 export type GateMode = "enforce" | "report";
@@ -214,6 +215,8 @@ export interface ContractorDraft {
   readonly threadTitle: string;
   readonly channel: ChannelId;
   readonly text: string;
+  /** Each id opens the file at `/api/attachments/:id`. */
+  readonly files: readonly ContractorDraftFile[];
   readonly state: ContractorDraftState;
   /** The text that was approved, which can differ from `text`. */
   readonly sentText: string | null;
@@ -242,7 +245,7 @@ export interface ListContractorDraftsResponse {
 export interface ApproveContractorDraftRequest {
   /** The conversation the owner saw. A draft that has moved to another one is not sent. */
   readonly threadId: string;
-  /** The exact text the owner saw or edited. */
+  /** The exact text the owner saw or edited. Its files always go with it, so with files it can be blank. */
   readonly text: string;
   /** The address the owner saw. Email needs it, and a reply that would now go to another one is not sent. */
   readonly recipient?: string;

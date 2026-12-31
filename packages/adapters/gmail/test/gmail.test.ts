@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import test from "node:test";
-import { validateEnvelope, type InboundEvent } from "@comms-hub/contracts";
+import { MAX_MESSAGE_FILE_BYTES, validateEnvelope, type InboundEvent } from "@comms-hub/contracts";
 import { runAdapterConformanceSuite } from "@comms-hub/adapter-sdk";
 import {
   DEFAULT_GMAIL_TRIAGE_QUERY,
@@ -16,7 +17,7 @@ import {
   textToGmailHtml,
   type GmailMessagePart,
 } from "../src/index.ts";
-import { stripInvisibleSpacers } from "../src/mime.ts";
+import { buildUploadBody, stripInvisibleSpacers } from "../src/mime.ts";
 
 interface FakeGmailMessage {
   readonly id: string;
@@ -74,6 +75,21 @@ interface CapturedSend {
   readonly raw: string;
   readonly decodedRfc2822: string;
   readonly threadId?: string;
+}
+
+/** Reads an upload the way Google does, and gives it the shape of the ordinary request. */
+function readUpload(url: URL, path: string, init: RequestInit | undefined): unknown {
+  assert.equal(url.searchParams.get("uploadType"), "multipart");
+  const boundary = /^multipart\/related; boundary="([^"]+)"$/.exec(new Headers(init?.headers).get("Content-Type") ?? "")![1]!;
+  const body = Buffer.from(init?.body as Uint8Array).toString("utf8");
+  const [before, metadata, message, after] = body.split(`--${boundary}`);
+  assert.deepEqual([before, after], ["", "--\r\n"]);
+  const jsonHead = "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n";
+  const mailHead = "\r\nContent-Type: message/rfc822\r\n\r\n";
+  assert.ok(metadata!.startsWith(jsonHead) && message!.startsWith(mailHead));
+  const parsed = JSON.parse(metadata!.slice(jsonHead.length)) as { message?: object };
+  const raw = encodeBase64Url(message!.slice(mailHead.length, -2));
+  return path.endsWith("/drafts") ? { message: { ...parsed.message, raw } } : { ...parsed, raw };
 }
 
 function createFakeGmailHarness(stores: readonly FakeGmailAccountStore[]) {
@@ -135,8 +151,10 @@ function createFakeGmailHarness(stores: readonly FakeGmailAccountStore[]) {
       );
     }
 
-    const path = url.pathname.replace(/^\/gmail\/v1/, "");
-    const parsedBody: unknown = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+    // Google takes a large email at another address, as the raw message next to its metadata.
+    const isUpload = url.pathname.startsWith("/upload/");
+    const path = url.pathname.replace(/^(\/upload)?\/gmail\/v1/, "");
+    const parsedBody: unknown = isUpload ? readUpload(url, path, init) : typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
     requests.push({ email: store.email, method, path, search: url.searchParams, body: parsedBody });
 
     if (path === "/users/me/labels" && method === "GET") {
@@ -241,10 +259,7 @@ function createFakeGmailHarness(stores: readonly FakeGmailAccountStore[]) {
     }
 
     if (path === "/users/me/messages/send" && method === "POST") {
-      const body = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as {
-        raw?: string;
-        threadId?: string;
-      };
+      const body = (parsedBody ?? {}) as { raw?: string; threadId?: string };
       sentCounter++;
       const id = `msg_sent_${sentCounter}`;
       sentPayloads.push({
@@ -831,6 +846,44 @@ test("gmail send forward_draft stages a draft and never calls messages.send", as
   const replay = await adapter.send(req);
   assert.deepEqual(replay, result);
   assert.equal(harness.drafts.length, 1, "idempotent replay must not stage a second draft");
+});
+
+test("gmail sends several files in one email, without words too, and keeps their names in every mail app", async () => {
+  const store = makeSampleStore("alex@primary.dev", "rt_primary", "thr_files");
+  const { adapter, harness } = makeAdapter([store]);
+  const names = ["plan.pdf", 'Café "plan" – v2.pdf', "计划.pdf"];
+  const req = (more: object) => ({
+    clientRequestId: randomUUID(), accountId: store.email, externalThreadId: "thr_files", text: "Here are the plans", isGroup: false,
+    attachments: names.map((name, i) => ({ id: `a${i}`, name, mime: "application/pdf", bytesBase64: Buffer.from(`file ${i}`).toString("base64") })),
+    ...more,
+  });
+  assert.equal((await adapter.send(req({}))).outcome, "sent");
+  const { decodedRfc2822: raw, threadId } = harness.sentPayloads[0]!;
+  assert.equal(threadId, "thr_files");
+  for (const [i, name] of [
+    'filename="plan.pdf"', "filename=\"Caf_ 'plan' _ v2.pdf\"; filename*=UTF-8''Caf%C3%A9%20%27plan%27%20%E2%80%93%20v2.pdf",
+    "filename=\"_.pdf\"; filename*=UTF-8''%E8%AE%A1%E5%88%92.pdf",
+  ].entries()) {
+    assert.ok(raw.includes(`Content-Disposition: attachment; ${name}\r\n`), name);
+    assert.ok(raw.includes(Buffer.from(`file ${i}`).toString("base64")));
+  }
+  assert.ok(raw.includes("Here are the plans"));
+
+  assert.equal((await adapter.send(req({ text: "" }))).outcome, "sent");
+  assert.ok(harness.sentPayloads[1]!.decodedRfc2822.includes('filename="plan.pdf"'));
+  const words = await adapter.send(req({ text: "Only words", attachments: [] }));
+  assert.equal(words.outcome, "sent");
+  assert.deepEqual(harness.requests.filter(({ path }) => path === "/users/me/messages/send").map(({ search }) => search.get("uploadType")),
+    ["multipart", "multipart", null]);
+});
+
+test("gmail: 25 MB of files stays below the 35 MB that Google takes", () => {
+  const bytesBase64 = Buffer.alloc(MAX_MESSAGE_FILE_BYTES).toString("base64");
+  const raw = buildRfc2822Message({
+    from: "alex@primary.dev", to: ["alice@client.io"], subject: "Plans", text: "word ".repeat(2_000),
+    attachments: [{ name: "plans.zip", mime: "application/zip", bytesBase64 }],
+  });
+  assert.ok(buildUploadBody({ threadId: "t" }, raw).bytes.byteLength < 36_700_160);
 });
 
 test("gmail thread actions archive, trash, mark unread, and manage labels", async () => {

@@ -26,6 +26,7 @@ import {
 } from "@comms-hub/adapter-sdk";
 import {
   buildRfc2822Message,
+  buildUploadBody,
   decodeBase64Url,
   decodeGmailPayload,
   findGmailPart,
@@ -85,6 +86,12 @@ export {
 } from "./mime.ts";
 
 export const DEFAULT_GMAIL_API_BASE_URL = "https://gmail.googleapis.com/gmail/v1";
+
+/** Google takes a message of up to 35 MB here. Its ordinary address refuses a large email. */
+function uploadUrl(apiBaseUrl: string, path: string): string {
+  const url = new URL(apiBaseUrl);
+  return `${url.origin}/upload${url.pathname.replace(/\/$/, "")}${path}?uploadType=multipart`;
+}
 export const DEFAULT_GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
 
 export const GMAIL_MANIFEST: AdapterManifest = {
@@ -775,17 +782,20 @@ export class GmailAdapter implements ChannelAdapter {
   private async requestJson<T>(
     account: ResolvedGmailAccount,
     path: string,
-    init: { method?: string; body?: unknown } = {},
+    init: { method?: string; body?: unknown; upload?: { readonly contentType: string; readonly bytes: Uint8Array<ArrayBuffer> } } = {},
     allowRefreshRetry = true,
   ): Promise<T> {
     const token = await this.obtainAccessToken(account, false);
-    const url = `${account.apiBaseUrl}${path}`;
+    const url = init.upload ? uploadUrl(account.apiBaseUrl, path) : `${account.apiBaseUrl}${path}`;
     const headers: Record<string, string> = {
       Authorization: `Bearer ${token}`,
       Accept: "application/json",
     };
-    let serializedBody: string | undefined;
-    if (init.body !== undefined) {
+    let serializedBody: string | Uint8Array<ArrayBuffer> | undefined;
+    if (init.upload) {
+      headers["Content-Type"] = init.upload.contentType;
+      serializedBody = init.upload.bytes;
+    } else if (init.body !== undefined) {
       headers["Content-Type"] = "application/json";
       serializedBody = JSON.stringify(init.body);
     }
@@ -1411,15 +1421,11 @@ export class GmailAdapter implements ChannelAdapter {
     account: ResolvedGmailAccount,
     rawRfc2822: string,
     threadId: string | undefined,
+    hasFiles: boolean,
   ): Promise<string> {
-    const message: Record<string, unknown> = { raw: encodeBase64Url(rawRfc2822) };
-    if (threadId) {
-      message.threadId = threadId;
-    }
-    const draft = await this.requestJson<GmailDraftResponse>(account, "/users/me/drafts", {
-      method: "POST",
-      body: { message },
-    });
+    const draft = await this.requestJson<GmailDraftResponse>(account, "/users/me/drafts", hasFiles
+      ? { method: "POST", upload: buildUploadBody({ message: { ...(threadId && { threadId }) } }, rawRfc2822) }
+      : { method: "POST", body: { message: { raw: encodeBase64Url(rawRfc2822), ...(threadId && { threadId }) } } });
     if (!draft.id) {
       throw new GmailApiError(account.accountId, 200, "Gmail drafts.create returned no draft id");
     }
@@ -1492,7 +1498,7 @@ export class GmailAdapter implements ChannelAdapter {
       attachments,
       allowEmptyTo: true,
     });
-    return this.createDraft(account, raw, threadId);
+    return this.createDraft(account, raw, threadId, attachments.length > 0);
   }
 
   async send(req: AdapterSendRequest): Promise<AdapterSendResult> {
@@ -1676,18 +1682,14 @@ export class GmailAdapter implements ChannelAdapter {
       };
     }
 
-    const sendBody: Record<string, unknown> = {
-      raw: encodeBase64Url(rawRfc2822),
-    };
-    if (threadIdForSend) {
-      sendBody.threadId = threadIdForSend;
-    }
-
+    const metadata = { ...(threadIdForSend && { threadId: threadIdForSend }) };
     try {
       const sent = await this.requestJson<{ readonly id?: string; readonly threadId?: string }>(
         account,
         "/users/me/messages/send",
-        { method: "POST", body: sendBody },
+        loaded.length > 0
+          ? { method: "POST", upload: buildUploadBody(metadata, rawRfc2822) }
+          : { method: "POST", body: { raw: encodeBase64Url(rawRfc2822), ...metadata } },
       );
       if (sent.threadId) {
         this.threadToAccount.set(sent.threadId, account.accountId);
@@ -1807,7 +1809,7 @@ export class GmailAdapter implements ChannelAdapter {
           text,
           allowEmptyTo: true,
         });
-        const externalDraftId = await this.createDraft(account, raw, threadId);
+        const externalDraftId = await this.createDraft(account, raw, threadId, false);
         return { ...base, ok: true, externalDraftId, applied: { to } };
       }
 

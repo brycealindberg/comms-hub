@@ -370,6 +370,25 @@ test("proxies /api/* REST calls, injects server-side Bearer token, strips spoofe
   }
 });
 
+test("passes a 25 MB file to the hub, and refuses a body that is too large for one", async () => {
+  const hub = await startFakeHub("token");
+  const dashboard = createDashboardServer({ hubUrl: hub.baseUrl, hubToken: "token" });
+  const { baseUrl } = await dashboard.listen(0, "127.0.0.1");
+  const post = (size: number) => fetch(`${baseUrl}/api/attachments`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: Buffer.alloc(size, "A"),
+  });
+  try {
+    const encoded = Math.ceil(25 * 1024 * 1024 / 3) * 4;
+    await post(encoded + 200);
+    assert.deepEqual(hub.requests.map(({ url, body }) => [url, body.length]), [["/api/attachments", encoded + 200]]);
+    assert.equal((await post(41 * 1024 * 1024)).status, 413);
+    assert.equal(hub.requests.length, 1);
+  } finally {
+    await dashboard.close();
+    await hub.close();
+  }
+});
+
 test("proxies /api/events SSE stream in real time with cursor forwarding and clean disconnect", async () => {
   const secretToken = "hub-sse-secret-token";
   const hub = await startFakeHub(secretToken);
