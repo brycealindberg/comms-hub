@@ -74,6 +74,11 @@ import type {
   SendMessageResponse,
 } from "./policy.ts";
 
+export interface DownloadedAttachment {
+  readonly bytes: Uint8Array;
+  readonly mime: string;
+}
+
 export interface CommsHubClientOptions {
   readonly baseUrl: string;
   readonly token?: string;
@@ -145,6 +150,11 @@ export class CommsHubClient {
       body: opts?.body !== undefined ? JSON.stringify(opts.body) : undefined,
       signal: opts?.signal,
     });
+    return await this.readJson(res) as T;
+  }
+
+  /** The parsed body. Throws the hub's own error when the request failed. */
+  private async readJson(res: Response): Promise<unknown> {
     const text = await res.text();
     let parsed: unknown = null;
     if (text) {
@@ -162,7 +172,7 @@ export class CommsHubClient {
         errObj.message ?? errObj.error ?? `Request failed (${res.status})`,
       );
     }
-    return parsed as T;
+    return parsed;
   }
 
   reactMessage(messageId: string, req: ReactMessageRequest, signal?: AbortSignal): Promise<ReactMessageResponse> {
@@ -462,6 +472,14 @@ export class CommsHubClient {
 
   attachmentUrl(attachmentId: string): string {
     return this.url(`/attachments/${encodeURIComponent(attachmentId)}`);
+  }
+
+  async downloadAttachment(attachmentId: string, signal?: AbortSignal): Promise<DownloadedAttachment> {
+    const res = await this.fetchImpl(this.attachmentUrl(attachmentId), { headers: this.headers({ accept: "*/*" }), signal });
+    if (!res.ok) await this.readJson(res);
+    return {
+      bytes: new Uint8Array(await res.arrayBuffer()), mime: res.headers.get("content-type") ?? "application/octet-stream",
+    };
   }
 
   async *subscribeEvents(opts?: {

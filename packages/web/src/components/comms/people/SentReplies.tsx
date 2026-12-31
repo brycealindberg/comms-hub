@@ -2,6 +2,7 @@ import type { ContractorDraft } from "@comms-hub/contracts";
 import { useCommsHub } from "@comms-hub/react";
 import { useCallback, useState } from "react";
 
+import { FileChips } from "@/components/comms/FileChips";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useHubRefresh } from "@/hooks/use-hub-refresh";
@@ -58,6 +59,7 @@ export function SentReplies({ personId }: { personId: string }) {
             <span className="flex min-w-0 flex-col items-start gap-1">
               <span className="font-medium break-words">{draft.threadTitle}</span>
               <span dir="auto" className="break-words whitespace-pre-wrap [overflow-wrap:anywhere]">{draft.sentText}</span>
+              <FileChips files={draft.files} hrefOf={(id) => client.attachmentUrl(id)} />
               {draft.sentByAiTool && <Badge variant="outline">With their AI tool</Badge>}
               <Outcome delivery={draft.delivery} />
             </span>

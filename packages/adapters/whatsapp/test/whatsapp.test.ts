@@ -364,6 +364,19 @@ test("whatsapp: kill-switch denies sends with zero network calls", async () => {
   assert.equal(state.sendCalls.length, 0);
 });
 
+test("whatsapp: the shim cannot send files, so a message with one is not sent without it", async () => {
+  const { fetchImpl, state } = createFakeWaShim();
+  const adapter = new WhatsAppAdapter({ shimBaseUrl: "http://wa-shim.local:3100", apiKey: "test-wa-key", allowSends: true, fetchImpl });
+  assert.equal(adapter.manifest.capabilities.attachments, false);
+  const res = await adapter.send({
+    clientRequestId: "33333333-3333-4333-8333-333333333334", accountId: "default", externalThreadId: "15551234567@s.whatsapp.net",
+    text: "The plan is attached", isGroup: false,
+    attachments: [{ id: "att-1", name: "plan.pdf", mime: "application/pdf", bytesBase64: "eA==" }],
+  });
+  assert.equal(res.outcome, "failed_before_send");
+  assert.equal(state.sendCalls.length, 0);
+});
+
 test("whatsapp: group-send kill switch blocks groups, and enables /messages/send-group when allowed", async () => {
   const groupJid = "120363012345678901@g.us";
 

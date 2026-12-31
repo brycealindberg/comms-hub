@@ -38,6 +38,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 
 import { formatChannelLabel, formatRelativeTime } from "./channelMeta";
+import { FileChips } from "./FileChips";
 import { PolicyGateDialog } from "./PolicyGateDialog";
 
 const LATEST_MESSAGES = 3;
@@ -303,6 +304,12 @@ function DraftCard({
               }}
             />
           </Field>
+          {draft.files.length > 0 && (
+            <div className="flex min-w-0 flex-col gap-1">
+              <p className="text-sm font-medium">Files that go with it</p>
+              <FileChips files={draft.files} hrefOf={(id) => client.attachmentUrl(id)} />
+            </div>
+          )}
           {delivery?.state === "failed_before_send" && (
             <Alert variant="warning">
               <AlertTriangleIcon />
@@ -324,7 +331,7 @@ function DraftCard({
             Reject
           </Button>
           <Button
-            disabled={busy !== null || !text.trim() || nobodyToAnswer}
+            disabled={busy !== null || (!text.trim() && draft.files.length === 0) || nobodyToAnswer}
             onClick={() => void approve(text, draft.recipient)}
           >
             {busy === "approve" ? "Checking…" : "Approve and send"}

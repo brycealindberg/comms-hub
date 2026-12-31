@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import type {
   AdapterCapabilities,
@@ -642,9 +645,11 @@ test("MCP stdio JSON-RPC handles initialize, tools/list, comms_list_threads, com
       "comms_list_threads",
       "comms_read_thread",
       "comms_search",
+      "comms_open_file",
       "comms_prepare_message",
       "comms_send_message",
       "comms_mark_read",
+      "comms_upload_file",
     ],
   );
 
@@ -784,4 +789,27 @@ test("CLI validates usage errors and handles mark-read and API errors cleanly", 
   const markReadCode = await runCli(["mark-read", "th_wa_1"], { fetchImpl, io: markReadCap.io });
   assert.equal(markReadCode, 0);
   assert.match(markReadCap.stdout(), /Marked read: Jane Doe \(th_wa_1\)/);
+});
+
+test("MCP over stdio uploads a file by its path on this computer, or by its content", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "comms-hub-cli-test-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, "plan.pdf");
+  await writeFile(path, "plan");
+  const plan = Buffer.from("plan").toString("base64");
+  const calls = [
+    { path }, { path, name: "Plan for Ana.pdf", mimeType: "application/pdf" }, { contentBase64: plan, name: "made.txt" },
+    { path, contentBase64: plan }, {}, { contentBase64: plan }, { contentBase64: "?", name: "a" }, { path: join(dir, "missing.pdf") },
+  ];
+  const { fetchImpl, requests } = makeFakeFetch(({ body }) => jsonResponse({ attachment: { id: "att_1", name: (body as { name: string }).name } }));
+  const cap = captureIo(calls.map((args, id) =>
+    JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "comms_upload_file", arguments: args } })));
+  assert.equal(await runCli(["mcp"], { fetchImpl, io: cap.io }), 0);
+  const answers = cap.stdout().trim().split("\n").map((line) => JSON.parse(line) as { result: { isError?: boolean } });
+  assert.deepEqual(answers.map(({ result }) => result.isError === true), [false, false, false, true, true, true, true, true]);
+  assert.deepEqual(requests.map(({ body }) => body), [
+    { name: "plan.pdf", mime: "application/octet-stream", bytesBase64: plan },
+    { name: "Plan for Ana.pdf", mime: "application/pdf", bytesBase64: plan },
+    { name: "made.txt", mime: "application/octet-stream", bytesBase64: plan },
+  ]);
 });

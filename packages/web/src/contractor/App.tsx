@@ -39,7 +39,7 @@ import { DraftsView } from "./DraftsView";
 import { createSearchHook, useConnection, useConversation, useInbox, type Track } from "./hooks";
 import { PendingDrafts } from "./PendingDrafts";
 import { SendDialog, type SendStop } from "./SendDialog";
-import { restoreText, unsentKey } from "./unsent";
+import { restoreDraft, unsentKey, type SaveRequest } from "./unsent";
 
 type View = "needs-reply" | "all" | "clients" | "drafts" | "connect";
 
@@ -262,10 +262,11 @@ function Workspace({
   );
 
   const saveDraft = useCallback(
-    (id: string, request: { text: string; clientRequestId: string }) =>
+    (id: string, request: SaveRequest) =>
       track(client.saveDraft(id, { ...request, lastShownMessageId: lastShownId ?? null })),
     [client, track, lastShownId],
   );
+  const uploadFile = useCallback((id: string, file: File) => track(client.uploadFile(id, file)), [client, track]);
   const withdrawDraft = useCallback(
     async (draft: ContractorDraftView) => {
       try {
@@ -281,7 +282,7 @@ function Workspace({
   const editDraft = useCallback(
     async (draft: ContractorDraftView) => {
       await withdrawDraft(draft);
-      if (personId) restoreText(unsentKey(personId, draft.threadId), draft.text);
+      if (personId) restoreDraft(unsentKey(personId, draft.threadId), draft);
       openThread(draft.threadId);
       setFocusThreadId(draft.threadId);
     },
@@ -533,8 +534,10 @@ function Workspace({
                       textKey={unsentKey(personId, threadId)}
                       ownerName={ownerName}
                       replyTo={replyToOf(threadId)}
+                      filesRefused={lists?.threads.find(({ id }) => id === threadId)?.filesRefused ?? null}
                       focus={focusThreadId === threadId}
                       onFocused={clearFocus}
+                      onUpload={uploadFile}
                       onSave={saveDraft}
                       onSaved={putDraft}
                       onSend={onSend}

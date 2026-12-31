@@ -13,6 +13,7 @@ import type { SidebarConnectionState } from "@/components/comms/CommsSidebar";
 
 import { keepIfSame, mergeEarlier, mergeLatest, toSearchHit } from "./adapt";
 import { ContractorApiError, toError, type ContractorClient } from "./client";
+import { isUploading } from "./unsent";
 
 export const LISTS_POLL_MS = 10_000;
 export const CONVERSATION_POLL_MS = 5_000;
@@ -78,7 +79,7 @@ interface InboxState {
   readonly error: Error | null;
 }
 
-/** While `keepOpen` is true, a newer page waits. */
+/** While `keepOpen` is true or a file uploads, a newer page waits. */
 export function useInbox(client: ContractorClient, track: Track, keepOpen: RefObject<boolean>) {
   const [state, setState] = useState<InboxState>({ me: null, lists: null, drafts: [], error: null });
   const latest = useRef(0);
@@ -98,7 +99,7 @@ export function useInbox(client: ContractorClient, track: Track, keepOpen: RefOb
         personId.current ??= me.id;
         pageVersion.current ??= version;
         // Someone else signed in, in another tab, so nothing that is open here is theirs. Or the hub has a newer page.
-        if (personId.current !== me.id || (pageVersion.current !== version && !isTyping() && !keepOpen.current)) {
+        if (personId.current !== me.id || (pageVersion.current !== version && !isTyping() && !isUploading() && !keepOpen.current)) {
           window.location.reload();
           return;
         }

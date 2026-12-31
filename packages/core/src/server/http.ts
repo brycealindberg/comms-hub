@@ -252,6 +252,8 @@ export function serverHandle(
 export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): HubServerHandle {
   const heartbeatMs = opts.heartbeatMs ?? 15_000;
   const maxJsonBytes = opts.maxJsonBytes ?? 1_048_576;
+  /** For the routes whose JSON can hold one file in base64. */
+  const maxFileJsonBytes = Math.ceil(hub.config.media.maxAttachmentBytes * 1.4) + 8192;
   const fetchImpl = opts.fetchImpl ?? fetch;
   const verifyCfJwt: CloudflareJwtVerifier =
     opts.verifyCloudflareJwt ??
@@ -478,7 +480,7 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
       sendMcpReply(res, await answerMcpRequest(mcpServer, {
         method,
         headers: req.headers,
-        readText: async () => Buffer.from(await readBodyBytes(req, maxJsonBytes)).toString("utf8"),
+        readText: async () => Buffer.from(await readBodyBytes(req, maxFileJsonBytes)).toString("utf8"),
       }));
       return;
     }
@@ -829,7 +831,7 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
           mime?: string;
           bytesBase64?: string;
           messageId?: string;
-        }>(req, Math.ceil(hub.config.media.maxAttachmentBytes * 1.4) + 8192);
+        }>(req, maxFileJsonBytes);
         if (typeof body.bytesBase64 !== "string") {
           throw new HubError(400, "invalid_request", "bytesBase64 is required");
         }

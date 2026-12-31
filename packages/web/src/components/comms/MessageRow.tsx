@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/dialog";
 import { Popover, PopoverTrigger, PopoverContent, PopoverTitle } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
+import { formatChannelLabel } from "./channelMeta";
 import { EmojiPickerPopover } from "./EmojiPickerPopover";
 import {
   FormattedMessageBody,
@@ -59,10 +60,14 @@ function Transcript({ text }: { text: string }) {
     </div>
   );
 }
-function Attachment({ att, url }: { att: CommsAttachment; url: string }) {
+function Attachment({ att, url, channel }: { att: CommsAttachment; url: string; channel: string }) {
   const [seconds, setSeconds] = useState(0);
   const name = att.name || "Attachment";
-  const download = (
+  // The hub cannot fetch this file, so a link would lead nowhere.
+  const missing = att.url === null;
+  const download = missing ? (
+    <span className="text-xs whitespace-nowrap text-muted-foreground">Only on {formatChannelLabel(channel)}</span>
+  ) : (
     <Button
       nativeButton={false}
       render={<a href={url} download={name} />}
@@ -73,7 +78,7 @@ function Attachment({ att, url }: { att: CommsAttachment; url: string }) {
       <Download />
     </Button>
   );
-  if (att.mime?.startsWith("image/"))
+  if (!missing && att.mime?.startsWith("image/"))
     return (
       <Dialog>
         <DialogTrigger
@@ -102,7 +107,7 @@ function Attachment({ att, url }: { att: CommsAttachment; url: string }) {
         </DialogContent>
       </Dialog>
     );
-  if (att.mime?.startsWith("audio/"))
+  if (!missing && att.mime?.startsWith("audio/"))
     return (
       <div className="flex min-w-0 flex-col gap-2">
         <audio
@@ -405,7 +410,7 @@ export function MessageRow({
               m.text && <FormattedMessageBody formatted={formatted} />
             )}
             {m.attachments.map((att) => (
-              <Attachment key={att.id} att={att} url={attachmentUrl(att.id)} />
+              <Attachment key={att.id} att={att} url={attachmentUrl(att.id)} channel={m.channel} />
             ))}
           </>
         )}

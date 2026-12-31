@@ -34,7 +34,8 @@ export const UPWORK_MANIFEST: AdapterManifest = {
     edit: false,
     delete: false,
     markRead: false,
-    attachments: true,
+    // Upwork takes a file only from a person on its own upload page.
+    attachments: false,
     voiceNotes: false,
     subject: false,
     threads: true,
@@ -125,10 +126,6 @@ export interface UpworkListMessagesResult {
 export interface UpworkSendMessageInput {
   readonly roomId: string;
   readonly message: string;
-  readonly attachments?: readonly {
-    readonly file_id: string;
-    readonly file_name: string;
-  }[];
   readonly clientRequestId: string;
 }
 
@@ -440,9 +437,6 @@ export class McpBridgeUpworkTransport implements UpworkTransport {
       room_id: input.roomId,
       message: input.message,
     };
-    if (input.attachments && input.attachments.length > 0) {
-      params.attachments = input.attachments;
-    }
     const payload = await this.runBridge(
       [
         this.serverName,
@@ -667,9 +661,6 @@ export class DirectMcpUpworkSendTransport implements UpworkTransport {
       room_id: input.roomId,
       message: input.message,
     };
-    if (input.attachments && input.attachments.length > 0) {
-      params.attachments = input.attachments;
-    }
     const paramsJson = JSON.stringify(params);
     const callEnv: NodeJS.ProcessEnv = {
       ...stripProxyEnv(this.env),
@@ -900,7 +891,6 @@ export class HttpUpworkTransport implements UpworkTransport {
         method: "POST",
         body: {
           message: input.message,
-          attachments: input.attachments,
           clientRequestId: input.clientRequestId,
         },
       },
@@ -1509,23 +1499,17 @@ export class UpworkAdapter implements ChannelAdapter {
       return { outcome: "failed_before_send", error: capErr };
     }
 
-    if (!req.text.trim() && (!req.attachments || req.attachments.length === 0)) {
+    if (!req.text.trim()) {
       return {
         outcome: "failed_before_send",
-        error: "Upwork send requires non-empty message text or attachments",
+        error: "Upwork send requires non-empty message text",
       };
     }
-
-    const attachments = req.attachments?.map((att) => ({
-      file_id: att.id,
-      file_name: att.name,
-    }));
 
     try {
       const sent = await this.transport.sendMessage({
         roomId: req.externalThreadId,
         message: req.text,
-        attachments,
         clientRequestId: req.clientRequestId,
       });
       const result: AdapterSendResult = {

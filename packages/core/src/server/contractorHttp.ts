@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { extname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ContractorMeResponse } from "@comms-hub/contracts";
-import { createContractorWorkspace, draftTooLong, notFound, Refusal } from "../contractor/workspace.ts";
+import { createContractorWorkspace, notFound, Refusal } from "../contractor/workspace.ts";
 import { CONTRACTOR_CHANNELS, type ContractorPersonRecord } from "../store/sqliteStore.ts";
 import type { CommsHub } from "../supervisor/hub.ts";
 import { loginEmail, verifyCloudflareJwtClaims } from "./cloudflareJwt.ts";
@@ -15,6 +15,10 @@ import {
 import { answerMcpRequest } from "./mcpHttp.ts";
 
 export const MAX_CONTRACTOR_BODY_BYTES = 65_536;
+/** An AI tool can upload a small file inside its call. */
+export const MAX_CONTRACTOR_MCP_BYTES = 8 * 1024 * 1024;
+/** Per person, because the hub holds each file in memory while it arrives. */
+const MAX_UPLOADS_AT_ONCE = 4;
 const SEEN_INTERVAL_MS = 60_000;
 
 const PAGE_DIR = fileURLToPath(new URL("../../../web/dist-contractor", import.meta.url));
@@ -71,23 +75,36 @@ function loadPage(dir: string): ReadonlyMap<string, PageFile> {
   return page;
 }
 
-function readBody(req: IncomingMessage): Promise<string> {
-  if (Number(getHeader(req, "content-length") ?? 0) > MAX_CONTRACTOR_BODY_BYTES) throw draftTooLong();
-  return readBodyBytes(req, MAX_CONTRACTOR_BODY_BYTES).then((bytes) => Buffer.from(bytes).toString("utf8"), () => {
-    throw draftTooLong();
-  });
+/** WARNING: Pass a limit above `MAX_CONTRACTOR_BODY_BYTES` only for a route that needs it. The hub holds the whole body in memory. */
+async function readBody(req: IncomingMessage, maxBytes: number, tooLong: string): Promise<Buffer> {
+  const refusal = new Refusal(413, "too_large", tooLong);
+  if (Number(getHeader(req, "content-length") ?? 0) > maxBytes) throw refusal;
+  const bytes = await readBodyBytes(req, maxBytes).catch(() => { throw refusal; });
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 }
 
 async function readJson(req: IncomingMessage): Promise<object> {
   if (!/^application\/json\s*(;|$)/i.test(getHeader(req, "content-type") ?? "")) {
     throw new Refusal(415, "unsupported_media_type", "Send application/json");
   }
-  const text = await readBody(req);
+  const text = (await readBody(req, MAX_CONTRACTOR_BODY_BYTES, "This draft is too long")).toString("utf8");
   try {
     return JSON.parse(text) ?? {};
   } catch {
     throw new Refusal(400, "invalid_json", "The request is not valid JSON");
   }
+}
+
+/** Header values must be Latin-1, so the page sends the name percent-encoded. */
+function uploadName(req: IncomingMessage): string {
+  let name = "";
+  try {
+    name = decodeURIComponent(getHeader(req, "x-file-name") ?? "").trim();
+  } catch {
+    // Not percent-encoded, so it is refused below like a missing name.
+  }
+  if (!name) throw new Refusal(400, "invalid_file_name", "This file has no usable name");
+  return name;
 }
 
 /** The Access login travels in a cookie, so another site must not be able to change anything with it. */
@@ -106,7 +123,10 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
   if (!access.enabled) throw new Error("contractorAccess is not enabled");
   const fetchImpl = opts.fetchImpl ?? fetch;
   const { store } = hub;
+  const { maxAttachmentBytes } = hub.config.media;
   const workspace = createContractorWorkspace(hub);
+  /** How many files each person is uploading now. */
+  const uploads = new Map<string, number>();
   const page = loadPage(opts.pageDir ?? PAGE_DIR);
   // The start page names every script by a hash of its content, so it changes with each build.
   const pageVersion = createHash("sha256").update(page.get("/")?.bytes ?? "").digest("hex").slice(0, 12);
@@ -167,9 +187,9 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
         method: req.method ?? "",
         headers: req.headers,
         readText: async () => {
-          const text = await readBody(req);
+          const text = await readBody(req, MAX_CONTRACTOR_MCP_BYTES, "This call is too large");
           requireMcp(await signedInStill(req, person));
-          return text;
+          return text.toString("utf8");
         },
       }));
     }
@@ -211,6 +231,24 @@ export function createContractorServer(hub: CommsHub, opts: ContractorServerOpti
       const body = await readJson(req);
       workspace.markRead(await signedInStill(req, person), read[1]!, body);
       return sendJson(res, 200, { ok: true });
+    }
+
+    const newFile = /^POST \/api\/threads\/([\w-]+)\/files$/.exec(route);
+    if (newFile) {
+      requireSameOrigin(req);
+      const name = uploadName(req);
+      const running = uploads.get(person.id) ?? 0;
+      if (running >= MAX_UPLOADS_AT_ONCE) throw new Refusal(429, "too_many_uploads", "Wait until your other files are uploaded");
+      uploads.set(person.id, running + 1);
+      try {
+        const bytes = await readBody(req, maxAttachmentBytes, `"${name}" is too large. One message can carry ${
+          Math.floor(maxAttachmentBytes / 1024 / 1024)} MB`);
+        return sendJson(res, 201, await workspace.uploadFile(await signedInStill(req, person), newFile[1]!, {
+          bytes, name, mime: getHeader(req, "content-type"),
+        }));
+      } finally {
+        uploads.set(person.id, uploads.get(person.id)! - 1);
+      }
     }
 
     const newDraft = /^POST \/api\/threads\/([\w-]+)\/drafts$/.exec(route);

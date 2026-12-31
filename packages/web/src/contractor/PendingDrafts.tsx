@@ -1,6 +1,7 @@
 import type { ContractorDraftView } from "@comms-hub/contracts";
 
 import { formatRelativeTime } from "@/components/comms/channelMeta";
+import { FileChips } from "@/components/comms/FileChips";
 
 import { DraftOutcome, DraftStateBadge, type DraftHandlers } from "./draftState";
 
@@ -20,7 +21,8 @@ export function PendingDrafts({
               <time className="tabular-nums">{formatRelativeTime(draft.createdAt)}</time>
               <DraftStateBadge draft={draft} canSend={handlers.onSend !== null} />
             </div>
-            <p dir="auto" className="whitespace-pre-wrap">{draft.text}</p>
+            {draft.text.trim() && <p dir="auto" className="whitespace-pre-wrap">{draft.text}</p>}
+            <FileChips files={draft.files} />
             <DraftOutcome draft={draft} ownerName={ownerName} {...handlers} />
           </div>
         </li>

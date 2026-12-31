@@ -5,6 +5,7 @@ import type {
   AdapterDisplayMeta, AdapterHealth, AdapterManifest, AttachmentDownloadResult, BackfillOptions, ChannelId, AdapterSendRequest,
   AdapterReactionResult, AdapterSendResult, ChannelAdapter, CommsAttachment, CommsMessage, CommsReaction, FullReadEnvelope, HistoryOptions, InboundEvent, InboundThreadUpsert,
   PendingDelivery,
+  OutgoingFiles,
 } from "@comms-hub/contracts";
 import { MSGSCHEMA_VERSION, stripReplyFallback } from "@comms-hub/contracts";
 import { createHealthSnapshot } from "./helpers.ts";
@@ -41,6 +42,7 @@ export interface MatrixOptions {
 const REQUEST_TIMEOUT_MS = 30_000;
 const MEDIA_TIMEOUT_MS = 120_000;
 const MAX_MEDIA_BYTES = 100 * 1024 * 1024;
+const ONE_AT_A_TIME = "Instagram sends one attachment or text at a time";
 const MEDIA_TYPES = new Set(["m.image", "m.audio", "m.video", "m.file"]);
 const MXC = /^mxc:\/\/((?:[A-Za-z0-9][A-Za-z0-9.-]*|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?)\/([A-Za-z0-9_-]+)$/;
 
@@ -968,6 +970,10 @@ export class MatrixAdapter implements ChannelAdapter {
     return { id, recipientIds: [jid, ...members.filter(user => theirs.has(user))] };
   }
 
+  refuseFiles({ files, hasText }: Pick<OutgoingFiles, "files" | "hasText">): string | null {
+    return this.manifest.id === "instagram" && files.length + Number(!!hasText) > 1 ? ONE_AT_A_TIME : null;
+  }
+
   async send(req: AdapterSendRequest): Promise<AdapterSendResult> {
     let id = req.externalThreadId;
     const room = this.rooms.get(id);
@@ -990,7 +996,7 @@ export class MatrixAdapter implements ChannelAdapter {
       const contents = this.outboundContents(req, media);
       // WARNING: Instagram pacing counts one event per send. Several events would bypass its 20 s gap and daily cap.
       if (this.manifest.id === "instagram" && contents.length > 1) {
-        return blocked("Instagram sends one attachment or text at a time");
+        return blocked(ONE_AT_A_TIME);
       }
       failure = "Bridge safety check failed";
       await this.beforeSend();
