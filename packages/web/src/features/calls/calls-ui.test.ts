@@ -85,6 +85,10 @@ test("HTTP uses the API prefix once, refreshes authorization and encodes IDs", a
       if (String(url).endsWith("/dial")) {
         assert.deepEqual(JSON.parse(String(init?.body)), { sourceId: "sip", contact: "desk" });
       }
+      if (String(url).endsWith("/join")) {
+        const joinBody = JSON.parse(String(init?.body)) as { clientId?: string };
+        assert.match(joinBody.clientId ?? "", /^web-[a-z0-9-]+$/i);
+      }
       requests.push(init?.method + " " + url);
       return Response.json([]);
     },

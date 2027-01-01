@@ -30,6 +30,8 @@ export interface DashboardServerOptions {
   readonly maxBodyBytes?: number;
   /** Upstream timeout for non-SSE requests (ms). Defaults to 120_000. */
   readonly proxyTimeoutMs?: number;
+  /** Optional public LiveKit WebSocket URL to permit in CSP connect-src (auto-discovered from hub when omitted). */
+  readonly livekitPublicUrl?: string | null;
 }
 
 export interface DashboardListenInfo {
@@ -97,13 +99,36 @@ const STRIPPED_RESPONSE_HEADERS = new Set([
   "upgrade",
 ]);
 
-const STATIC_SECURITY_HEADERS: Readonly<Record<string, string>> = {
-  "x-content-type-options": "nosniff",
-  "x-frame-options": "DENY",
-  "referrer-policy": "no-referrer",
-  "content-security-policy":
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
-};
+export function extractConnectOrigins(rawUrl: string | null | undefined): readonly string[] {
+  if (!rawUrl || !rawUrl.trim()) return [];
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return [];
+  }
+  if (parsed.username || parsed.password || !parsed.host) return [];
+  if (parsed.protocol === "wss:" || parsed.protocol === "https:") {
+    return [`wss://${parsed.host}`, `https://${parsed.host}`];
+  }
+  if (parsed.protocol === "ws:" || parsed.protocol === "http:") {
+    return [`ws://${parsed.host}`, `http://${parsed.host}`];
+  }
+  return [];
+}
+
+function buildStaticSecurityHeaders(connectOrigins: readonly string[]): Readonly<Record<string, string>> {
+  const connectSrc = connectOrigins.length > 0 ? `'self' ${connectOrigins.join(" ")}` : "'self'";
+  return {
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY",
+    "referrer-policy": "no-referrer",
+    "content-security-policy":
+      `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; media-src 'self' blob:; connect-src ${connectSrc}; object-src 'none'; base-uri 'self'; frame-ancestors 'none'`,
+  };
+}
+
+const STATIC_SECURITY_HEADERS: Readonly<Record<string, string>> = buildStaticSecurityHeaders([]);
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   if (res.headersSent || res.writableEnded) return;
@@ -267,6 +292,50 @@ export function createDashboardServer(opts: DashboardServerOptions = {}): Dashbo
   const activeUpstreams = new Set<ClientRequest>();
   const activeResponses = new Set<ServerResponse>();
   let resolvedPublicRealpath: string | null = null;
+  const explicitConnectOrigins = extractConnectOrigins(opts.livekitPublicUrl);
+  let discoveredConnectOrigins: readonly string[] = [];
+  let discoveredConnectExpiresAt = 0;
+  let discoverConnectInFlight: Promise<readonly string[]> | null = null;
+
+  const resolveConnectOrigins = async (): Promise<readonly string[]> => {
+    if (explicitConnectOrigins.length > 0) return explicitConnectOrigins;
+    if (!hubBaseUrl) return [];
+    const now = Date.now();
+    if (now < discoveredConnectExpiresAt) return discoveredConnectOrigins;
+    if (discoverConnectInFlight) return discoverConnectInFlight;
+
+    discoverConnectInFlight = (async () => {
+      try {
+        const target = buildUpstreamUrl(hubBaseUrl, "/api/calls/setup-status");
+        const headers: Record<string, string> = { accept: "application/json" };
+        if (hubToken) headers.authorization = `Bearer ${hubToken}`;
+        const response = await fetch(target, {
+          headers,
+          redirect: "error",
+          signal: AbortSignal.timeout(500),
+        });
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => {});
+          discoveredConnectOrigins = [];
+          discoveredConnectExpiresAt = Date.now() + 15_000;
+          return discoveredConnectOrigins;
+        }
+        const data = (await response.json().catch(() => null)) as { livekitPublicUrl?: unknown } | null;
+        discoveredConnectOrigins =
+          typeof data?.livekitPublicUrl === "string" ? extractConnectOrigins(data.livekitPublicUrl) : [];
+        discoveredConnectExpiresAt = Date.now() + 60_000;
+        return discoveredConnectOrigins;
+      } catch {
+        discoveredConnectOrigins = [];
+        discoveredConnectExpiresAt = Date.now() + 15_000;
+        return discoveredConnectOrigins;
+      } finally {
+        discoverConnectInFlight = null;
+      }
+    })();
+
+    return discoverConnectInFlight;
+  };
 
   const ensurePublicRealpath = async (): Promise<string> => {
     if (!resolvedPublicRealpath) {
@@ -340,9 +409,15 @@ export function createDashboardServer(opts: DashboardServerOptions = {}): Dashbo
       const body = await readFile(realCandidate);
       const ext = extname(realCandidate).toLowerCase();
       const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
+      const securityHeaders =
+        ext === ".html"
+          ? buildStaticSecurityHeaders(await resolveConnectOrigins())
+          : explicitConnectOrigins.length > 0
+            ? buildStaticSecurityHeaders(explicitConnectOrigins)
+            : STATIC_SECURITY_HEADERS;
 
       res.writeHead(200, {
-        ...STATIC_SECURITY_HEADERS,
+        ...securityHeaders,
         "content-type": contentType,
         "content-length": body.byteLength,
         "cache-control": ext === ".html" ? "no-cache" : "public, max-age=60",

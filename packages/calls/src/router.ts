@@ -208,7 +208,14 @@ export function createCallsRouter(service: CallsService, auth: CallsAuth, focus?
         requireScope("calls:join");
         if (action === "join") {
           const data = await json(request);
-          return send(await service.join(id, principal.identity, data.record === true));
+          let identity = principal.identity;
+          if (data.clientId !== undefined) {
+            if (typeof data.clientId !== "string" || !/^[A-Za-z0-9._-]{1,32}$/.test(data.clientId)) {
+              throw new CallError(400, "Invalid clientId");
+            }
+            identity = `${principal.identity}:${data.clientId}`;
+          }
+          return send(await service.join(id, identity, data.record === true));
         }
         if (action === "consent") {
           const data = await json(request);

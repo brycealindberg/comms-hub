@@ -11,7 +11,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createDashboardServer } from "../src/server.ts";
+import { createDashboardServer, extractConnectOrigins } from "../src/server.ts";
 
 interface FakeHubRecordedRequest {
   readonly method: string;
@@ -658,5 +658,59 @@ test("blocks cross-origin browser proxy requests while allowing same-origin and 
   } finally {
     await dashboard.close();
     await hub.close();
+  }
+});
+
+test("CSP connect-src allows configured or hub-discovered LiveKit origins and ignores invalid URLs", async () => {
+  assert.deepEqual(extractConnectOrigins("wss://core-ops.tail.ts.net:8444/rtc"), [
+    "wss://core-ops.tail.ts.net:8444",
+    "https://core-ops.tail.ts.net:8444",
+  ]);
+  assert.deepEqual(extractConnectOrigins("ws://127.0.0.1:7880"), [
+    "ws://127.0.0.1:7880",
+    "http://127.0.0.1:7880",
+  ]);
+  assert.deepEqual(extractConnectOrigins("wss://user:pass@bad.example:8444"), []);
+  assert.deepEqual(extractConnectOrigins("javascript:alert(1)"), []);
+
+  const explicitDashboard = createDashboardServer({
+    livekitPublicUrl: "wss://livekit.example.test:8444",
+  });
+  const explicitInfo = await explicitDashboard.listen(0, "127.0.0.1");
+  try {
+    const htmlRes = await fetch(`${explicitInfo.baseUrl}/`);
+    const csp = htmlRes.headers.get("content-security-policy") ?? "";
+    assert.match(csp, /connect-src 'self' wss:\/\/livekit\.example\.test:8444 https:\/\/livekit\.example\.test:8444;/);
+  } finally {
+    await explicitDashboard.close();
+  }
+
+  let setupCalls = 0;
+  const setupServer = createServer((req, res) => {
+    if (req.url === "/api/calls/setup-status" && req.headers.authorization === "Bearer live-token") {
+      setupCalls += 1;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ livekitPublicUrl: "wss://calls.example.test:8444" }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((resolveListen) => setupServer.listen(0, "127.0.0.1", () => resolveListen()));
+  const setupAddr = setupServer.address() as AddressInfo;
+  const autoDashboard = createDashboardServer({
+    hubUrl: `http://127.0.0.1:${setupAddr.port}`,
+    hubToken: "live-token",
+  });
+  const autoInfo = await autoDashboard.listen(0, "127.0.0.1");
+  try {
+    const first = await fetch(`${autoInfo.baseUrl}/`);
+    const second = await fetch(`${autoInfo.baseUrl}/`);
+    const csp = first.headers.get("content-security-policy") ?? "";
+    assert.match(csp, /connect-src 'self' wss:\/\/calls\.example\.test:8444 https:\/\/calls\.example\.test:8444;/);
+    assert.equal(second.headers.get("content-security-policy"), csp);
+    assert.equal(setupCalls, 1);
+  } finally {
+    await autoDashboard.close();
+    await new Promise<void>((resolveClose) => setupServer.close(() => resolveClose()));
   }
 });

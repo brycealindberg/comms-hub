@@ -73,6 +73,11 @@ export function recordingObjectUrl(blob: Blob, signal?: AbortSignal) {
 export function createHttpCallsApiClient(options: HttpCallsOptions): Required<CallsApiClient> {
   const base = options.baseUrl.replace(/\/+$/, "").replace(/\/api$/, "") + "/api/calls";
   const send = options.fetch ?? fetch;
+  const clientId =
+    "web-" +
+    (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID().slice(0, 8)
+      : Math.random().toString(36).slice(2, 10));
   async function sendRequest(
     path: string,
     token: string | null | undefined,
@@ -158,7 +163,7 @@ export function createHttpCallsApiClient(options: HttpCallsOptions): Required<Ca
       return (await request("/dial", undefined, input)).json() as Promise<CallRecord>;
     },
     async join(id) {
-      return (await request(path(id) + "/join", undefined, {})).json() as Promise<CallJoinGrant>;
+      return (await request(path(id) + "/join", undefined, { clientId })).json() as Promise<CallJoinGrant>;
     },
     async confirmConsent(id, notice, confirmed = true) {
       const body = confirmed ? { granted: true, notice } : { manual: true, notice };
