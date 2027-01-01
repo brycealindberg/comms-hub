@@ -1,0 +1,125 @@
+{
+  "name": "Comms Hub inbox triage",
+  "active": false,
+  "nodes": [
+    {
+      "id": "00000000-0000-4000-8000-000000000000",
+      "name": "Receive signed event",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "comms-triage",
+        "responseMode": "lastNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "webhookId": "00000000-0000-4000-8000-000000000010"
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "name": "Verify signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const { createHmac, timingSafeEqual } = require('crypto');\nconst raw = await this.helpers.getBinaryDataBuffer(0, 'data');\nconst signature = $input.first().json.headers['x-comms-hub-signature-256'];\nconst secret = $env.COMMS_WEBHOOK_SECRET;\nif (!secret || typeof signature !== 'string' || !/^sha256=[a-f0-9]{64}$/.test(signature)) throw new Error('Unsigned webhook');\nconst expected = createHmac('sha256', secret).update(raw).digest();\nif (!timingSafeEqual(expected, Buffer.from(signature.slice(7), 'hex'))) throw new Error('Invalid signature');\nconst event = JSON.parse(raw.toString('utf8'));\nif (event.type !== 'message.received') return [];\nif (typeof event.data.message?.text !== 'string') throw new Error('Full message required');\nreturn [{ json: event }];"
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000002",
+      "name": "Classify and draft for review",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const event = $input.first().json;\nconst urgent = /\\b(urgent|outage|blocked)\\b/i.test(event.data.message.text);\nreturn [{ json: {\n  receiptId: event.id, threadId: event.data.thread.id,\n  priority: urgent ? 'urgent' : 'normal',\n  draft: urgent ? 'Thanks for flagging this. What is currently blocked?' : 'Thanks for reaching out. What would help most?',\n  requiresReview: true\n} }];"
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000003",
+      "name": "Notify reviewer",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        720,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.REVIEW_WEBHOOK_URL }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Idempotency-Key",
+              "value": "={{ $json.receiptId }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 8000,
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          }
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Receive signed event": {
+      "main": [
+        [
+          {
+            "node": "Verify signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify signature": {
+      "main": [
+        [
+          {
+            "node": "Classify and draft for review",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify and draft for review": {
+      "main": [
+        [
+          {
+            "node": "Notify reviewer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "none"
+  }
+}

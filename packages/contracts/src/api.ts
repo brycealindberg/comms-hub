@@ -513,7 +513,17 @@ export interface ReceiptsResponse {
   readonly receipts: readonly InboundReceipt[];
 }
 
+export interface WebhookHealth {
+  readonly consecutiveFailures: number;
+  readonly lastSuccessAt: number | null;
+  readonly lastFailureAt: number | null;
+  readonly deadLetterCount: number;
+}
+
+export interface ReplayWebhookResponse { readonly ok: true; readonly deliveryId: string }
+
 export interface OutboundWebhook extends WebhookOptions {
+  readonly health?: WebhookHealth;
   readonly id: string;
   readonly url: string;
   readonly events: readonly WebhookEventFilter[];
@@ -553,6 +563,7 @@ export interface WebhookResponse { readonly webhook: OutboundWebhook }
 export interface DeleteWebhookResponse { readonly ok: true; readonly id: string }
 
 export interface WebhookDelivery {
+  readonly replayable?: boolean;
   readonly id: string;
   readonly webhookId: string;
   readonly eventType: WebhookEventType | "webhook.test";

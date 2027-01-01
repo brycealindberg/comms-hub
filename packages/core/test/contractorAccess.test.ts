@@ -33,7 +33,7 @@ test("a signed-in contractor reaches no owner route with any method, and nothing
     clientRequestId: "6f0a1c1e-5d1c-4f7e-9b0a-0d7c6f1c2a01", createdAt: NOW,
   }, 1)!;
   const ids: Record<string, string> = {
-    threadId, messageId, draftId: draft.id, attachmentId: "plan", contactId: "c1", webhookId: "whatsapp", email: "a@b.test",
+    threadId, messageId, draftId: draft.id, attachmentId: "plan", contactId: "c1", webhookId: "whatsapp", deliveryId: "whd_sample", email: "a@b.test",
     personId: "sam",
   };
   const document = await (await fetch(`${ownerUrl}/api/openapi.json`)).json() as { paths: Record<string, Json> };

@@ -59,6 +59,7 @@ import type {
   WebhookOptions,
   WebhookPayload,
   WebhookDelivery,
+  WebhookHealth,
   WebhookEventFilter,
 } from "@comms-hub/contracts";
 import { formatMessage, formatMessagePlainText, formatMessagePreview, stripInvisiblePreheaderNoise, truncatePreview } from "@comms-hub/contracts";
@@ -551,6 +552,20 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
 );
 
 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_webhook ON webhook_deliveries(webhook_id, delivered_at DESC);
+
+CREATE TABLE IF NOT EXISTS webhook_dead_letters (
+  delivery_id TEXT PRIMARY KEY REFERENCES webhook_deliveries(id) ON DELETE CASCADE,
+  webhook_id TEXT NOT NULL REFERENCES outbound_webhooks(id) ON DELETE CASCADE,
+  payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_dead_letters_hook ON webhook_dead_letters(webhook_id);
+
+CREATE TABLE IF NOT EXISTS webhook_health (
+  webhook_id TEXT PRIMARY KEY REFERENCES outbound_webhooks(id) ON DELETE CASCADE,
+  consecutive_failures INTEGER NOT NULL,
+  last_success_at INTEGER,
+  last_failure_at INTEGER
+);
 
 CREATE TABLE IF NOT EXISTS action_ledger (
   aid TEXT PRIMARY KEY,
@@ -5110,6 +5125,37 @@ export class SqliteStore {
     this.db.prepare("DELETE FROM webhook_pending WHERE webhook_id = ?").run(id);
   }
 
+  clearWebhookDeadLetters(id: string): void {
+    this.db.prepare("DELETE FROM webhook_dead_letters WHERE webhook_id = ?").run(id);
+  }
+
+  webhookHealth(id: string): WebhookHealth {
+    const row = this.db.prepare("SELECT * FROM webhook_health WHERE webhook_id = ?").get(id);
+    const dead = this.db.prepare("SELECT COUNT(*) AS n FROM webhook_dead_letters WHERE webhook_id = ?").get(id);
+    return {
+      consecutiveFailures: Number(row?.consecutive_failures ?? 0),
+      lastSuccessAt: row?.last_success_at == null ? null : Number(row.last_success_at),
+      lastFailureAt: row?.last_failure_at == null ? null : Number(row.last_failure_at),
+      deadLetterCount: Number(dead?.n ?? 0),
+    };
+  }
+
+  requeueWebhook(id: string, deliveryId: string, capacity: number): void {
+    this.withTransaction(() => {
+      const row = this.db.prepare(
+        `SELECT l.payload_json FROM webhook_deliveries d
+         LEFT JOIN webhook_dead_letters l ON l.delivery_id = d.id AND l.webhook_id = d.webhook_id
+         WHERE d.webhook_id = ? AND d.id = ?`,
+      ).get(id, deliveryId);
+      if (!row) throw new HubError(404, "delivery_not_found", "Webhook delivery not found");
+      if (!row.payload_json) throw new HubError(409, "delivery_unavailable", "No failed payload available for replay");
+      if (!this.enqueueWebhook(id, JSON.parse(String(row.payload_json)) as WebhookPayload, capacity)) {
+        throw new HubError(409, "queue_full", "Webhook delivery queue is full");
+      }
+      this.db.prepare("DELETE FROM webhook_dead_letters WHERE delivery_id = ?").run(deliveryId);
+    });
+  }
+
   listWebhooks(): StoredWebhook[] {
     const rows = this.db.prepare("SELECT * FROM outbound_webhooks ORDER BY created_at, rowid").all() as SqlRow[];
     return rows.map((r) => ({
@@ -5149,11 +5195,11 @@ export class SqliteStore {
     return Number(this.db.prepare("DELETE FROM outbound_webhooks WHERE id = ?").run(id).changes) > 0;
   }
 
-  insertWebhookDelivery(d: WebhookDelivery): void {
+  insertWebhookDelivery(d: WebhookDelivery, failedPayload?: WebhookPayload): void {
     this.withTransaction(() => {
       const inserted = this.db
         .prepare(
-          `INSERT INTO webhook_deliveries
+          `INSERT OR REPLACE INTO webhook_deliveries
              (id, webhook_id, event_type, status_code, ok, attempts, error, delivered_at, duration_ms)
            SELECT ?, id, ?, ?, ?, ?, ?, ?, ? FROM outbound_webhooks WHERE id = ?`,
         )
@@ -5162,6 +5208,19 @@ export class SqliteStore {
           d.webhookId,
         );
       if (Number(inserted.changes) === 0) return;
+      if (!d.ok && failedPayload) {
+        this.db.prepare("INSERT INTO webhook_dead_letters(delivery_id, webhook_id, payload_json) VALUES (?, ?, ?)")
+          .run(d.id, d.webhookId, JSON.stringify(failedPayload));
+      }
+      if (d.attempts > 0) {
+        this.db.prepare(
+          `INSERT INTO webhook_health(webhook_id, consecutive_failures, last_success_at, last_failure_at)
+           VALUES (?, ?, ?, ?) ON CONFLICT(webhook_id) DO UPDATE SET
+             consecutive_failures = CASE WHEN excluded.consecutive_failures = 0 THEN 0 ELSE consecutive_failures + 1 END,
+             last_success_at = COALESCE(excluded.last_success_at, last_success_at),
+             last_failure_at = COALESCE(excluded.last_failure_at, last_failure_at)`,
+        ).run(d.webhookId, d.ok ? 0 : 1, d.ok ? d.deliveredAt : null, d.ok ? null : d.deliveredAt);
+      }
       this.db.prepare("DELETE FROM webhook_pending WHERE id = ? AND webhook_id = ?").run(d.id, d.webhookId);
       this.db
         .prepare(
@@ -5176,13 +5235,16 @@ export class SqliteStore {
   listWebhookDeliveries(webhookId: string, limit = 50): WebhookDelivery[] {
     const rows = this.db
       .prepare(
-        "SELECT * FROM webhook_deliveries WHERE webhook_id = ? ORDER BY delivered_at DESC, rowid DESC LIMIT ?",
+        `SELECT d.*, l.delivery_id AS replayable FROM webhook_deliveries d
+         LEFT JOIN webhook_dead_letters l ON l.delivery_id = d.id
+         WHERE d.webhook_id = ? ORDER BY d.delivered_at DESC, d.rowid DESC LIMIT ?`,
       )
       .all(webhookId, Math.min(Math.max(1, Math.floor(limit)), WEBHOOK_DELIVERY_LOG_LIMIT)) as SqlRow[];
     return rows.map((r) => ({
       id: String(r.id),
       webhookId: String(r.webhook_id),
       eventType: String(r.event_type) as WebhookDelivery["eventType"],
+      ...(!!r.replayable && { replayable: true }),
       statusCode: r.status_code == null ? null : Number(r.status_code),
       ok: Number(r.ok) === 1,
       attempts: Number(r.attempts),

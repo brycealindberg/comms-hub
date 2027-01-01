@@ -46,8 +46,10 @@ test("restart replays only unacknowledged deliveries with identical signed bytes
   const second = createMemoryHub({ config, webhooks: { fetchImpl } });
   await tick();
   assert.deepEqual(attempts, [attempts[0], attempts[1], attempts[0]]);
-  assert.deepEqual(second.webhooks.list().webhooks, [webhook]);
   const history = second.webhooks.deliveries(webhook.id).deliveries;
+  assert.deepEqual(second.webhooks.list().webhooks, [{ ...webhook, health: {
+    consecutiveFailures: 0, lastSuccessAt: history[0]!.deliveredAt, lastFailureAt: null, deadLetterCount: 0,
+  } }]);
   assert.equal(history.length, 2);
   assert.ok(history.every(row => row.ok));
   const { receipts } = second.store.listReceipts({ after: 0 });

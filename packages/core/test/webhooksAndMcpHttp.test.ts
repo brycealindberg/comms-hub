@@ -202,10 +202,10 @@ test("repeated polls and unchanged channel health are not sent again", async t =
   assert.deepEqual(types(), ["message.received", "channel.status", "channel.status"]);
 });
 
-test("5xx and network errors retry up to three times, 4xx and 3xx never", async t => {
+test("429, 5xx and network errors retry up to three times, other 4xx and 3xx never", async t => {
   for (const [replies, attempts, ok, status] of [
     [[500, 503, 200], 3, true, 200], [[500, 500, 500, 200], 3, false, 500], [[0, 200], 2, true, 200],
-    [[404, 200], 1, false, 404], [[429, 200], 1, false, 429], [[302, 200], 1, false, 302],
+    [[404, 200], 1, false, 404], [[429, 200], 2, true, 200], [[302, 200], 1, false, 302],
   ] as const) {
     const { calls, fetchImpl } = receiver(count => {
       const next = replies[count - 1]!;

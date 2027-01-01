@@ -159,6 +159,7 @@ export interface GmailAdapterConfig {
   readonly accounts: readonly GmailAccountConfig[];
   readonly allowSends?: boolean;
   readonly allowGroupSends?: boolean;
+  readonly watchTopicName?: string;
   readonly maxThreadsPerSync?: number;
   readonly probeOnHealth?: boolean;
   readonly fetchImpl?: typeof fetch;
@@ -273,6 +274,8 @@ const REPLY_METADATA_QUERY =
   "format=metadata&metadataHeaders=From&metadataHeaders=Reply-To&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Message-ID&metadataHeaders=References";
 
 interface GmailSyncCursorState {
+  readonly watchExpirationMs?: Record<string, number>;
+  readonly watchTopicName?: string;
   readonly v: 1;
   readonly accounts: Record<string, string>;
 }
@@ -294,28 +297,17 @@ function stripTrailingSlash(url: string): string {
   return url.replace(/\/+$/, "");
 }
 
-function parseCursor(raw: string | null): Record<string, string> {
-  if (!raw) return {};
+function parseCursor(raw: string | null): GmailSyncCursorState {
+  const empty: GmailSyncCursorState = { v: 1, accounts: {} };
+  if (!raw) return empty;
   try {
-    const parsed = JSON.parse(raw) as Partial<GmailSyncCursorState>;
-    if (parsed && parsed.v === 1 && parsed.accounts && typeof parsed.accounts === "object") {
-      const out: Record<string, string> = {};
-      for (const [k, v] of Object.entries(parsed.accounts)) {
-        if (typeof v === "string" && v.length > 0) {
-          out[k] = v;
-        }
-      }
-      return out;
-    }
+    const parsed = JSON.parse(raw) as GmailSyncCursorState;
+    if (parsed?.v !== 1 || !parsed.accounts || typeof parsed.accounts !== "object") return empty;
+    const accounts = Object.fromEntries(Object.entries(parsed.accounts).filter(([, v]) => typeof v === "string" && v));
+    return { ...parsed, accounts };
   } catch {
-    return {};
+    return empty;
   }
-  return {};
-}
-
-function serializeCursor(accounts: Record<string, string>): string {
-  const payload: GmailSyncCursorState = { v: 1, accounts: { ...accounts } };
-  return JSON.stringify(payload);
 }
 
 function compareHistoryIds(a: string | undefined, b: string | undefined): string | undefined {
@@ -489,6 +481,9 @@ export class GmailAdapter implements ChannelAdapter {
   private readonly accountStates = new Map<string, AccountRuntimeState>();
   private readonly threadToAccount = new Map<string, string>();
   private readonly sentReceipts = new Map<string, AdapterSendResult>();
+  private readonly watchTopicName?: string;
+  private readonly watchExpirationMs = new Map<string, number>();
+  private readonly watchFailures = new Map<string, number>();
   private readonly historyCursors = new Map<string, string>();
   private readonly webhookQueues = new Map<string, Promise<unknown>>();
   private lastSyncAt: number | null = null;
@@ -520,6 +515,7 @@ export class GmailAdapter implements ChannelAdapter {
     this.allowSends = config.allowSends ?? false;
     this.allowGroupSends = config.allowGroupSends ?? false;
     this.maxThreadsPerSync = Math.max(1, config.maxThreadsPerSync ?? 50);
+    this.watchTopicName = config.watchTopicName?.trim();
     this.probeOnHealth = config.probeOnHealth ?? true;
     this.fetchImpl = config.fetchImpl ?? globalThis.fetch;
     this.tokenProvider = config.tokenProvider;
@@ -612,6 +608,8 @@ export class GmailAdapter implements ChannelAdapter {
     this.tokenCache.delete(accountId);
     this.accountStates.delete(accountId);
     this.historyCursors.delete(accountId);
+    this.watchExpirationMs.delete(accountId);
+    this.watchFailures.delete(accountId);
     for (const [threadId, owner] of this.threadToAccount) {
       if (owner === accountId) this.threadToAccount.delete(threadId);
     }
@@ -876,8 +874,9 @@ export class GmailAdapter implements ChannelAdapter {
     const errors: string[] = [];
     for (const account of this.accounts) {
       const st = this.accountStates.get(account.accountId);
-      const status = st?.status ?? "connected";
-      const lastError = st?.lastError ?? null;
+      const watchFailed = this.watchFailures.has(account.accountId);
+      const status = watchFailed ? "degraded" : st?.status ?? "connected";
+      const lastError = st?.lastError ?? (watchFailed ? "Gmail watch renewal failed" : null);
       if (status !== "connected" || lastError) {
         errors.push(`${account.accountId}: ${lastError ?? status}`);
       }
@@ -943,7 +942,7 @@ export class GmailAdapter implements ChannelAdapter {
       this.threadToAccount.set(thread.id, account.accountId);
       const { threadUpsert, messages } = buildThreadAndMessages(account, thread);
       // WARNING: Recorded only after the last conversation. A push that fails in between must start here again.
-      const serialized = serializeCursor(historyId ? { ...cursorAccounts, [account.accountId]: historyId } : cursorAccounts);
+      const serialized = this.serializeCursor(historyId ? { ...cursorAccounts, [account.accountId]: historyId } : cursorAccounts);
 
       for (const msg of messages) {
         yield {
@@ -1033,7 +1032,7 @@ export class GmailAdapter implements ChannelAdapter {
     } while (pageToken);
 
     const nextCursorFor = (historyId: string | undefined): string =>
-      serializeCursor(
+      this.serializeCursor(
         historyId ? { ...cursorAccounts, [account.accountId]: historyId } : cursorAccounts,
       );
 
@@ -1073,7 +1072,7 @@ export class GmailAdapter implements ChannelAdapter {
     if (latestHistoryId) {
       this.recordCursor(cursorAccounts, account.accountId, latestHistoryId);
     }
-    const serialized = serializeCursor(cursorAccounts);
+    const serialized = this.serializeCursor(cursorAccounts);
 
     for (const del of deletedEntries) {
       yield {
@@ -1089,12 +1088,51 @@ export class GmailAdapter implements ChannelAdapter {
     this.markAccountHealthy(account.accountId, true);
   }
 
+  private serializeCursor(accounts: Record<string, string>): string {
+    const state: GmailSyncCursorState = {
+      v: 1, accounts,
+      ...(this.watchTopicName && {
+        watchTopicName: this.watchTopicName, watchExpirationMs: Object.fromEntries(this.watchExpirationMs),
+      }),
+    };
+    return JSON.stringify(state);
+  }
+
+  /** For push-only hosts, call periodically even when the mailbox is quiet. Never advance history from users.watch. */
+  async renewWatches(cursor: string | null): Promise<string | null> {
+    if (!this.watchTopicName) return null;
+    const saved = parseCursor(cursor);
+    for (const account of this.accounts) {
+      const id = account.accountId;
+      const previous = saved.accounts[id];
+      if (previous && !this.historyCursors.has(id)) this.historyCursors.set(id, previous);
+      const expiry = saved.watchTopicName === this.watchTopicName ? saved.watchExpirationMs?.[id] : undefined;
+      if (typeof expiry === "number" && expiry > (this.watchExpirationMs.get(id) ?? 0)) this.watchExpirationMs.set(id, expiry);
+      if ((this.watchExpirationMs.get(id) ?? 0) > this.now() + 86_400_000 ||
+          (this.watchFailures.get(id) ?? 0) > this.now()) continue;
+      try {
+        const result = await this.requestJson<{ expiration: string }>(account, "/users/me/watch", {
+          method: "POST", body: { topicName: this.watchTopicName },
+        });
+        const expiration = Number(result.expiration);
+        if (!Number.isSafeInteger(expiration) || expiration <= this.now()) throw new Error("Invalid Gmail watch expiration");
+        if (this.accountsById.get(id) !== account) continue;
+        this.watchExpirationMs.set(id, expiration);
+        this.watchFailures.delete(id);
+      } catch {
+        this.watchFailures.set(id, this.now() + 60_000);
+      }
+    }
+    return this.serializeCursor(saved.accounts);
+  }
+
   async *syncSince(cursor: string | null): AsyncIterable<InboundEvent> {
-    const cursorAccounts = parseCursor(cursor);
+    const cursorAccounts = parseCursor(cursor).accounts;
     for (const [accountId, historyId] of Object.entries(cursorAccounts)) {
       const known = this.historyCursors.get(accountId);
       this.historyCursors.set(accountId, compareHistoryIds(known, historyId) ?? historyId);
     }
+    await this.renewWatches(cursor);
     let failure: unknown;
     for (const account of this.accounts) {
       const startHistoryId = cursorAccounts[account.accountId];
@@ -1110,7 +1148,7 @@ export class GmailAdapter implements ChannelAdapter {
       }
     }
     if (failure) throw failure;
-    this.syncCursor = serializeCursor(cursorAccounts);
+    this.syncCursor = this.serializeCursor(cursorAccounts);
   }
 
   private async requestJsonWithRetry<T>(
@@ -1864,7 +1902,7 @@ export class GmailAdapter implements ChannelAdapter {
     for await (const ev of source) {
       events.push(ev);
     }
-    this.syncCursor = serializeCursor(cursorAccounts);
+    this.syncCursor = this.serializeCursor(cursorAccounts);
     return events;
   }
 

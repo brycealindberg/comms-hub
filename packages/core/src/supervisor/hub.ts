@@ -113,7 +113,10 @@ const NEW_EMAIL_MS = 5 * 60_000;
 const SYNC_NOW_TIMEOUT_MS = 25_000;
 
 interface RealtimeAdapter {
-  startRealtime?: (onEvents: (events: InboundEvent[]) => Promise<void>) => () => void;
+  startRealtime?: (onEvents: (events: InboundEvent[]) => Promise<void>, store?: {
+    get(key: string): string | null;
+    set(key: string, value: string): void;
+  }) => () => void;
 }
 
 interface SyncCounts {
@@ -392,6 +395,18 @@ export class CommsHub {
 
   /** Without polls, shared email would stay hidden after a start or a failed read until someone writes. */
   private async keepSharedEmailRead(): Promise<void> {
+    const adapter = this.adapters.get("gmail") as (ChannelAdapter & {
+      renewWatches?: (cursor: string | null) => Promise<string | null>;
+    }) | undefined;
+    if (adapter?.renewWatches) {
+      const before = this.store.getCursor("gmail", "default");
+      const next = await adapter.renewWatches(before);
+      if (!this.started) return;
+      if (next && this.store.getCursor("gmail", "default") === before) {
+        this.store.setCursor("gmail", "default", next);
+        await this.recordPushHealth("gmail", adapter);
+      }
+    }
     await this.readSharedEmail().catch((error: unknown) => {
       if (this.started) console.error("comms-hub: could not look for shared email to read:", error);
     });
@@ -421,9 +436,11 @@ export class CommsHub {
           if (ev.channel !== channel) {
             throw new HubError(400, "invalid_channel", "Realtime loop returned events for a different channel");
           }
-          // Polling owns the cursor, so a dropped realtime connection never skips messages.
           this.ingestInboundEvent({ ...ev, cursor: null });
         }
+      }, {
+        get: () => this.store.getCursor(channel, "default"),
+        set: (_, value) => { if (this.started) this.store.setCursor(channel, "default", value); },
       });
       if (typeof stop === "function") this.realtimeStops.push(stop);
     } catch (err) {
@@ -1324,7 +1341,12 @@ export class CommsHub {
       throw new HubError(400, "invalid_channel", "Webhook returned events for a different channel");
     }
     for (const event of events) this.ingestInboundEvent(event);
-    if (req.channel === "gmail") await this.readSharedEmail();
+    if (req.channel === "gmail") {
+      if (this.config.channels.gmail?.mode === "webhook" && adapter.syncCursor) {
+        this.store.setCursor("gmail", "default", adapter.syncCursor);
+      }
+      await this.readSharedEmail();
+    }
     if (this.config.channels[req.channel]?.mode === "webhook") await this.recordPushHealth(req.channel, adapter);
     return events.length;
   }

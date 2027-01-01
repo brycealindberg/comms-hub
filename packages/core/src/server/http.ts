@@ -515,6 +515,11 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
       sendJson(res, 201, hub.webhooks.create(await readJsonBody<CreateWebhookRequest>(req, maxJsonBytes)));
       return;
     }
+    const replay = path.match(/^\/api\/webhooks\/([^/]+)\/deliveries\/([^/]+)\/replay$/);
+    if (replay && method === "POST") {
+      sendJson(res, 202, hub.webhooks.replayDelivery(decodeSegment(replay[1]!), decodeSegment(replay[2]!)));
+      return;
+    }
     const outboundWebhook = path.match(/^\/api\/webhooks\/([^/]+)(?:\/(test|deliveries))?$/);
     if (outboundWebhook) {
       const id = decodeSegment(outboundWebhook[1]!);

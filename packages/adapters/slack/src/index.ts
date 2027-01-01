@@ -17,7 +17,7 @@ import {
   type InboundEvent,
   type OutgoingFiles,
 } from "@comms-hub/contracts";
-import { RoomCheckpoints, createHealthSnapshot } from "@comms-hub/adapter-sdk";
+import { HistoryRequests, pollRooms, RoomCheckpoints, createHealthSnapshot } from "@comms-hub/adapter-sdk";
 import { emojiToSlackName, slackNameToEmoji } from "./emojiNames.ts";
 
 /** The bridge leaves out messages that are only a picture unless a reader asks for them. */
@@ -375,6 +375,7 @@ export class SlackAdapter implements ChannelAdapter {
   private readonly allowGroupSends: boolean;
   private readonly defaultMessageLimit: number;
   private readonly maxAttachmentBytes: number;
+  private readonly historyRequests = new HistoryRequests();
   private readonly fetchImpl: FetchLike;
   private readonly idempotencyCache = new Map<string, CachedSendEntry>();
   private readonly knownUsers = new Map<string, string>();
@@ -639,13 +640,13 @@ export class SlackAdapter implements ChannelAdapter {
 
     const channels = await this.listChannels();
 
-    for (const ch of channels) {
-      if (!ch || !ch.id || !ch.workspace) continue;
+    for await (const result of pollRooms(channels, async ch => {
+      if (!ch || !ch.id || !ch.workspace) return;
       const room = formatSlackThreadId(ch.workspace, ch.id, null);
       const sinceMs = checkpoints.since(room);
       const lastActivityMs = parseSlackTsMs(ch.last_activity);
       if (sinceMs > 0 && lastActivityMs > 0 && lastActivityMs <= sinceMs) {
-        continue;
+        return;
       }
 
       const params = new URLSearchParams({
@@ -656,20 +657,17 @@ export class SlackAdapter implements ChannelAdapter {
         params.set("since", String((sinceMs - 1) / 1000));
       }
 
-      const res = await this.fetchImpl(
+      const res = await this.historyRequests.read(ch.workspace, () => this.fetchImpl(
         `${this.bridgeBaseUrl}/channels/${encodeURIComponent(ch.id)}/messages?${params.toString()}&${WITH_PICTURES}`,
         {
           method: "GET",
           headers: this.authHeaders(),
         },
-      );
-      if (!res.ok) {
-        failedRooms++;
-        continue;
-      }
-
+      ));
+      if (!res.ok) throw new Error(`History HTTP ${res.status}`);
       const payload = (await res.json()) as SlackBridgeMessagesEnvelope | SlackBridgeMessage[];
       const rawMessages = Array.isArray(payload) ? payload : (payload.messages ?? []);
+      const events: InboundEvent[] = [];
       const isGroup = isGroupChannelType(ch.type);
       this.learnUsers(ch.workspace, rawMessages, ch);
       const dmSenderName = !isGroup
@@ -710,10 +708,9 @@ export class SlackAdapter implements ChannelAdapter {
           isThreadReply ? rawMsg.thread_ts : null,
         );
         const mapped = this.mapMessage(rawMsg, ch.workspace, ch.id, threadExternalId);
-        checkpoints.advance(room, mapped.ts);
-        if (pending) yield pending;
+
         const { id: _id, threadId: _threadId, ...messageBody } = mapped;
-        pending = {
+        events.push({
           kind: "message.upserted",
           channel: "slack",
           accountId: ch.workspace,
@@ -728,7 +725,19 @@ export class SlackAdapter implements ChannelAdapter {
             unreadCount: typeof ch.unread_count === "number" ? ch.unread_count : undefined,
           },
           message: messageBody,
-        };
+        });
+      }
+      return { key: room, events };
+    })) {
+      if (result.status === "rejected") {
+        failedRooms++;
+        continue;
+      }
+      if (!result.value) continue;
+      for (const event of result.value.events) {
+        if (event.kind === "message.upserted") checkpoints.advance(result.value.key, event.message.ts);
+        if (pending) yield pending;
+        pending = event;
       }
     }
 

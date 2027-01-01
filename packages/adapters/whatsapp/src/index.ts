@@ -13,7 +13,7 @@ import {
   type HistoryOptions,
   type InboundEvent,
 } from "@comms-hub/contracts";
-import { RoomCheckpoints, createHealthSnapshot, MatrixAdapter, type MatrixOptions, normalizePhoneE164 } from "@comms-hub/adapter-sdk";
+import { HistoryRequests, pollRooms, RoomCheckpoints, createHealthSnapshot, MatrixAdapter, type MatrixOptions, normalizePhoneE164 } from "@comms-hub/adapter-sdk";
 
 export type FetchLike = (
   input: string | URL | Request,
@@ -395,6 +395,7 @@ export class WhatsAppAdapter implements ChannelAdapter {
   private readonly defaultChatLimit: number;
   private readonly defaultMessageLimit: number;
   private readonly maxAudioBytes: number;
+  private readonly historyRequests = new HistoryRequests();
   private readonly fetchImpl: FetchLike;
   private readonly idempotencyCache = new Map<string, CachedSendEntry>();
   private failedRooms = 0;
@@ -620,31 +621,28 @@ export class WhatsAppAdapter implements ChannelAdapter {
     const chats: WaShimChat[] = Array.isArray(chatsRaw) ? (chatsRaw as WaShimChat[]) : [];
     const contacts = await this.loadContactNames();
 
-    for (const chat of chats) {
-      if (!chat || typeof chat.jid !== "string" || !chat.jid.trim()) continue;
+    for await (const result of pollRooms(chats, async chat => {
+      if (!chat || typeof chat.jid !== "string" || !chat.jid.trim()) return;
       const chatLastMs = toEpochMs(chat.lastTimestamp);
 
       const rawId = chat.roomId && isMatrixRoomId(chat.roomId) ? chat.roomId.trim() : chat.jid;
       const threadExternalId = normalizeWhatsAppJid(rawId);
-      if (!threadExternalId) continue;
+      if (!threadExternalId) return;
 
       const fetchTarget = isMatrixRoomId(rawId) ? rawId : normalizeWhatsAppJid(chat.jid);
       const sinceMs = checkpoints.since(fetchTarget);
-      if (chatLastMs > 0 && chatLastMs <= sinceMs) continue;
-      const msgRes = await this.fetchImpl(
+      if (chatLastMs > 0 && chatLastMs <= sinceMs) return;
+      const msgRes = await this.historyRequests.read(this.accountId, () => this.fetchImpl(
         `${this.shimBaseUrl}/chats/${encodeURIComponent(fetchTarget)}/messages?limit=${this.defaultMessageLimit}`,
         {
           method: "GET",
           headers: this.headers(),
         },
-      );
-      if (!msgRes.ok) {
-        failedRooms++;
-        continue;
-      }
-
+      ));
+      if (!msgRes.ok) throw new Error(`History HTTP ${msgRes.status}`);
       const payload = (await msgRes.json()) as WaShimMessagesResponse | WaShimMessage[];
       const rawMessages = Array.isArray(payload) ? payload : (payload.messages ?? []);
+      const events: InboundEvent[] = [];
       const isGroup = isGroupJid(normalizeWhatsAppJid(chat.jid));
       const participantHandles = this.resolveParticipantHandles(chat, threadExternalId);
       const contactName = contacts.get(normalizeWhatsAppJid(chat.jid));
@@ -661,10 +659,9 @@ export class WhatsAppAdapter implements ChannelAdapter {
         if (sinceMs > 0 && mapped.ts > 0 && mapped.ts <= sinceMs) {
           continue;
         }
-        checkpoints.advance(fetchTarget, mapped.ts);
-        if (pending) yield pending;
+
         const { id: _id, threadId: _threadId, ...messageBody } = mapped;
-        pending = {
+        events.push({
           kind: "message.upserted",
           channel: "whatsapp",
           accountId: this.accountId,
@@ -678,7 +675,19 @@ export class WhatsAppAdapter implements ChannelAdapter {
             unreadCount: typeof chat.unreadCount === "number" ? chat.unreadCount : undefined,
           },
           message: messageBody,
-        };
+        });
+      }
+      return { key: fetchTarget, events };
+    })) {
+      if (result.status === "rejected") {
+        failedRooms++;
+        continue;
+      }
+      if (!result.value) continue;
+      for (const event of result.value.events) {
+        if (event.kind === "message.upserted") checkpoints.advance(result.value.key, event.message.ts);
+        if (pending) yield pending;
+        pending = event;
       }
     }
 

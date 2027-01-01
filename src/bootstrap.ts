@@ -240,6 +240,7 @@ export function buildConfiguredCloudAdapters(
       new GmailAdapter({
         accounts,
         probeOnHealth: false,
+        watchTopicName: readString(gmail, "watchTopicName"),
         allowSends: gmail.allowSends === true,
         allowGroupSends: gmail.allowGroupSends === true,
       }),
