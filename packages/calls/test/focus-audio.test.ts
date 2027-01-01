@@ -256,11 +256,31 @@ test("replaying an ignored ambiguous Matrix cancellation does not end a survivin
   await service.handleMatrixEvent(matrixEvent("end-second", "m.call.hangup", "second"));
   assert.equal(service.store.requireCall(active.id).state, "active");
   assert.equal(service.store.requireCall(ringing.id).state, "missed");
-  // Simulate sync checkpoint failure replaying the identical batch against the surviving open call.
   await service.handleMatrixEvent(ambiguous);
   await service.handleMatrixEvent(matrixEvent("end-second", "m.call.hangup", "second"));
   assert.equal(service.store.requireCall(active.id).state, "active");
   assert.equal(service.store.requireCall(active.id).endedAt, null);
+  assert.deepEqual(requests.map(url => url.split("/").pop()), ["CreateRoom"]);
+});
+
+test("replaying an unkeyed cancellation queued behind decline does not end a later active call", async t => {
+  const requests: string[] = [];
+  const service = new CallsService({
+    store: new CallsStore(), media: livekit(requests), sources: [new MatrixRtcCallSource()],
+  });
+  t.after(() => service.store.db.close());
+  const first = (await service.handleMatrixEvent(matrixEvent("ring-a", notification, "call-a")))!;
+  const leave = {
+    event_id: "queued-member-leave", type: "m.call.member",
+    room_id: input.room, sender: "@a:example.test", content: { memberships: [] },
+  };
+  await Promise.all([service.decline(first.id), service.handleMatrixEvent(leave)]);
+  assert.equal(service.store.requireCall(first.id).state, "declined");
+  const second = (await service.handleMatrixEvent(matrixEvent("ring-b", notification, "call-b")))!;
+  await service.join(second.id, "speaker");
+  await service.handleMatrixEvent(leave);
+  assert.equal(service.store.requireCall(second.id).state, "active");
+  assert.equal(service.store.requireCall(second.id).endedAt, null);
   assert.deepEqual(requests.map(url => url.split("/").pop()), ["CreateRoom"]);
 });
 

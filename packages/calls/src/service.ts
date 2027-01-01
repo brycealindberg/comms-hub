@@ -121,10 +121,17 @@ export class CallsService {
       if (!existing) await this.notify(this.publish(call), "notifyIncomingCall");
       return call;
     }
-    if (!existing || (sourceId === "matrix-rtc" && existing.contact !== contact)) return;
+    if (!existing || (sourceId === "matrix-rtc" && existing.contact !== contact)) {
+      if (!event.matrixCallId) this.store.recordIgnoredEvent(source, eventId);
+      return;
+    }
     return this.serialize(existing.id, async () => {
       const call = this.store.requireCall(existing.id);
-      if (call.endedAt !== null || this.store.eventCall(source, eventId) || this.store.isEventIgnored(source, eventId)) {
+      if (this.store.eventCall(source, eventId) || this.store.isEventIgnored(source, eventId)) {
+        return call;
+      }
+      if (call.endedAt !== null) {
+        this.store.recordIgnoredEvent(source, eventId);
         return call;
       }
       if (sourceId === "matrix-rtc" && !event.matrixCallId && this.store.findOpen(sourceId, externalId)?.id !== call.id) {
