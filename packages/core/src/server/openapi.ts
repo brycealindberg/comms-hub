@@ -365,6 +365,9 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
   }),
   WebhookFilters: WEBHOOK_FILTER_SCHEMA,
   Webhook: obj({
+    "health?": obj({
+      consecutiveFailures: int, lastSuccessAt: nullable("integer"), lastFailureAt: nullable("integer"), deadLetterCount: int,
+    }),
     "filters?": ref("WebhookFilters"), "payloadMode?": WEBHOOK_PAYLOAD_MODE_SCHEMA,
     id: str, url: { type: "string", format: "uri" }, events: webhookEvents, enabled: bool,
     description: nullable("string"), hasSecret: bool, createdAt: epochMs, updatedAt: epochMs,
@@ -382,6 +385,7 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     "description?": nullable("string"),
   }),
   WebhookDelivery: obj({
+    "replayable?": bool,
     id: str, webhookId: str, eventType: oneOf([...WEBHOOK_EVENT_TYPES, "webhook.test"]),
     statusCode: nullable("integer"), ok: bool, attempts: int, error: nullable("string"), deliveredAt: epochMs,
     durationMs: int,
@@ -709,6 +713,9 @@ const OPERATIONS: readonly Operation[] = [
     obj({ ok: { const: true }, id: str })],
   ["post", "/api/webhooks/{webhookId}/test", "testWebhook", "Webhooks", "Send a signed webhook.test event",
     obj({ ok: bool, delivery: ref("WebhookDelivery") })],
+  ["post", "/api/webhooks/{webhookId}/deliveries/{deliveryId}/replay", "replayWebhookDelivery", "Webhooks",
+    "Requeue a failed delivery with the original ID and payload",
+    obj({ ok: { const: true }, deliveryId: str }), { status: 202 }],
   ["get", "/api/webhooks/{webhookId}/deliveries", "listWebhookDeliveries", "Webhooks", "Recent deliveries",
     obj({ deliveries: list(ref("WebhookDelivery")) }),
     { params: [query("limit", { type: "integer", minimum: 1, maximum: 200, default: 50 })] }],

@@ -39,6 +39,7 @@ import type {
   OrganizeResponse,
   SearchQuery,
   SearchResponse,
+  ReplayWebhookResponse,
   TestWebhookResponse,
   ThreadMessagesResponse,
   UpdateThreadStateRequest,
@@ -472,6 +473,11 @@ export class CommsHubClient {
 
   testWebhook(webhookId: string, signal?: AbortSignal): Promise<TestWebhookResponse> {
     return this.requestJson("POST", `/webhooks/${encodeURIComponent(webhookId)}/test`, { body: {}, signal });
+  }
+
+  replayWebhookDelivery(webhookId: string, deliveryId: string, signal?: AbortSignal): Promise<ReplayWebhookResponse> {
+    return this.requestJson("POST", `/webhooks/${encodeURIComponent(webhookId)}/deliveries/${encodeURIComponent(deliveryId)}/replay`,
+      { body: {}, signal });
   }
 
   listWebhookDeliveries(

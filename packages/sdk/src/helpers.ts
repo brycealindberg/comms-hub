@@ -129,3 +129,48 @@ export class RoomCheckpoints {
     return JSON.stringify({ baseline: this.baseline, rooms: Object.fromEntries(this.rooms) });
   }
 }
+
+/** Retry-After accepts either delta seconds or an HTTP date (RFC 9110 §10.2.3). */
+export function retryAfterMs(value: string | null | undefined, now = Date.now()): number | undefined {
+  if (!value?.trim()) return;
+  const raw = value.trim();
+  if (/^\d+$/.test(raw)) return Number(raw) * 1000;
+  const date = /GMT$/i.test(raw) ? Date.parse(raw) : NaN;
+  if (Number.isFinite(date)) return Math.max(0, date - now);
+}
+
+/** Keep only one window of histories in memory. Emit in listing order, including isolated failures. */
+export async function* pollRooms<T, R>(rooms: readonly T[], read: (room: T) => Promise<R>) {
+  const width = 4;
+  for (let i = 0; i < rooms.length; i += width) {
+    yield* await Promise.allSettled(rooms.slice(i, i + width).map(read));
+  }
+}
+
+/** Share provider cooldowns across history requests for the same account. */
+export class HistoryRequests {
+  private readonly pauses = new Map<string, Promise<void>>();
+  private readonly deferred = new Map<string, number>();
+
+  async read(account: string, fetchPage: () => Promise<Response>): Promise<Response> {
+    for (let attempt = 0; ; attempt++) {
+      while (this.pauses.has(account)) await this.pauses.get(account);
+      if ((this.deferred.get(account) ?? 0) > Date.now()) throw new Error("History rate limited");
+      this.deferred.delete(account);
+      const response = await fetchPage();
+      if (response.status !== 429) return response;
+      const wait = retryAfterMs(response.headers.get("retry-after")) ?? 1000 * 2 ** attempt;
+      if (wait > 30_000) {
+        this.deferred.set(account, Math.max(this.deferred.get(account) ?? 0, Date.now() + wait));
+      } else {
+        const timer = new Promise<void>(resolve => setTimeout(resolve, wait));
+        const pause = Promise.all([this.pauses.get(account), timer]).then(() => {
+          if (this.pauses.get(account) === pause) this.pauses.delete(account);
+        });
+        this.pauses.set(account, pause);
+      }
+      await response.body?.cancel();
+      if (attempt >= 2 || wait > 30_000) throw new Error("History rate limited");
+    }
+  }
+}

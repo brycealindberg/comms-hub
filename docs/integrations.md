@@ -87,6 +87,10 @@ Google only redirects to `https://` or loopback `http://` addresses. If your bro
 
 Each cloud channel polls on its own `pollIntervalMs`. Lower values mean fresher messages and more upstream requests, so respect each platform's rate limits. With adaptive fast sync, a channel that just returned new messages is checked again after at most 1.5 s before relaxing to its configured interval, and channels sync in parallel so a slow one does not hold up the rest. Clients do not need to poll the hub: subscribe to `GET /api/events` (SSE, resumable with `since`).
 
+Matrix saves the sync token and room state after ingestion. A limited timeline can read up to ten older pages of 100 events to find the previous event. An unresolved gap fails the sync and keeps the previous checkpoint. Slack and WhatsApp shim read up to four room histories concurrently. A failed room keeps its own checkpoint.
+
+To opt into Gmail push, set `channels.gmail.watchTopicName` to a Pub/Sub topic such as `projects/example/topics/inbox` in the OAuth project. Grant Gmail publish access and configure a push subscription with a trusted relay that authenticates Pub/Sub and forwards the notification to `POST /api/webhooks/gmail` with the hub webhook secret. Keep polling enabled for recovery. The hub checks renewal during sync, or every minute in webhook-only mode, starting one day before expiration. A watch failure degrades health and leaves polling active. An expired history ID triggers a bounded inbox listing.
+
 ## MCP
 
 The dashboard's **MCP & API** tab gives copyable snippets for Claude Desktop, Claude Code, Cursor, Streamable HTTP and OpenAPI. It never shows your token.
@@ -332,7 +336,7 @@ export function verifyCommsHubSignature(rawBody, header, secret) {
 }
 ```
 
-Verify the exact bytes before parsing. Deduplicate using the signed body’s `id`, queue work durably, then acknowledge with a 2xx within ten seconds. The hub retries network failures and 5xx responses up to three total attempts per run. It does not follow redirects or retry 4xx responses. Each subscription allows four concurrent deliveries, so order may vary. SQLite holds up to 1,000 pending payloads per subscription and the last 200 results. Pending deliveries resume with the same ID after restart. A crash after acknowledgment can cause a repeat. Overflow and exhausted retries appear in delivery history.
+Verify the exact bytes before parsing. Deduplicate using the signed body’s `id`, queue work durably, then acknowledge with a 2xx within ten seconds. The hub retries network failures, 429 and 5xx responses up to three total attempts per run. It respects Retry-After seconds or HTTP dates on 429. Redirects and other 4xx responses are final. Each subscription allows four concurrent deliveries, so order may vary. SQLite holds up to 1,000 pending payloads per subscription and the last 200 results. Pending deliveries resume with the same ID after restart. A crash after acknowledgment can cause a repeat. Overflow and exhausted retries appear in delivery history. See the [automation templates and dead-letter replay guide](automations/README.md) for recovery, retention and signed receivers.
 
 ### Catch up without a public endpoint
 
