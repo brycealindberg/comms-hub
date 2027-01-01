@@ -1,3 +1,4 @@
+import type { ClaimThreadRequest, ListClaimsQuery, ReleaseThreadClaimRequest, ThreadClaim } from "./queue.ts";
 import type {
   ReactMessageRequest, ReactMessageResponse, EditMessageRequest, EditMessageResponse,
   DeleteMessageResponse, SyncNowRequest, SyncNowResponse,
@@ -35,9 +36,12 @@ import type {
   ThreadActionResponse,
   ListThreadsQuery,
   ListThreadsResponse,
+  OrganizeRequest,
   OrganizeResponse,
+  OrganizeSettings,
   SearchQuery,
   SearchResponse,
+  ReplayWebhookResponse,
   TestWebhookResponse,
   ThreadMessagesResponse,
   UpdateThreadStateRequest,
@@ -210,6 +214,7 @@ export class CommsHubClient {
         clientId: query.clientId,
         needsReply: query.needsReply,
         needsYou: query.needsYou,
+        decisionAction: query.decisionAction,
         unreadOnly: query.unreadOnly,
         includeSnoozed: query.includeSnoozed,
         excludeNoise: query.excludeNoise,
@@ -218,6 +223,22 @@ export class CommsHubClient {
       },
       signal,
     });
+  }
+
+  claimThread(
+    threadId: string, req: ClaimThreadRequest, signal?: AbortSignal,
+  ): Promise<{ readonly claim: ThreadClaim }> {
+    return this.requestJson("POST", `/threads/${encodeURIComponent(threadId)}/claim`, { body: req, signal });
+  }
+
+  releaseThreadClaim(
+    threadId: string, req: ReleaseThreadClaimRequest = {}, signal?: AbortSignal,
+  ): Promise<{ readonly released: boolean }> {
+    return this.requestJson("DELETE", `/threads/${encodeURIComponent(threadId)}/claim`, { body: req, signal });
+  }
+
+  listClaims(query: ListClaimsQuery = {}, signal?: AbortSignal): Promise<{ readonly claims: readonly ThreadClaim[] }> {
+    return this.requestJson("GET", "/claims", { query: { ...query }, signal });
   }
 
   getThreadMessages(
@@ -393,8 +414,12 @@ export class CommsHubClient {
     return this.requestJson("POST", "/contacts", { body: contact, signal });
   }
 
+  getOrganizeSettings(signal?: AbortSignal): Promise<OrganizeSettings> {
+    return this.requestJson("GET", "/organize", { signal });
+  }
+
   organize(
-    req?: { force?: boolean; selfHandles?: readonly string[]; mutedHandles?: readonly string[] },
+    req?: OrganizeRequest,
     signal?: AbortSignal,
   ): Promise<OrganizeResponse> {
     return this.requestJson("POST", "/organize", { body: req ?? {}, signal });
@@ -454,6 +479,11 @@ export class CommsHubClient {
 
   testWebhook(webhookId: string, signal?: AbortSignal): Promise<TestWebhookResponse> {
     return this.requestJson("POST", `/webhooks/${encodeURIComponent(webhookId)}/test`, { body: {}, signal });
+  }
+
+  replayWebhookDelivery(webhookId: string, deliveryId: string, signal?: AbortSignal): Promise<ReplayWebhookResponse> {
+    return this.requestJson("POST", `/webhooks/${encodeURIComponent(webhookId)}/deliveries/${encodeURIComponent(deliveryId)}/replay`,
+      { body: {}, signal });
   }
 
   listWebhookDeliveries(

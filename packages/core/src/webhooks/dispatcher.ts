@@ -14,6 +14,7 @@ import {
   type ListWebhooksResponse,
   type OutboundWebhook,
   type OutboxRecord,
+  type ReplayWebhookResponse,
   type TestWebhookResponse,
   type UpdateWebhookRequest,
   type WebhookDeliveriesResponse,
@@ -23,6 +24,7 @@ import {
   type WebhookPayload,
   type WebhookResponse,
 } from "@comms-hub/contracts";
+import { retryAfterMs } from "@comms-hub/adapter-sdk";
 import { eventContext, matches, metadata, parseFilters, parsePayloadMode } from "./filters.ts";
 import { HubError } from "../errors.ts";
 import type { EventBroker } from "../events/broker.ts";
@@ -85,7 +87,9 @@ interface WebhookRequest {
   readonly body: string;
   readonly signal: AbortSignal;
 }
-type WebhookTransport = (url: string, req: WebhookRequest) => Promise<number>;
+type WebhookTransport = (url: string, req: WebhookRequest) => Promise<{
+  status: number; retryAfter?: string | null;
+}>;
 
 class BlockedAddressError extends Error {}
 
@@ -112,7 +116,7 @@ function createSocketTransport(allowPrivateUrls: boolean): WebhookTransport {
       headers: { ...headers, "content-length": String(Buffer.byteLength(body)) },
     }, (res) => {
       res.on("error", () => undefined);
-      resolve(res.statusCode ?? 0);
+      resolve({ status: res.statusCode ?? 0, retryAfter: res.headers["retry-after"] });
       res.destroy();
     });
     req.on("error", reject);
@@ -124,7 +128,7 @@ function createFetchTransport(fetchImpl: typeof fetch): WebhookTransport {
   return async (url, { headers, body, signal }) => {
     const res = await fetchImpl(url, { method: "POST", headers, body, signal, redirect: "manual" });
     await res.body?.cancel();
-    return res.status;
+    return { status: res.status, retryAfter: res.headers.get("retry-after") };
   };
 }
 
@@ -210,9 +214,9 @@ function parseDescription(raw: unknown): string | null {
   return raw.trim() || null;
 }
 
-function toPublic(hook: StoredWebhook): OutboundWebhook {
+function toPublic(hook: StoredWebhook, store: SqliteStore): OutboundWebhook {
   const { secret, ...rest } = hook;
-  return { ...rest, hasSecret: secret.length > 0 };
+  return { ...rest, hasSecret: secret.length > 0, health: store.webhookHealth(hook.id) };
 }
 
 interface Queue {
@@ -266,7 +270,7 @@ export class WebhookDispatcher {
   }
 
   list(): ListWebhooksResponse {
-    return { supportsFilters: true, webhooks: [...this.hooks.values()].map(toPublic) };
+    return { supportsFilters: true, webhooks: [...this.hooks.values()].map(hook => toPublic(hook, this.store)) };
   }
 
   create(req: CreateWebhookRequest): CreateWebhookResponse {
@@ -285,7 +289,7 @@ export class WebhookDispatcher {
       updatedAt: now,
     };
     this.save(hook);
-    return { webhook: toPublic(hook), secret: hook.secret };
+    return { webhook: toPublic(hook, this.store), secret: hook.secret };
   }
 
   update(id: string, patch: UpdateWebhookRequest): WebhookResponse {
@@ -302,16 +306,18 @@ export class WebhookDispatcher {
       ...(patch?.description !== undefined && { description: parseDescription(patch.description) }),
       updatedAt: this.nowFn(),
     };
-    const routingChanged = hook.url !== current.url || hook.enabled !== current.enabled ||
+    const destinationChanged = hook.url !== current.url ||
       hook.secret !== current.secret || (hook.payloadMode ?? "full") !== (current.payloadMode ?? "full") ||
       !isDeepStrictEqual(hook.events, current.events) || !isDeepStrictEqual(hook.filters ?? {}, current.filters ?? {});
+    const routingChanged = destinationChanged || hook.enabled !== current.enabled;
     this.store.inTransaction(() => {
       this.store.saveWebhook(hook);
+      if (destinationChanged) this.store.clearWebhookDeadLetters(id);
       if (routingChanged) this.store.clearPendingWebhooks(id);
     });
     this.hooks.set(id, hook);
     if (routingChanged) this.cancel(id);
-    return { webhook: toPublic(hook) };
+    return { webhook: toPublic(hook, this.store) };
   }
 
   delete(id: string): DeleteWebhookResponse {
@@ -329,6 +335,14 @@ export class WebhookDispatcher {
         data: { webhookId: id, message: "Comms Hub test event" } }, 1, this.closing.signal,
     ));
     return { ok: delivery.ok, delivery };
+  }
+
+  replayDelivery(subscriptionId: string, deliveryId: string): ReplayWebhookResponse {
+    const hook = this.require(subscriptionId);
+    if (!hook.enabled) throw new HubError(409, "webhook_paused", "Enable the webhook before replaying deliveries");
+    this.store.requeueWebhook(subscriptionId, deliveryId, MAX_QUEUED_PER_WEBHOOK);
+    this.schedule(subscriptionId);
+    return { ok: true, deliveryId };
   }
 
   deliveries(id: string, limit?: number): WebhookDeliveriesResponse {
@@ -489,19 +503,24 @@ export class WebhookDispatcher {
     while (attempts < maxAttempts) {
       attempts += 1;
       let retryable: boolean;
+      let retryMs: number | undefined;
       try {
         const url = validateWebhookUrl(hook.url, this.allowPrivateUrls, this.allowedPrivateUrls);
         const signal = AbortSignal.any([cancelled, AbortSignal.timeout(this.timeoutMs)]);
-        statusCode = await untilAborted(this.transport(url, { headers, body, signal }), signal);
+        const response = await untilAborted(this.transport(url, { headers, body, signal }), signal);
+        statusCode = response.status;
+        if (statusCode === 429) retryMs = retryAfterMs(response.retryAfter, this.nowFn());
         error = statusCode >= 200 && statusCode < 300 ? null : `HTTP ${statusCode}`;
-        retryable = statusCode >= 500;
+        retryable = statusCode >= 500 || statusCode === 429;
       } catch (err) {
         statusCode = null;
         error = describeError(err);
         retryable = !(err instanceof BlockedAddressError) && !(err instanceof HubError);
       }
       if (error === null || !retryable || attempts >= maxAttempts || cancelled.aborted) break;
-      await delay(this.retryBaseMs * 2 ** (attempts - 1), undefined, { signal: cancelled })
+      const wait = retryMs ?? this.retryBaseMs * 2 ** (attempts - 1);
+      if (wait > 2_147_483_647) break;
+      await delay(wait, undefined, { signal: cancelled })
         .catch(() => undefined);
       if (cancelled.aborted) break;
     }
@@ -509,7 +528,10 @@ export class WebhookDispatcher {
       id, webhookId: hook.id, eventType: type, statusCode, ok: error === null, attempts, error,
       deliveredAt: this.nowFn(), durationMs: Math.round(performance.now() - startedAt),
     };
-    if (!cancelled.aborted) this.store.insertWebhookDelivery(delivery);
+    if (!cancelled.aborted) {
+      const current = type !== "webhook.test" || this.hooks.get(hook.id) === hook;
+      this.store.insertWebhookDelivery(delivery, !delivery.ok && current ? payload : undefined);
+    }
     return delivery;
   }
 }

@@ -28,6 +28,9 @@ function createHubBackend(hub: CommsHub): McpHubBackend {
   return {
     health: () => hub.health(),
     listThreads: async (query) => hub.listThreads(query),
+    claimThread: async (threadId, req) => ({ claim: hub.queue.claimThread({ ...req, threadId }) }),
+    releaseThreadClaim: async (threadId, req) => ({ released: hub.queue.releaseClaim({ ...req, threadId }) }),
+    listClaims: async (query) => ({ claims: hub.queue.listClaims(query) }),
     getThreadMessages: async (threadId, opts) => hub.getThreadMessages(threadId, opts),
     search: async (query) => hub.search(query),
     listProfiles: async () => hub.listProfiles(),
@@ -43,6 +46,8 @@ function createHubBackend(hub: CommsHub): McpHubBackend {
       return file;
     },
     markRead: async (threadId) => ({ thread: await hub.markThreadRead(threadId) }),
+    signActions: async (req) => hub.actions.sign(req),
+    executeActionBatch: async (req) => hub.actions.executeBatch(req),
     digest: async (query) => hub.digest(query),
     listReceipts: async (query) => hub.store.listReceipts(query),
     syncNow: (req) => hub.syncNow(req),

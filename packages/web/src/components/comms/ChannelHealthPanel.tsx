@@ -9,7 +9,7 @@ import {
   RefreshCwIcon,
   ServerIcon,
 } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { lazy, Suspense, useState, type ReactNode } from "react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -32,7 +32,7 @@ import {
   toneDotClass,
 } from "./channelMeta";
 import type { HubConnection } from "./GoogleAuthDialog";
-import { IntegrationsPanel } from "./IntegrationsPanel";
+const IntegrationsPanel = lazy(async () => ({ default: (await import("./IntegrationsPanel")).IntegrationsPanel }));
 
 export interface ChannelHealthPanelProps {
   health: HubHealthResponse | null;
@@ -41,6 +41,7 @@ export interface ChannelHealthPanelProps {
   onSyncChannel?: (channel: string) => Promise<void> | void;
   syncingChannel?: string | null;
   hub?: HubConnection;
+  rulesPanel?: ReactNode;
   onGoogleConnected?: () => void;
   className?: string;
 }
@@ -184,13 +185,14 @@ export function ChannelHealthPanel({
   onSyncChannel,
   syncingChannel = null,
   hub = SAME_ORIGIN_HUB,
+  rulesPanel,
   onGoogleConnected,
   className,
 }: ChannelHealthPanelProps) {
   const [activeTab, setActiveTab] = useState(() => {
     if (typeof window === "undefined") return "channels";
     const tab = new URLSearchParams(window.location.search).get("tab");
-    return tab === "google" || tab === "webhooks" || tab === "mcp" ? tab : "channels";
+    return (tab === "rules" && rulesPanel) || tab === "google" || tab === "webhooks" || tab === "mcp" ? tab : "channels";
   });
   const now = health?.now ?? Date.now();
   const channels = health?.channels ?? [];
@@ -224,6 +226,7 @@ export function ChannelHealthPanel({
         <div className="shrink-0 overflow-x-auto px-4 pt-3 pb-1">
           <TabsList>
             <TabsTrigger value="channels">Channels</TabsTrigger>
+            {rulesPanel && <TabsTrigger value="rules">Organize &amp; rules</TabsTrigger>}
             <TabsTrigger value="google" aria-label="Google Permissions">
               <span className="sm:hidden">Google</span>
               <span className="hidden sm:inline">Google Permissions</span>
@@ -232,6 +235,8 @@ export function ChannelHealthPanel({
             <TabsTrigger value="mcp">MCP &amp; API</TabsTrigger>
           </TabsList>
         </div>
+        <Suspense fallback={<p role="status" className="p-4">Loading settings…</p>}>
+        {rulesPanel && <TabsContent value="rules" className="min-h-0 overflow-y-auto"><div className="p-4">{rulesPanel}</div></TabsContent>}
         <TabsContent value="channels" className="min-h-0 overflow-y-auto">
           <div className="flex min-w-0 flex-col gap-4 p-4">
             {health && (
@@ -305,18 +310,19 @@ export function ChannelHealthPanel({
               </div>
             )}
 
-            <IntegrationsPanel section="channels" hub={hub} channels={channels} />
+            {health && <IntegrationsPanel section="channels" hub={hub} channels={channels} />}
           </div>
         </TabsContent>
-        <TabsContent value="google" className="min-h-0 overflow-y-auto p-4">
-          <IntegrationsPanel section="google" hub={hub} onGoogleConnected={onGoogleConnected} />
+        <TabsContent value="google" className="min-h-0 overflow-y-auto">
+          <div className="p-4"><IntegrationsPanel section="google" hub={hub} onGoogleConnected={onGoogleConnected} /></div>
         </TabsContent>
-        <TabsContent value="webhooks" keepMounted className="min-h-0 overflow-y-auto p-4">
-          <IntegrationsPanel section="webhooks" hub={hub} channels={channels} />
+        <TabsContent value="webhooks" keepMounted className="min-h-0 overflow-y-auto">
+          <div className="p-4"><IntegrationsPanel section="webhooks" hub={hub} channels={channels} /></div>
         </TabsContent>
-        <TabsContent value="mcp" className="min-h-0 overflow-y-auto p-4">
-          <IntegrationsPanel section="mcp" hub={hub} />
+        <TabsContent value="mcp" className="min-h-0 overflow-y-auto">
+          <div className="p-4"><IntegrationsPanel section="mcp" hub={hub} /></div>
         </TabsContent>
+        </Suspense>
       </Tabs>
     </section>
   );

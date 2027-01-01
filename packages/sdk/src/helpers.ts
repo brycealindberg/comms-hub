@@ -100,3 +100,126 @@ export class InMemoryCursorStore {
     this.cursors.set(key, value);
   }
 }
+
+/** One checkpoint per conversation. A legacy numeric cursor is the starting point for unmigrated rooms. */
+export class RoomCheckpoints {
+  private readonly baseline: number;
+  private readonly rooms = new Map<string, number>();
+  private readonly seen = new Map<string, Set<string>>();
+  private readonly signatures = new Map<string, string>();
+
+  constructor(cursor: string | null) {
+    const state = cursor ? JSON.parse(cursor) : 0;
+    this.baseline = typeof state === "number" ? state : state.baseline;
+    if (!Number.isFinite(this.baseline) || this.baseline < 0) throw new Error("Invalid room sync cursor");
+    if (typeof state === "number") return;
+    for (const [key, ts] of Object.entries(state.rooms)) {
+      if (typeof ts !== "number" || !Number.isFinite(ts) || ts < 0) throw new Error("Invalid room checkpoint");
+      this.rooms.set(key, ts);
+    }
+    if (state.seen && typeof state.seen === "object") {
+      for (const [key, ids] of Object.entries(state.seen)) {
+        if (!Array.isArray(ids)) throw new Error("Invalid room checkpoint seen list");
+        const valid = ids.filter((id): id is string => typeof id === "string" && id.length > 0);
+        if (valid.length > 0) this.seen.set(key, new Set(valid));
+      }
+    }
+    if (state.sig && typeof state.sig === "object") {
+      for (const [key, value] of Object.entries(state.sig)) {
+        if (typeof value !== "string") throw new Error("Invalid room checkpoint signature");
+        this.signatures.set(key, value);
+      }
+    }
+  }
+
+  since(room: string): number {
+    return this.rooms.get(room) ?? this.baseline;
+  }
+
+  hasSeen(room: string, ts: number, id: string): boolean {
+    return ts === this.since(room) && (this.seen.get(room)?.has(id) ?? false);
+  }
+
+  signature(room: string): string | undefined {
+    return this.signatures.get(room);
+  }
+
+  setSignature(room: string, value: string | null): void {
+    if (value === null) this.signatures.delete(room);
+    else this.signatures.set(room, value);
+  }
+
+  advance(room: string, ts: number, id?: string): void {
+    const prev = this.since(room);
+    if (ts > prev) {
+      this.rooms.set(room, ts);
+      if (id) this.seen.set(room, new Set([id]));
+      else this.seen.delete(room);
+    } else if (ts === prev && id) {
+      let ids = this.seen.get(room);
+      if (!ids) {
+        ids = new Set();
+        this.seen.set(room, ids);
+      }
+      ids.add(id);
+    }
+  }
+
+  serialize(): string {
+    const seen = Object.fromEntries(
+      [...this.seen.entries()].filter(([, ids]) => ids.size > 0).map(([key, ids]) => [key, [...ids]]),
+    );
+    const sig = Object.fromEntries(this.signatures);
+    return JSON.stringify({
+      baseline: this.baseline,
+      rooms: Object.fromEntries(this.rooms),
+      ...(Object.keys(seen).length > 0 ? { seen } : {}),
+      ...(Object.keys(sig).length > 0 ? { sig } : {}),
+    });
+  }
+}
+
+/** Retry-After accepts either delta seconds or an HTTP date (RFC 9110 §10.2.3). */
+export function retryAfterMs(value: string | null | undefined, now = Date.now()): number | undefined {
+  if (!value?.trim()) return;
+  const raw = value.trim();
+  if (/^\d+$/.test(raw)) return Number(raw) * 1000;
+  const date = /GMT$/i.test(raw) ? Date.parse(raw) : NaN;
+  if (Number.isFinite(date)) return Math.max(0, date - now);
+}
+
+/** Keep only one window of histories in memory. Emit in listing order, including isolated failures. */
+export async function* pollRooms<T, R>(rooms: readonly T[], read: (room: T) => Promise<R>) {
+  const width = 4;
+  for (let i = 0; i < rooms.length; i += width) {
+    yield* await Promise.allSettled(rooms.slice(i, i + width).map(read));
+  }
+}
+
+/** Share provider cooldowns across history requests for the same account. */
+export class HistoryRequests {
+  private readonly pauses = new Map<string, Promise<void>>();
+  private readonly deferred = new Map<string, number>();
+
+  async read(account: string, fetchPage: () => Promise<Response>): Promise<Response> {
+    for (let attempt = 0; ; attempt++) {
+      while (this.pauses.has(account)) await this.pauses.get(account);
+      if ((this.deferred.get(account) ?? 0) > Date.now()) throw new Error("History rate limited");
+      this.deferred.delete(account);
+      const response = await fetchPage();
+      if (response.status !== 429) return response;
+      const wait = retryAfterMs(response.headers.get("retry-after")) ?? 1000 * 2 ** attempt;
+      if (wait > 30_000) {
+        this.deferred.set(account, Math.max(this.deferred.get(account) ?? 0, Date.now() + wait));
+      } else {
+        const timer = new Promise<void>(resolve => setTimeout(resolve, wait));
+        const pause = Promise.all([this.pauses.get(account), timer]).then(() => {
+          if (this.pauses.get(account) === pause) this.pauses.delete(account);
+        });
+        this.pauses.set(account, pause);
+      }
+      await response.body?.cancel();
+      if (attempt >= 2 || wait > 30_000) throw new Error("History rate limited");
+    }
+  }
+}

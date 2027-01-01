@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-HOST="${1:-linux-host}"
-ROOT_HOST="${2:-linux-host-root}"
+HOST="${1:-comms-hub-host}"
+ROOT_HOST="${2:-${HOST}-root}"
 # WARNING: comms-hub.service hardcodes %h/.local/opt/comms-hub and %h/.config/comms-hub; edit the unit if you override COMMS_HUB_DEST or COMMS_HUB_CFG.
 DEST="${COMMS_HUB_DEST:-\$HOME/.local/opt/comms-hub}"
 CFG="${COMMS_HUB_CFG:-\$HOME/.config/comms-hub}"
@@ -70,7 +70,7 @@ if [ ! -f \"\${CFG}/comms.config.json\" ]; then
     \"neverTellTerms\": [],
     \"quietHours\": {
       \"enabled\": false,
-      \"timezone\": \"Australia/Sydney\",
+      \"timezone\": \"UTC\",
       \"startHour\": 22,
       \"endHour\": 7
     }
@@ -133,7 +133,7 @@ fi
 cd \"\${DEST}\"
 npm ci --omit=dev
 mkdir -p ~/.config/systemd/user
-cp ops/linux-host/comms-hub.service ~/.config/systemd/user/comms-hub.service
+cp ops/linux/comms-hub.service ~/.config/systemd/user/comms-hub.service
 systemctl --user daemon-reload
 systemctl --user enable --now comms-hub.service
 systemctl --user restart comms-hub.service

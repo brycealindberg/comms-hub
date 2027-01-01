@@ -11,6 +11,10 @@ export const BUILTIN_CHANNELS = [
   "instagram",
   "linkedin",
   "calls",
+  "instantly",
+  "telegram",
+  "gchat",
+  "chatwoot",
 ] as const;
 
 export type BuiltinChannelId = (typeof BUILTIN_CHANNELS)[number];
@@ -106,8 +110,8 @@ export const NOISE_KINDS = [
 export type NoiseKind = (typeof NOISE_KINDS)[number];
 
 export const DECISION_ACTIONS = [
-  "needs_bryce_now",
-  "needs_bryce_today",
+  "needs_owner_now",
+  "needs_owner_today",
   "delegate_or_agent",
   "waiting_on_other",
   "defer_snooze",
@@ -117,7 +121,26 @@ export const DECISION_ACTIONS = [
 
 export type DecisionAction = (typeof DECISION_ACTIONS)[number];
 export type DecisionTier = "deterministic" | "fast_model" | "deep_model";
-export type DecisionOwner = "bryce" | "agent" | "team" | "other" | "none";
+export const DECISION_OWNERS = ["owner", "agent", "team", "other", "none"] as const;
+export type DecisionOwner = (typeof DECISION_OWNERS)[number];
+
+export type DecisionActionInput = DecisionAction | "needs_bryce_now" | "needs_bryce_today";
+export type DecisionOwnerInput = DecisionOwner | "bryce";
+
+export function normalizeDecisionAction(value: DecisionActionInput): DecisionAction;
+export function normalizeDecisionAction(value: unknown): DecisionAction | undefined;
+export function normalizeDecisionAction(value: unknown): DecisionAction | undefined {
+  if (value === "needs_bryce_now") return "needs_owner_now";
+  if (value === "needs_bryce_today") return "needs_owner_today";
+  return DECISION_ACTIONS.find(action => action === value);
+}
+
+export function normalizeDecisionOwner(value: DecisionOwnerInput): DecisionOwner;
+export function normalizeDecisionOwner(value: unknown): DecisionOwner | undefined;
+export function normalizeDecisionOwner(value: unknown): DecisionOwner | undefined {
+  if (value === "bryce") return "owner";
+  return DECISION_OWNERS.find(owner => owner === value);
+}
 
 export interface ThreadDecision {
   readonly threadId: string;

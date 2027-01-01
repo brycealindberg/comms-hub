@@ -1,3 +1,4 @@
+import type { DraftFreshness } from "./queue.ts";
 import type { ContractorDraftFile } from "./contractor.ts";
 import type { ChannelId } from "./msgschema.ts";
 
@@ -71,7 +72,7 @@ export interface StyleFinding {
   readonly bubbleIndex?: number;
 }
 
-export type ReplyMode = "reply" | "reply_all" | "forward_draft";
+export type ReplyMode = "reply" | "reply_all" | "forward_draft" | "private_note";
 
 export interface PrepareMessageRequest {
   readonly kind?: "text" | "voice";
@@ -144,6 +145,8 @@ export interface PrepareNewChatRequest {
   /** Required for a new email. */
   readonly subject?: string | null;
   readonly attachmentIds?: readonly string[];
+  /** Latest reviewed message ID when replying to an existing thread through prepareNewChat. */
+  readonly sinceMessageId?: string;
   readonly profileId?: string;
   readonly source?: string;
 }
@@ -167,7 +170,7 @@ export interface SendMessageRequest {
 
 export type OutboxTargetHost = "cloud" | "mac-edge" | "upwork-edge" | (string & {});
 
-export interface OutboxRecord {
+export interface OutboxRecord extends DraftFreshness {
   readonly draftId: string;
   readonly clientRequestId: string | null;
   readonly threadId: string;
@@ -207,7 +210,7 @@ export interface ContractorDraftRecipient {
 }
 
 /** A reply written by a contractor. It waits for the owner's approval, or for the contractor to send it if they may. */
-export interface ContractorDraft {
+export interface ContractorDraft extends DraftFreshness {
   readonly id: string;
   readonly personId: string;
   readonly personName: string;

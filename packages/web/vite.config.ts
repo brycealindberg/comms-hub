@@ -44,10 +44,11 @@ export default defineConfig({
     sourcemap: true,
     rollupOptions: {
       output: {
-        manualChunks: {
-          react: ["react", "react-dom"],
-          "base-ui": ["@base-ui/react"],
-          icons: ["lucide-react"],
+        manualChunks(id) {
+          if (!id.includes("/node_modules/")) return;
+          if (/\/node_modules\/(react|react-dom|scheduler)\//.test(id)) return "react";
+          if (id.includes("/lucide-react/")) return "icons";
+          if (id.includes("/@base-ui/") || id.includes("/@floating-ui/")) return "base-ui";
         },
       },
     },

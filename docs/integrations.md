@@ -39,7 +39,26 @@ Every channel in `comms.config.json` is off until `enabled` is `true`, and sendi
 | Slack | A Slack bridge at `bridgeBaseUrl` |
 | iMessage | The Mac Edge worker (`packages/edge-mac`). With SIP on, sending text and files works, and tapbacks, replies and files others send are shown. A file opens only if Messages has downloaded it to the Mac. Adding tapbacks and editing require macOS SIP off |
 | Upwork | Upwork bridge, or `mode: "edge"` on another host. Text only: Upwork takes files only on its own website |
+| Calls | Use a local `jsonlPath`, an HTTP `feedUrl` with optional `bearerTokenEnv`, or `mode: "webhook"` for authenticated POSTs to `/api/webhooks/calls`. Read-only. |
+| Instantly | Set `INSTANTLY_API_KEY` for one workspace. Supply the received lead message as `replyToId` when preparing a reply. |
+| Telegram | Experimental, live use unverified. Set `TELEGRAM_BOT_TOKEN` for Bot API polling or webhooks. Use `mode: "http-bridge"` and `baseUrl` for the [bridge protocol](plugins-and-bridges.md). |
+| Google Chat | Set `GCHAT_ACCESS_TOKEN` to a user token with space, message and read-state permissions. Set `selfUser` to your Google Chat user resource name. Refresh the token outside Hub. |
+| Chatwoot | Set `baseUrl`, numeric string `accountId` and `CHATWOOT_TOKEN`. Use `replyMode: "private_note"` for staff notes through prepare and send. Thread actions include `resolve` and `set_status` with `status` of `open`, `pending`, `snoozed` or `resolved`. |
 | Anything else | `matrix`, `http-bridge`, `webhook`, `edge` or `plugin` mode: see [plugins-and-bridges.md](plugins-and-bridges.md) |
+
+### Transcript feeds and voice notes
+
+Calls accepts one record per line, a JSON array, or an HTTP response containing `items` and an optional `nextCursor`. Hub sends the next request with `?cursor=…`. Append new records to local files. Reuse the same source and ID when a transcript becomes available. Feed timestamps may be Unix seconds, milliseconds or ISO dates.
+
+```jsonl
+{"source":"notes","ident":"n1","ts":1700000000,"duration":30,"texts":["Call transcript"]}
+{"source":"litepipe","id":"m1","ts":1700000000,"segments":[{"speaker_name":"Ana","transcript":"Hello"}]}
+{"source":"quo","id":"q1","createdAt":"2025-01-01T10:00:00Z","participants":[{"phoneNumber":"+15550101010"}],"transcripts":[{"status":"completed","dialogue":[{"identifier":"Ana","start":4,"content":"Hello"}]}]}
+```
+
+With a speech-to-text provider configured, incoming audio appears immediately with a pending transcript. SQLite stores jobs alongside messages. The defaults run two jobs at once and retry failed requests after one and two seconds. Adjust `media.transcriptionConcurrency` and `media.transcriptionBackoffMs` to match your provider. Completion updates search and emits `message.updated`. Shutdown drains ready jobs and leaves delayed retries for startup.
+
+Telegram bots receive updates from the time they connect. Search and history in Hub cover stored messages. The Bot API has no general history endpoint, so the adapter itself retains only the latest 2,000 messages in memory. Marking read updates Hub locally for ordinary bot chats. Business messages also use Telegram’s read endpoint. Google Chat read state applies to the whole space.
 
 ## Google permissions
 
@@ -68,6 +87,10 @@ Google only redirects to `https://` or loopback `http://` addresses. If your bro
 
 Each cloud channel polls on its own `pollIntervalMs`. Lower values mean fresher messages and more upstream requests, so respect each platform's rate limits. With adaptive fast sync, a channel that just returned new messages is checked again after at most 1.5 s before relaxing to its configured interval, and channels sync in parallel so a slow one does not hold up the rest. Clients do not need to poll the hub: subscribe to `GET /api/events` (SSE, resumable with `since`).
 
+Matrix saves the sync token and room state after ingestion. A limited timeline can read up to ten older pages of 100 events to find the previous event. An unresolved gap fails the sync and keeps the previous checkpoint. Slack and WhatsApp shim read up to four room histories concurrently. A failed room keeps its own checkpoint.
+
+To opt into Gmail push, set `channels.gmail.watchTopicName` to a Pub/Sub topic such as `projects/example/topics/inbox` in the OAuth project. Grant Gmail publish access and configure a push subscription with a trusted relay that authenticates Pub/Sub and forwards the notification to `POST /api/webhooks/gmail` with the hub webhook secret. Keep polling enabled for recovery. The hub checks renewal during sync, or every minute in webhook-only mode, starting one day before expiration. A watch failure degrades health and leaves polling active. An expired history ID triggers a bounded inbox listing.
+
 ## MCP
 
 The dashboard's **MCP & API** tab gives copyable snippets for Claude Desktop, Claude Code, Cursor, Streamable HTTP and OpenAPI. It never shows your token.
@@ -87,6 +110,10 @@ The dashboard's **MCP & API** tab gives copyable snippets for Claude Desktop, Cl
 ```
 
 **Streamable HTTP:** point the client at `http://127.0.0.1:4740/api/mcp` with `Authorization: Bearer <YOUR_COMMS_HUB_TOKEN>`.
+
+Use `comms_batch_triage` with a stable `cardId` and 1–50 `items`. Each item takes `threadId`, `receiptId` (the receipt's message ID) and one of `snooze`, `mute_sender` or `mark_handled` as its `action`. Give snoozes a future `snoozeUntil` in epoch milliseconds and use a distinct, stable `idempotencyKey` per item for retries. Muting applies to the latest inbound sender. The Hub signs the targets and checks every descriptor. Inspect each result by index because a failed item does not roll back other items.
+
+REST clients use `POST /api/actions/sign` followed by `POST /api/actions` or `POST /api/actions/batch`. All three require authentication. These routes cannot send messages.
 
 Sends from MCP go through the same fail-closed `prepare` → `send` gate as every other client.
 
@@ -144,7 +171,7 @@ Update the Mac and Upwork workers together with the hub before you turn this on.
 3. Point the tunnel for that hostname at port 4742, and keep the public `Host` header. Saving a draft is refused when the header is rewritten.
 4. Build the page with `npm run web:build`, then restart the hub. The hub reads the built files once, at start.
 
-With Docker, set `host` to `0.0.0.0` and also publish the port: `"127.0.0.1:4742:4742"`. The compose file publishes only 4740.
+With Docker, set `host` to `0.0.0.0` and also publish the port: `"127.0.0.1:4742:4742"`. The default Compose file publishes 4740 and 4741 on loopback.
 
 ### Choose who sees what
 
@@ -309,7 +336,7 @@ export function verifyCommsHubSignature(rawBody, header, secret) {
 }
 ```
 
-Verify the exact bytes before parsing. Deduplicate using the signed body’s `id`, queue work durably, then acknowledge with a 2xx within ten seconds. The hub retries network failures and 5xx responses up to three total attempts per run. It does not follow redirects or retry 4xx responses. Each subscription allows four concurrent deliveries, so order may vary. SQLite holds up to 1,000 pending payloads per subscription and the last 200 results. Pending deliveries resume with the same ID after restart. A crash after acknowledgment can cause a repeat. Overflow and exhausted retries appear in delivery history.
+Verify the exact bytes before parsing. Deduplicate using the signed body’s `id`, queue work durably, then acknowledge with a 2xx within ten seconds. The hub retries network failures, 429 and 5xx responses up to three total attempts per run. It respects Retry-After seconds or HTTP dates on 429. Redirects and other 4xx responses are final. Each subscription allows four concurrent deliveries, so order may vary. SQLite holds up to 1,000 pending payloads per subscription and the last 200 results. Pending deliveries resume with the same ID after restart. A crash after acknowledgment can cause a repeat. Overflow and exhausted retries appear in delivery history. See the [automation templates and dead-letter replay guide](automations/README.md) for recovery, retention and signed receivers.
 
 ### Catch up without a public endpoint
 

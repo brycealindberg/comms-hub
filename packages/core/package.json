@@ -11,6 +11,11 @@
     "@comms-hub/adapter-sdk": "*",
     "@comms-hub/cli": "*",
     "@comms-hub/style": "*",
-    "@comms-hub/voice": "*"
+    "@comms-hub/voice": "*",
+    "@comms-hub/adapter-calls": "*",
+    "@comms-hub/adapter-instantly": "*",
+    "@comms-hub/adapter-telegram": "*",
+    "@comms-hub/adapter-gchat": "*",
+    "@comms-hub/adapter-chatwoot": "*"
   }
 }

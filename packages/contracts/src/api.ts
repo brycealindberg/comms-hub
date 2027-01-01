@@ -9,6 +9,7 @@ import type {
   ContactIdentity,
   ContactRole,
   DecisionAction,
+  DecisionActionInput,
   NoiseKind,
   ThreadDecision,
 } from "./msgschema.ts";
@@ -17,6 +18,7 @@ import type { OutboxRecord, StyleFinding } from "./policy.ts";
 export interface ListThreadsQuery {
   readonly channel?: ChannelId;
   readonly clientId?: string;
+  readonly decisionAction?: DecisionActionInput;
   readonly needsReply?: boolean;
   /** Only chats triage says the owner must act on, a subset of `needsReply`. */
   readonly needsYou?: boolean;
@@ -41,6 +43,7 @@ export interface ThreadMessagesResponse {
   readonly thread: CommsThread;
   readonly messages: readonly CommsMessage[];
   readonly pendingOutbox: readonly OutboxRecord[];
+  readonly deliveryFailures?: readonly OutboxRecord[];
   readonly complete: boolean;
   readonly truncated: boolean;
   readonly more: string | null;
@@ -157,6 +160,8 @@ export interface MarkReadResponse {
 }
 
 export interface UpsertContactRequest {
+  /** When editing from a snapshot, reject stale writes and identity transfers. Null creates only. */
+  readonly expectedUpdatedAt?: number | null;
   readonly id?: string;
   readonly displayName: string;
   readonly clientId?: string | null;
@@ -166,6 +171,32 @@ export interface UpsertContactRequest {
   readonly doNotContact?: boolean;
   readonly vipHold?: boolean;
   readonly identities: readonly ContactIdentity[];
+}
+
+export interface RoutingRule {
+  readonly channel?: ChannelId;
+  readonly accountId?: string;
+  readonly handle?: string;
+  readonly handlePattern?: string;
+  readonly domain?: string;
+  readonly titlePattern?: string;
+  readonly externalThreadId?: string;
+  readonly priority?: number;
+}
+
+export interface UpsertClientRequest extends ClientRoute {
+  readonly rules: readonly RoutingRule[];
+}
+
+export interface OrganizeSettings {
+  readonly clients: readonly UpsertClientRequest[];
+  readonly mutedHandles: readonly string[];
+}
+
+export interface OrganizeRequest extends Partial<OrganizeSettings> {
+  readonly force?: boolean;
+  readonly contacts?: readonly UpsertContactRequest[];
+  readonly selfHandles?: readonly string[];
 }
 
 export interface OrganizeResponse {
@@ -260,6 +291,8 @@ export type CommsHubEvent =
       readonly seq: number;
       readonly ts: number;
       readonly kind: "hello";
+      readonly generationId?: string;
+      readonly replayFloor?: number;
       readonly version: string;
     }
   | {
@@ -315,7 +348,7 @@ export type CommsHubEvent =
     };
 
 export interface DecisionFeedbackRequest {
-  readonly actualAction: DecisionAction;
+  readonly actualAction: DecisionActionInput;
   readonly note?: string | null;
   readonly source?: string;
   readonly snoozeUntil?: number | null;
@@ -394,11 +427,12 @@ export interface RewriteMessageResponse {
 }
 
 export const THREAD_ACTIONS = [
-  "archive", "trash", "mark_unread", "add_label", "remove_label", "save_native_draft", "forward_draft",
+  "archive", "trash", "mark_unread", "add_label", "remove_label", "save_native_draft", "forward_draft", "resolve", "set_status",
 ] as const;
 
 export interface ThreadActionRequest {
   readonly action: typeof THREAD_ACTIONS[number];
+  readonly status?: string;
   readonly label?: string;
   readonly subject?: string;
   readonly text?: string;
@@ -509,7 +543,17 @@ export interface ReceiptsResponse {
   readonly receipts: readonly InboundReceipt[];
 }
 
+export interface WebhookHealth {
+  readonly consecutiveFailures: number;
+  readonly lastSuccessAt: number | null;
+  readonly lastFailureAt: number | null;
+  readonly deadLetterCount: number;
+}
+
+export interface ReplayWebhookResponse { readonly ok: true; readonly deliveryId: string }
+
 export interface OutboundWebhook extends WebhookOptions {
+  readonly health?: WebhookHealth;
   readonly id: string;
   readonly url: string;
   readonly events: readonly WebhookEventFilter[];
@@ -549,6 +593,7 @@ export interface WebhookResponse { readonly webhook: OutboundWebhook }
 export interface DeleteWebhookResponse { readonly ok: true; readonly id: string }
 
 export interface WebhookDelivery {
+  readonly replayable?: boolean;
   readonly id: string;
   readonly webhookId: string;
   readonly eventType: WebhookEventType | "webhook.test";

@@ -1,4 +1,4 @@
-import { newestOfAlertGroups } from "@comms-hub/contracts";
+import { newestOfAlertGroups, normalizeDecisionAction } from "@comms-hub/contracts";
 import type {
   AttachmentUploadRequest,
   ChannelId,
@@ -57,11 +57,11 @@ export interface CommsHubClientLike extends Pick<
   subscribeEvents: CommsHubClient["subscribeEvents"];
 }
 
-export type ConnectionState = "connecting" | "connected" | "reconnecting" | "offline";
+export type ConnectionState = "connecting" | "connected" | "catching_up" | "reconnecting" | "offline";
 export interface StoreOptions {
   eventSourceUrl?: string;
 }
-type List = Pick<ListThreadsResponse, "threads" | "clients"> & { query: ListThreadsQuery };
+type List = ListThreadsResponse & { query: ListThreadsQuery; pageCount: number };
 type ById<T> = Readonly<Record<string, T | undefined>>;
 export interface HubSnapshot {
   threads: List["threads"];
@@ -72,6 +72,8 @@ export interface HubSnapshot {
   health: HubHealthResponse | null;
   profiles: ListProfilesResponse["profiles"];
   lists: ById<List>;
+  threadsById: ById<CommsThread>;
+  listRevision: number;
   messagesByThread: ById<readonly CommsMessage[]>;
   pendingOutboxByThread: ById<readonly OutboxRecord[]>;
   pages: ById<{ more: string | null; truncated: boolean }>;
@@ -85,11 +87,12 @@ function patchList(list: List, t: CommsThread) {
   const include =
     (!q.channel || q.channel === t.channel) &&
     (!q.clientId || q.clientId === t.clientId) &&
+    (!q.decisionAction || normalizeDecisionAction(q.decisionAction) === normalizeDecisionAction(t.decision?.action)) &&
     (!q.needsReply || (t.needsReply && !t.muted && !t.noiseKind)) &&
     (!q.needsYou ||
       (t.needsReply && !t.muted && !t.noiseKind &&
         (t.decision
-          ? t.decision.action.startsWith("needs_bryce") || (t.decision.action === "defer_snooze" &&
+          ? normalizeDecisionAction(t.decision.action)?.startsWith("needs_owner") || (t.decision.action === "defer_snooze" &&
               (t.snoozedUntil ?? 0) > (t.decision.updatedAt ?? t.decision.createdAt))
           : threads.some((v) => v.id === t.id)))) &&
     (!q.unreadOnly || t.unreadCount > 0) &&
@@ -100,14 +103,14 @@ function patchList(list: List, t: CommsThread) {
   if (include) next.push(t);
   if (q.needsYou) next = newestOfAlertGroups(next, [...threads, t]);
   next.sort((a, b) => b.lastMessageAt - a.lastMessageAt || b.id.localeCompare(a.id));
-  return { ...list, threads: next.slice(0, Math.min(200, Math.max(1, q.limit ?? 50))) };
+  return { ...list, threads: list.nextCursor ? next.slice(0, list.pageCount * Math.min(200, Math.max(1, q.limit ?? 50))) : next };
 }
 function patchListDecision(list: List, threadId: string, decision: ThreadDecision): List {
   const thread = list.threads.find((v) => v.id === threadId);
   return thread ? patchList(list, { ...thread, decision }) : list;
 }
 function patchOutbox(items: readonly OutboxRecord[], item: OutboxRecord) {
-  if (["sent", "denied", "failed_before_send"].includes(item.state))
+  if (item.state === "sent")
     return items.filter((v) => v.draftId !== item.draftId);
   return upsert(items, item, (v) => v.draftId === item.draftId);
 }
@@ -134,6 +137,8 @@ export class CommsHubStore {
     threads: [],
     clients: [],
     lists: {},
+    threadsById: {},
+    listRevision: 0,
     messagesByThread: {},
     pendingOutboxByThread: {},
     pages: {},
@@ -183,13 +188,27 @@ export class CommsHubStore {
       () => this.client.listProfiles(),
       ({ profiles }) => ({ profiles }),
     );
-  loadThreads = (query: ListThreadsQuery = {}) => {
+  loadThreads = (query: ListThreadsQuery = {}) => this.readThreads(query, false);
+  loadMoreThreads = (query: ListThreadsQuery = {}) => this.readThreads(query, true);
+  private async readThreads(query: ListThreadsQuery, append: boolean) {
     const key = JSON.stringify(query);
+    const previous = this.state.lists[key];
+    if (append && !previous?.nextCursor) return;
     return this.read(
       "list:" + key,
-      () => this.client.listThreads(query),
-      ({ threads, clients }, events) => {
-        let list: List = { query, threads, clients };
+      async () => {
+        let list = append ? previous : undefined;
+        const count = append ? 1 : previous?.pageCount ?? 1;
+        for (let i = 0; i < count; i++) {
+          const page = await this.client.listThreads(list?.nextCursor ? { ...query, cursor: list.nextCursor } : query);
+          const rows = new Map(list?.threads.map(t => [t.id, t]));
+          for (const thread of page.threads) rows.set(thread.id, thread);
+          list = { ...page, query, threads: [...rows.values()], pageCount: (list?.pageCount ?? 0) + 1 };
+          if (!page.nextCursor) break;
+        }
+        return list!;
+      },
+      (list, events) => {
         for (const event of events) {
           if ("thread" in event) list = patchList(list, event.thread);
           else if (event.kind === "decision.updated")
@@ -199,7 +218,7 @@ export class CommsHubStore {
           activeKey: key,
           lists: { ...this.state.lists, [key]: list },
           threads: list.threads,
-          clients,
+          clients: list.clients,
         };
       },
     );
@@ -210,18 +229,27 @@ export class CommsHubStore {
       () => this.client.getThreadMessages(id, { limit, before }),
       (page, events) => {
         let messages = page.messages;
+        let thread = page.thread;
         let pending = page.pendingOutbox;
+        const failures = page.deliveryFailures ?? this.state.pendingOutboxByThread[id]?.filter(o =>
+          (o.state === "denied" || o.state === "failed_before_send") &&
+          !pending.some(item => item.draftId === o.draftId));
+        if (failures?.length) pending = [...failures, ...pending];
         if (before) {
           const current = this.state.messagesByThread[id] ?? [];
           const ids = new Set(current.map((m) => m.id));
           messages = [...messages.filter((m) => !ids.has(m.id)), ...current];
         }
         for (const event of events) {
+          if ("thread" in event && event.thread.id === id) thread = event.thread;
+          if (event.kind === "decision.updated" && event.threadId === id)
+            thread = { ...thread, decision: event.decision };
           messages = patchMessages(messages, event, id);
           if (event.kind === "outbox.updated" && event.outbox.threadId === id)
             pending = patchOutbox(pending, event.outbox);
         }
         return {
+          threadsById: { ...this.state.threadsById, [id]: thread },
           messagesByThread: { ...this.state.messagesByThread, [id]: messages },
           pendingOutboxByThread: { ...this.state.pendingOutboxByThread, [id]: pending },
           pages: { ...this.state.pages, [id]: { more: page.more, truncated: page.truncated } },
@@ -229,12 +257,17 @@ export class CommsHubStore {
       },
     );
   refreshAll = async () => {
-    const lists = Object.values(this.state.lists);
+    const lists = new Set(Object.keys(this.state.lists));
+    const pages = new Set(Object.keys(this.state.pages));
+    for (const key of this.pending.keys()) {
+      if (key.startsWith("list:")) lists.add(key.slice(5));
+      if (key.startsWith("messages:")) pages.add(key.slice(9));
+    }
     await Promise.all([
       this.loadHealth(),
       this.loadProfiles(),
-      ...(lists.length ? lists.map((list) => this.loadThreads(list?.query)) : [this.loadThreads()]),
-      ...Object.keys(this.state.pages).map((id) =>
+      ...(lists.size ? [...lists].map(key => this.loadThreads(JSON.parse(key))) : [this.loadThreads()]),
+      ...[...pages].map((id) =>
         this.loadMessages(id, this.state.messagesByThread[id]?.length || undefined),
       ),
     ]);
@@ -328,16 +361,21 @@ export class CommsHubStore {
     for (const events of this.pending.values()) events.push(event);
     const s = this.state;
     const change: Partial<HubSnapshot> = { lastSeq };
+    if ("thread" in event || event.kind === "decision.updated") change.listRevision = s.listRevision + 1;
     if ("thread" in event) {
+      if (s.threadsById[event.thread.id])
+        change.threadsById = { ...s.threadsById, [event.thread.id]: event.thread };
       const lists: Record<string, List> = {};
       for (const [key, list] of Object.entries(s.lists))
         if (list) lists[key] = patchList(list, event.thread);
       change.lists = lists;
       change.threads =
         lists[s.activeKey ?? ""]?.threads ??
-        patchList({ threads: s.threads, clients: s.clients, query: {} }, event.thread).threads;
+        patchList({ threads: s.threads, clients: s.clients, query: {}, nextCursor: null, pageCount: 1, totalUnread: 0, totalNeedsReply: 0 }, event.thread).threads;
     }
     if (event.kind === "decision.updated") {
+      const thread = s.threadsById[event.threadId];
+      if (thread) change.threadsById = { ...s.threadsById, [thread.id]: { ...thread, decision: event.decision } };
       const lists: Record<string, List> = {};
       for (const [key, list] of Object.entries(s.lists))
         if (list) lists[key] = patchListDecision(list, event.threadId, event.decision);
@@ -362,10 +400,39 @@ export class CommsHubStore {
     if (s.health && event.kind === "channel.health") change.health = patchHealth(s.health, event);
     this.set(change);
   }
+  private generationId?: string;
+  private reconciliation = 0;
+  private needsRefresh = false;
+  private retry?: ReturnType<typeof setTimeout>;
+  private async reconcile() {
+    const run = ++this.reconciliation;
+    clearTimeout(this.retry);
+    try {
+      await this.refreshAll();
+      if (run !== this.reconciliation) return;
+      this.needsRefresh = false;
+      if (this.state.connectionState === "catching_up") this.set({ connectionState: "connected" });
+    } catch {
+      if (run === this.reconciliation && this.state.connectionState === "catching_up")
+        this.retry = setTimeout(() => void this.reconcile(), 3000);
+    }
+  }
   applyEvent = (event: CommsHubEvent) => {
-    // The broker sends hello at the current head BEFORE replaying missed events.
-    if (event.kind === "hello" || !Number.isSafeInteger(event.seq) || event.seq <= this.state.lastSeq)
+    if (!Number.isSafeInteger(event.seq) || event.seq < 0) return;
+    if (event.kind === "hello") {
+      const restarted = this.generationId && event.generationId && this.generationId !== event.generationId;
+      this.generationId = event.generationId;
+      if (restarted || this.needsRefresh || this.state.lastSeq < (event.replayFloor ?? 1) - 1) {
+        this.needsRefresh = true;
+        this.set({ connectionState: "catching_up", lastSeq: event.seq });
+        void this.reconcile();
+      } else {
+        // Hello precedes replay. Only a full REST reconciliation can skip to its head.
+        this.set({ connectionState: "connected" });
+      }
       return;
+    }
+    if (event.seq <= this.state.lastSeq) return;
     if (event.kind === "heartbeat") this.set({ lastSeq: event.seq });
     else this.patch(event, event.seq);
   };
@@ -377,6 +444,8 @@ export class CommsHubStore {
     void this.stream(controller.signal);
   };
   disconnect = () => {
+    this.reconciliation++;
+    clearTimeout(this.retry);
     this.connection?.abort();
     this.connection = undefined;
     this.set({ connectionState: "offline" });
@@ -385,7 +454,8 @@ export class CommsHubStore {
     let delay = 1500;
     const receive = (event: CommsHubEvent) => {
       if (signal.aborted) return;
-      if (this.state.connectionState !== "connected") this.set({ connectionState: "connected" });
+      if (event.kind !== "hello" && !this.needsRefresh && this.state.connectionState !== "connected")
+        this.set({ connectionState: "connected" });
       if (event.kind !== "hello") delay = 1500;
       this.applyEvent(event);
     };
@@ -427,9 +497,6 @@ export class CommsHubStore {
       };
       signal.addEventListener("abort", close, { once: true });
       source.onerror = close;
-      source.onopen = () => {
-        if (!signal.aborted) this.set({ connectionState: "connected" });
-      };
       for (const name of [
         "hello",
         "heartbeat",

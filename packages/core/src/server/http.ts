@@ -1,3 +1,4 @@
+import { queueRoute } from "./queueRoutes.ts";
 import { timingSafeEqual } from "node:crypto";
 import {
   createServer,
@@ -9,11 +10,10 @@ import type { AddressInfo } from "node:net";
 import { constants as zlibConstants, gzip } from "node:zlib";
 import {
   ATTACHMENT_FAILURES,
-  DECISION_ACTIONS,
+  normalizeDecisionAction,
   type BackfillRequest,
   type CreateWebhookRequest,
   type ChannelId,
-  type DecisionAction,
   type DecisionFeedbackRequest,
   type MarkReadRequest,
   type EdgeAckRequest,
@@ -374,6 +374,11 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const path = url.pathname;
 
+    if (method === "GET" && path === "/healthz") {
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
     if (path.startsWith("/api/edge/")) {
       if (!authorizeEdge(req)) {
         sendJson(res, 401, { code: "unauthorized", message: "Valid edge token required" });
@@ -474,6 +479,9 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
       return;
     }
 
+    const queueResult = await queueRoute(hub.queue, method, url, decodeSegment, () => readJsonBody(req, maxJsonBytes));
+    if (queueResult) return sendJson(res, 200, queueResult);
+
     if (path === "/api/mcp" || path === "/mcp") {
       req.setTimeout(0);
       res.setTimeout(0);
@@ -508,6 +516,11 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
     }
     if (path === "/api/webhooks" && method === "POST") {
       sendJson(res, 201, hub.webhooks.create(await readJsonBody<CreateWebhookRequest>(req, maxJsonBytes)));
+      return;
+    }
+    const replay = path.match(/^\/api\/webhooks\/([^/]+)\/deliveries\/([^/]+)\/replay$/);
+    if (replay && method === "POST") {
+      sendJson(res, 202, hub.webhooks.replayDelivery(decodeSegment(replay[1]!), decodeSegment(replay[2]!)));
       return;
     }
     const outboundWebhook = path.match(/^\/api\/webhooks\/([^/]+)(?:\/(test|deliveries))?$/);
@@ -559,7 +572,11 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
     }
 
     if (method === "GET" && path === "/api/threads") {
+      const rawAction = url.searchParams.get("decisionAction");
+      const decisionAction = normalizeDecisionAction(rawAction);
+      if (rawAction !== null && !decisionAction) throw new HubError(400, "invalid_request", "Invalid decisionAction");
       const result = hub.listThreads({
+        decisionAction,
         channel: url.searchParams.get("channel") ?? undefined,
         clientId: url.searchParams.get("clientId") ?? undefined,
         needsReply: parseBoolParam(url.searchParams.get("needsReply")),
@@ -601,11 +618,7 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
     if (method === "POST" && threadDecisionFeedbackMatch) {
       const threadId = decodeSegment(threadDecisionFeedbackMatch[1]!);
       const body = await readJsonBody<DecisionFeedbackRequest>(req, maxJsonBytes);
-      if (
-        !body ||
-        typeof body.actualAction !== "string" ||
-        !DECISION_ACTIONS.includes(body.actualAction as DecisionAction)
-      ) {
+      if (!normalizeDecisionAction(body?.actualAction)) {
         throw new HubError(400, "invalid_request", "Valid actualAction is required");
       }
       sendJson(res, 200, hub.submitDecisionFeedback(threadId, body));
@@ -808,6 +821,11 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
       }
       const client = hub.upsertClient(body as ClientConfig);
       sendJson(res, 200, { ok: true, client });
+      return;
+    }
+
+    if (method === "GET" && path === "/api/organize") {
+      sendJson(res, 200, hub.store.getOrganizeSettings());
       return;
     }
 

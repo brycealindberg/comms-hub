@@ -202,10 +202,10 @@ test("repeated polls and unchanged channel health are not sent again", async t =
   assert.deepEqual(types(), ["message.received", "channel.status", "channel.status"]);
 });
 
-test("5xx and network errors retry up to three times, 4xx and 3xx never", async t => {
+test("429, 5xx and network errors retry up to three times, other 4xx and 3xx never", async t => {
   for (const [replies, attempts, ok, status] of [
     [[500, 503, 200], 3, true, 200], [[500, 500, 500, 200], 3, false, 500], [[0, 200], 2, true, 200],
-    [[404, 200], 1, false, 404], [[429, 200], 1, false, 429], [[302, 200], 1, false, 302],
+    [[404, 200], 1, false, 404], [[429, 200], 2, true, 200], [[302, 200], 1, false, 302],
   ] as const) {
     const { calls, fetchImpl } = receiver(count => {
       const next = replies[count - 1]!;
@@ -388,7 +388,11 @@ test("Streamable HTTP MCP lists tools, reads resources and sends only through pr
   assert.deepEqual((await call("ping")).result, {});
   const tools = (await call("tools/list")).result as { tools: { name: string }[]; nextCursor?: string };
   assert.equal(tools.nextCursor, undefined);
-  assert.equal(tools.tools.length, 24);
+  assert.equal(tools.tools.length, 28);
+  for (const name of ["comms_claim_thread", "comms_release_claim", "comms_list_claims"]) {
+    assert.ok(tools.tools.some(tool => tool.name === name), name);
+  }
+  assert.ok(tools.tools.some(tool => tool.name === "comms_batch_triage"));
 
   const read = await tool("comms_read_thread", { threadId: thread!.id });
   const [first] = read.value.messages as { id: string; text: string; links: string[] }[];
@@ -612,4 +616,39 @@ test("editMessage enforces PolicyGate, readAttachment downloads on demand, and O
   assert.ok(spec.paths["/api/auth/google/status"]);
   assert.ok(spec.paths["/api/auth/google/start"]);
   assert.ok(spec.paths["/api/channels/catalog"]);
+});
+
+test("HTTP MCP signs and applies triage only, supports retries and reports individual errors", async t => {
+  const { hub, baseUrl, token } = await serve(t, { config: {
+    channels: { slack: { enabled: true, allowSends: true } },
+  } });
+  const slack = adapter("slack");
+  hub.registerAdapter(slack);
+  const threadId = hub.ingestInboundEvent(message("slack", "inbound")).thread!.id;
+  const item = { receiptId: "inbound", threadId };
+  const batch = async (items: unknown[]) => {
+    const response = await rpc(baseUrl, token, {
+      jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "comms_batch_triage", arguments: { cardId: "card", items } },
+    });
+    const { result } = await response.json();
+    return { error: result.isError, results: JSON.parse(result.content[0].text).results };
+  };
+  const mute = { ...item, action: "mute_sender", idempotencyKey: "mute-1" };
+  for (const bad of [{ action: "send" }, { action: "draft_reply" }, { action: "snooze" }, { action: "mark_handled", text: "send" }]) {
+    assert.equal((await batch([mute, { ...item, ...bad }])).error, true);
+    assert.equal(hub.store.getThread(threadId)?.muted, false);
+  }
+  const snoozeUntil = Date.now() + 60_000;
+  const { results } = await batch([
+    { ...item, action: "mark_handled" }, { ...item, action: "snooze", snoozeUntil: 1 },
+    { ...item, action: "snooze", snoozeUntil }, mute,
+  ]);
+  assert.equal(results[0].ok, true);
+  assert.equal(results[1].code, "invalid_snooze");
+  assert.equal(results[2].snoozedUntil, snoozeUntil);
+  assert.equal(results[3].mutedHandle, "jane");
+  assert.equal(hub.store.getThread(threadId)?.muted, true);
+  assert.equal((await batch([mute])).results[0].idempotent, true);
+  assert.deepEqual(slack.sent, []);
 });

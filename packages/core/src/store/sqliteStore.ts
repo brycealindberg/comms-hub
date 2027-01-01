@@ -9,6 +9,8 @@ import type {
   AdapterStatus,
   ChannelId,
   ClientRoute,
+  OrganizeSettings,
+  RoutingRule,
   CommsAttachment,
   CommsContact,
   CommsMessage,
@@ -23,9 +25,9 @@ import type {
   ContractorDraftState,
   ContractorGrant,
   ContractorPerson,
-  DecisionAction,
+  DecisionActionInput,
   DecisionFeedbackRecord,
-  DecisionOwner,
+  DecisionOwnerInput,
   DecisionStatsResponse,
   DecisionTier,
   EdgeContactsSyncRequest,
@@ -36,6 +38,8 @@ import type {
   HostAffinity,
   InboundEvent,
   ListContractorThreadOptionsQuery,
+  ListClaimsQuery,
+  ThreadClaim,
   ListThreadsQuery,
   ListThreadsResponse,
   NoiseKind,
@@ -59,11 +63,12 @@ import type {
   WebhookOptions,
   WebhookPayload,
   WebhookDelivery,
+  WebhookHealth,
   WebhookEventFilter,
 } from "@comms-hub/contracts";
-import { formatMessage, formatMessagePlainText, formatMessagePreview, stripInvisiblePreheaderNoise, truncatePreview } from "@comms-hub/contracts";
+import { normalizeDecisionAction, normalizeDecisionOwner, formatMessage, formatMessagePlainText, formatMessagePreview, stripInvisiblePreheaderNoise, truncatePreview } from "@comms-hub/contracts";
 import { normalizeEmail, normalizePhoneE164 } from "@comms-hub/adapter-sdk";
-import type { ClientConfig, ContractorPersonConfig } from "../config.ts";
+import type { ClassificationConfig, ClientConfig, ContractorPersonConfig } from "../config.ts";
 import { HubError } from "../errors.ts";
 import {
   AUTOMATED_BILLING_REASON, automatedBiller, BILLING_RULE_VERSION, isPersonContact, URGENT_BILLING_REASON,
@@ -105,6 +110,13 @@ export interface ContractorGrantRecord extends ContractorGrant {
   readonly createdAt: number;
 }
 
+export interface TranscriptionJob {
+  attachmentId: string;
+  messageId: string;
+  attempts: number;
+  availableAt: number;
+}
+
 export interface StoredAttachmentRecord {
   readonly id: string;
   readonly messageId: string | null;
@@ -126,6 +138,7 @@ export interface DraftOptions {
   replyMode?: ReplyMode;
   excludeRecipients?: string[];
   newChatTo?: string;
+  sinceHeadSeq?: number;
   audio?: {
     audioAttachmentId: string;
     audioSha256: string;
@@ -207,6 +220,8 @@ export interface GateAuditEntry {
 }
 
 export interface UpsertContactInput {
+  /** When editing from a snapshot, reject stale writes and identity transfers. Null creates only. */
+  readonly expectedUpdatedAt?: number | null;
   readonly id?: string;
   readonly displayName: string;
   readonly clientId?: string | null;
@@ -356,6 +371,8 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_thread_ts ON messages(thread_id, ts ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_slack_owner ON messages(account_id, ts DESC, sender_id)
+  WHERE channel = 'slack' AND is_from_me = 1;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
   message_id UNINDEXED,
@@ -387,6 +404,14 @@ CREATE TABLE IF NOT EXISTS attachments (
 );
 
 CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments(message_id);
+
+CREATE TABLE IF NOT EXISTS transcription_jobs (
+  attachment_id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,
+  message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  available_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_transcription_jobs_due ON transcription_jobs(available_at);
 
 CREATE TABLE IF NOT EXISTS outbox (
   draft_id TEXT PRIMARY KEY,
@@ -461,6 +486,17 @@ CREATE TABLE IF NOT EXISTS cursors (
   PRIMARY KEY (channel, account_id)
 );
 
+CREATE TABLE IF NOT EXISTS thread_claims (
+  thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+  assignee TEXT NOT NULL,
+  assignee_type TEXT NOT NULL CHECK (assignee_type IN ('agent','human','contractor')),
+  claimed_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  note TEXT,
+  issue_ref TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_thread_claims_expires ON thread_claims(expires_at);
+
 CREATE TABLE IF NOT EXISTS thread_decisions (
   thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
   evaluated_message_id TEXT NOT NULL,
@@ -534,6 +570,20 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
 );
 
 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_webhook ON webhook_deliveries(webhook_id, delivered_at DESC);
+
+CREATE TABLE IF NOT EXISTS webhook_dead_letters (
+  delivery_id TEXT PRIMARY KEY REFERENCES webhook_deliveries(id) ON DELETE CASCADE,
+  webhook_id TEXT NOT NULL REFERENCES outbound_webhooks(id) ON DELETE CASCADE,
+  payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_dead_letters_hook ON webhook_dead_letters(webhook_id);
+
+CREATE TABLE IF NOT EXISTS webhook_health (
+  webhook_id TEXT PRIMARY KEY REFERENCES outbound_webhooks(id) ON DELETE CASCADE,
+  consecutive_failures INTEGER NOT NULL,
+  last_success_at INTEGER,
+  last_failure_at INTEGER
+);
 
 CREATE TABLE IF NOT EXISTS action_ledger (
   aid TEXT PRIMARY KEY,
@@ -649,6 +699,11 @@ const DATED_SQL = "(m.channel <> 'imessage' OR json_extract(m.extra_json, '$.dat
 
 const mailLabelSql = (labels: string, message = "m") => `(${message}.channel = 'gmail' AND EXISTS (
   SELECT 1 FROM json_each(${message}.extra_json, '$.labelIds') label WHERE UPPER(label.value) IN (${labels})))`;
+const DRAFT_MAIL_SQL = mailLabelSql("'DRAFT'");
+const PRIVATE_NOTE_SQL = `(m.extra_json IS NOT NULL AND json_valid(m.extra_json) AND COALESCE(json_extract(m.extra_json, '$.private'), 0) = 1)`;
+const NON_DELIVERED_SUMMARY_SQL = `(${DRAFT_MAIL_SQL} OR ${PRIVATE_NOTE_SQL})`;
+const LATEST_DELIVERED_SQL = `SELECT m.id FROM messages m
+  WHERE m.thread_id = t.id AND NOT ${NON_DELIVERED_SUMMARY_SQL} ORDER BY m.ts DESC, m.rowid DESC LIMIT 1`;
 const HIDDEN_MAIL_SQL = mailLabelSql("'DRAFT', 'TRASH', 'SPAM'");
 
 /**
@@ -714,7 +769,7 @@ const NEEDS_YOU_SQL = `t.needs_reply = 1 AND t.muted = 0 AND t.noise_kind IS NUL
     SELECT 1 FROM threads n WHERE n.alert_key = t.alert_key
       AND (n.last_message_at > t.last_message_at OR (n.last_message_at = t.last_message_at AND n.id > t.id)))
 ) AND COALESCE(
-  (SELECT d.action IN ('needs_bryce_now', 'needs_bryce_today')
+  (SELECT d.action IN ('needs_owner_now', 'needs_owner_today')
      OR (d.action = 'defer_snooze' AND COALESCE(t.snoozed_until, 0) > d.updated_at)
    FROM thread_decisions d WHERE d.thread_id = t.id),
   t.last_message_at > ?)`;
@@ -917,6 +972,7 @@ export class SqliteStore {
   private contactIndex: Map<string, ContactMatch[]> | null = null;
   private explicitSelfHandles = new Set<string>();
   private ownAddresses: readonly string[] = [];
+  private classification?: ClassificationConfig;
   private mutedHandles = new Set<string>();
   private readonly reportedMismatches = new Set<string>();
   private configMutedHandles: string[] = [];
@@ -934,6 +990,7 @@ export class SqliteStore {
     this.db.exec("PRAGMA cache_size = -32000;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec(SCHEMA_SQL);
+    this.migrateDecisionValues();
     this.db.exec(CURRENT_MAIL_SQL);
     this.db.exec(UNSENT_MAIL_SQL);
     this.db.exec("INSERT OR IGNORE INTO contractor_emails (email) SELECT email FROM contractor_people");
@@ -1038,14 +1095,14 @@ export class SqliteStore {
        WHERE t.channel IN ('gmail', 'email')
          AND (t.alert_key IS NOT NULL OR d.signals_json LIKE '%"billing_alert"%' OR t.labels_json LIKE '%"Billing Alert"%')
          AND t.alert_checked_id IS NOT (
-           SELECT ? || m.id FROM messages m WHERE m.thread_id = t.id AND m.is_from_me = 0 AND m.deleted = 0
+           SELECT ? || m.id FROM messages m WHERE m.thread_id = t.id AND m.is_from_me = 0 AND m.deleted = 0 AND NOT ${DRAFT_MAIL_SQL}
            ORDER BY m.ts DESC, m.id DESC LIMIT 1)`,
     ).all(`${BILLING_RULE_VERSION}:`) as SqlRow[];
     for (const row of rows) this.refreshAlertGroup(String(row.id));
     this.releaseContactAlerts();
     this.db.prepare(
-      `UPDATE thread_decisions SET action = 'needs_bryce_today', priority = 2, reason = ?
-       WHERE thread_id IN (SELECT id FROM threads WHERE alert_key IS NOT NULL) AND action = 'needs_bryce_now'
+      `UPDATE thread_decisions SET action = 'needs_owner_today', priority = 2, reason = ?
+       WHERE thread_id IN (SELECT id FROM threads WHERE alert_key IS NOT NULL) AND action = 'needs_owner_now'
          AND signals_json LIKE '%"billing_alert"%' AND signals_json NOT LIKE '%"user_override"%'`,
     ).run(AUTOMATED_BILLING_REASON);
   }
@@ -1056,7 +1113,7 @@ export class SqliteStore {
     if (!row || (row.channel !== "gmail" && row.channel !== "email")) return false;
     const latest = this.db
       .prepare(
-        `SELECT * FROM messages WHERE thread_id = ? AND is_from_me = 0 AND deleted = 0
+        `SELECT * FROM messages m WHERE thread_id = ? AND is_from_me = 0 AND deleted = 0 AND NOT ${DRAFT_MAIL_SQL}
          ORDER BY ts DESC, id DESC LIMIT 1`,
       )
       .get(threadId) as SqlRow | undefined;
@@ -1094,8 +1151,8 @@ export class SqliteStore {
              AND (c.vip_hold = 1 OR c.role IS NOT NULL OR c.client_id IS NOT NULL OR c.extra_client_ids_json != '[]')`,
         ).all()) as SqlRow[];
     const restore = this.db.prepare(
-      `UPDATE thread_decisions SET action = 'needs_bryce_now', priority = 0, reason = ?
-       WHERE thread_id = ? AND action = 'needs_bryce_today' AND priority = 2
+      `UPDATE thread_decisions SET action = 'needs_owner_now', priority = 0, reason = ?
+       WHERE thread_id = ? AND action = 'needs_owner_today' AND priority = 2
          AND signals_json LIKE '%"billing_alert"%' AND signals_json NOT LIKE '%"user_override"%'`,
     );
     for (const id of new Set(rows.map((row) => String(row.id)))) {
@@ -1113,6 +1170,10 @@ export class SqliteStore {
       )
       .get(String(row.alert_key), ts, ts, String(row.id)) as SqlRow;
     return { kind: "billing", key: String(row.alert_key), name: String(row.alert_name), count: Number(count) };
+  }
+
+  setClassification(rules: ClassificationConfig | undefined): void {
+    this.classification = rules;
   }
 
   setSelfHandles(handles: readonly string[]): void {
@@ -1279,6 +1340,18 @@ export class SqliteStore {
       .run("unsorted", "Unsorted", "unsorted", null, now, now);
   }
 
+  private migrateDecisionValues(): void {
+    this.withTransaction(() => {
+      for (const legacy of ["needs_bryce_now", "needs_bryce_today"] as const) {
+        const action = normalizeDecisionAction(legacy);
+        this.db.prepare("UPDATE thread_decisions SET action = ? WHERE action = ?").run(action, legacy);
+        this.db.prepare("UPDATE decision_feedback SET predicted_action = ? WHERE predicted_action = ?").run(action, legacy);
+        this.db.prepare("UPDATE decision_feedback SET actual_action = ? WHERE actual_action = ?").run(action, legacy);
+      }
+      this.db.exec("UPDATE thread_decisions SET owner = 'owner' WHERE owner = 'bryce'");
+    });
+  }
+
   inTransaction<T>(fn: () => T): T {
     return this.withTransaction(fn);
   }
@@ -1362,6 +1435,25 @@ export class SqliteStore {
       name: client.name,
       slug: client.slug ?? null,
       repoPath: client.repoPath ?? null,
+    };
+  }
+
+  getOrganizeSettings(): OrganizeSettings {
+    const rules = new Map<string, RoutingRule[]>();
+    const rows = this.db.prepare(`
+      SELECT client_id, channel, account_id AS accountId, handle, handle_pattern AS handlePattern,
+             domain, title_pattern AS titlePattern, external_thread_id AS externalThreadId, priority
+      FROM routing_rules ORDER BY priority, created_at
+    `).all();
+    for (const { client_id, ...row } of rows) {
+      const id = String(client_id);
+      const group = rules.get(id) ?? [];
+      group.push(Object.fromEntries(Object.entries(row).filter(([, value]) => value !== null)));
+      rules.set(id, group);
+    }
+    return {
+      clients: this.listClients().map(client => ({ ...client, rules: rules.get(client.id) ?? [] })),
+      mutedHandles: [...this.configMutedHandles],
     };
   }
 
@@ -1607,6 +1699,20 @@ export class SqliteStore {
       new Set((input.clientIds ?? []).filter((cid) => Boolean(cid) && cid !== input.clientId)),
     );
     return this.withTransaction(() => {
+      if (input.expectedUpdatedAt !== undefined) {
+        const current = this.getContactById(contactId);
+        if ((current?.updatedAt ?? null) !== input.expectedUpdatedAt) {
+          throw new HubError(409, "contact_changed", "This contact changed. Reload the contact before saving.");
+        }
+        const owner = this.db.prepare("SELECT contact_id FROM contact_identities WHERE channel = ? AND normalized_handle = ?");
+        for (const identity of input.identities) {
+          const handle = normalizeHandleForMatch(identity.handle, identity.channel);
+          const row = owner.get(identity.channel, handle);
+          if (row && row.contact_id !== contactId) {
+            throw new HubError(409, "handle_in_use", "That handle already belongs to another contact.");
+          }
+        }
+      }
       this.db
         .prepare(
           `INSERT INTO contacts (id, display_name, client_id, role, role_title, extra_client_ids_json, do_not_contact, vip_hold, updated_at)
@@ -2044,6 +2150,19 @@ export class SqliteStore {
     for (const table of ["messages", "outbox", "gate_audit", "decision_feedback", "thread_aliases", "contractor_drafts", "contractor_files"]) {
       this.db.prepare(`UPDATE ${table} SET thread_id = ? WHERE thread_id = ?`).run(to, from);
     }
+    const now = Date.now();
+    const fromClaim = this.db.prepare("SELECT expires_at FROM thread_claims WHERE thread_id = ?").get(from) as SqlRow | undefined;
+    const toClaim = this.db.prepare("SELECT expires_at FROM thread_claims WHERE thread_id = ?").get(to) as SqlRow | undefined;
+    if (fromClaim) {
+      const fromExp = Number(fromClaim.expires_at ?? 0);
+      const toExp = toClaim ? Number(toClaim.expires_at ?? 0) : 0;
+      const fromActive = fromExp > now;
+      const toActive = toExp > now;
+      if (!toClaim || (fromActive && (!toActive || fromExp > toExp))) {
+        if (toClaim) this.db.prepare("DELETE FROM thread_claims WHERE thread_id = ?").run(to);
+        this.db.prepare("UPDATE thread_claims SET thread_id = ? WHERE thread_id = ?").run(to, from);
+      }
+    }
     this.db.prepare("DELETE FROM threads WHERE id = ?").run(from);
     this.db.prepare("INSERT INTO thread_aliases (id, thread_id) VALUES (?, ?)").run(from, to);
   }
@@ -2206,12 +2325,17 @@ export class SqliteStore {
   refreshMessageExtras(thread: CommsThread, messages: readonly CommsMessage[]): void {
     this.noteMailReport(thread.accountId, thread.externalId);
     this.withTransaction(() => {
+      let draftChanged = false;
       for (const { externalId, extra } of messages) {
         const row = this.findExternalMessage(thread.channel, thread.accountId, externalId);
         if (!row || !extra) continue;
+        const previous = this.getMessageById(String(row.id))!.extra;
+        if (Array.isArray(extra.labelIds) && extra.labelIds.includes("DRAFT") !==
+            (Array.isArray(previous?.labelIds) && previous.labelIds.includes("DRAFT"))) draftChanged = true;
         this.db.prepare("UPDATE messages SET extra_json = ? WHERE id = ?")
-          .run(JSON.stringify({ ...this.getMessageById(String(row.id))!.extra, ...extra }), String(row.id));
+          .run(JSON.stringify({ ...previous, ...extra }), String(row.id));
       }
+      if (draftChanged) this.refreshMailSummary(thread.id);
     });
   }
 
@@ -2239,6 +2363,9 @@ export class SqliteStore {
       }
 
       if (ev.kind === "message.upserted") {
+        const labels = ev.message.extra?.labelIds;
+        const draft = ev.channel === "gmail" && Array.isArray(labels) && labels.includes("DRAFT");
+        const privateNote = ev.message.extra?.private === true;
         const keptApart = this.joinReportedChat(ev);
         if (keptApart) {
           const participantHandles = ev.thread.participantHandles?.filter((handle) => !isSameAddress(handle, keptApart));
@@ -2303,7 +2430,7 @@ export class SqliteStore {
         } else {
           threadId = String(existingThread.id);
         }
-        if (existingThread && !homeThread) {
+        if (existingThread && !homeThread && !draft) {
           const mergedParticipants = Array.from(
             new Set([
               ...safeJsonParse<string[]>(existingThread.participant_handles_json, []),
@@ -2485,8 +2612,8 @@ export class SqliteStore {
         }
 
         this.refreshThreadSummary(threadId, {
-          incrementUnread: Boolean(existingThread && created && !ev.message.isFromMe),
-          explicitUnreadCount: homeThread ? undefined : ev.thread.unreadCount,
+          incrementUnread: Boolean(existingThread && created && !draft && !privateNote && !ev.message.isFromMe),
+          explicitUnreadCount: homeThread || draft || privateNote ? undefined : ev.thread.unreadCount,
         });
 
         const thread = this.getThread(threadId);
@@ -2503,6 +2630,10 @@ export class SqliteStore {
       if (ev.kind === "message.labels") {
         const row = this.findExternalMessage(ev.channel, ev.accountId, ev.externalMessageId);
         const message = row && this.changeMessageLabels(String(row.id), ev.added, ev.removed);
+        if (message && ev.channel === "gmail" && (ev.added?.includes("DRAFT") || ev.removed?.includes("DRAFT"))) {
+          this.refreshMailSummary(message.threadId);
+          return { kind: "updated", thread: this.getThread(message.threadId), message };
+        }
         return message ? { kind: "labels", thread: this.getThread(message.threadId), message } : { kind: "noop", thread: null };
       }
 
@@ -2635,6 +2766,24 @@ export class SqliteStore {
       .run(messageId, info.lastInsertRowid);
   }
 
+  private refreshMailSummary(threadId: string): void {
+    const unread = this.db.prepare(`SELECT count(*) AS n FROM messages m
+      WHERE m.thread_id = ? AND m.deleted = 0 AND NOT ${DRAFT_MAIL_SQL} AND ${mailLabelSql("'UNREAD'")}`).get(threadId);
+    this.refreshThreadSummary(threadId, { explicitUnreadCount: Number(unread?.n) });
+  }
+
+  /** Rebuild summaries left pointing to an unsent reply by earlier versions. */
+  repairDraftSummaries(): Set<string> {
+    const stale = this.db.prepare(`SELECT t.id FROM threads t
+      JOIN messages m ON m.id = (SELECT id FROM messages WHERE thread_id = t.id ORDER BY ts DESC, id DESC LIMIT 1)
+      WHERE t.channel = 'gmail' AND t.last_message_at = m.ts AND ${DRAFT_MAIL_SQL}`).all();
+    const ids = new Set(stale.map(row => String(row.id)));
+    if (ids.size) this.withTransaction(() => {
+      for (const id of ids) this.refreshMailSummary(id);
+    });
+    return ids;
+  }
+
   private refreshThreadSummary(
     threadId: string,
     opts: { incrementUnread?: boolean; explicitUnreadCount?: number },
@@ -2642,13 +2791,17 @@ export class SqliteStore {
     const latest = this.db
       .prepare(
         `SELECT ts, text, sender, sender_id, subject, extra_json, is_from_me, deleted
-         FROM messages
-         WHERE thread_id = ?
-         ORDER BY ts DESC, id DESC
+         FROM messages m
+         WHERE thread_id = ? AND NOT ${NON_DELIVERED_SUMMARY_SQL}
+         ORDER BY ts DESC, rowid DESC
          LIMIT 1`,
       )
       .get(threadId) as SqlRow | undefined;
-    if (!latest) return;
+    if (!latest) {
+      this.db.prepare(`UPDATE threads SET last_message_at = 0, last_message_preview = '', last_message_sender = '',
+        last_message_from_me = 0, needs_reply = 0, unread_count = 0 WHERE id = ?`).run(threadId);
+      return;
+    }
 
     const current = this.db
       .prepare(`SELECT id, unread_count, channel, account_id, client_id, title, source_title, is_group, external_id,
@@ -2845,6 +2998,8 @@ export class SqliteStore {
       contacts,
       senderContact,
       multiClientAmbiguous: input.multiClientAmbiguous,
+      classification: this.classification,
+      latestSenderId: input.latestSenderId,
       mutedHandles: this.mutedHandles,
     });
   }
@@ -2939,8 +3094,7 @@ export class SqliteStore {
     const threads = this.db.prepare(`
       SELECT t.id, channel, external_id, title, source_title, is_group, participant_handles_json,
              last_message_sender, source_last_message_sender, last_message_from_me,
-             (SELECT sender_id FROM messages WHERE thread_id = t.id
-              ORDER BY ts DESC, id DESC LIMIT 1) AS sender_id
+             (SELECT sender_id FROM messages WHERE id = (${LATEST_DELIVERED_SQL})) AS sender_id
       FROM threads t WHERE is_group = 0 OR title LIKE '%,%'
     `).all();
     let changed = 0;
@@ -2960,10 +3114,8 @@ export class SqliteStore {
       const rows = this.db
         .prepare(
           `SELECT t.*,
-                  (SELECT sender_id FROM messages WHERE thread_id = t.id ORDER BY ts DESC, id DESC LIMIT 1) AS latest_sender_id,
-                  (SELECT subject FROM messages WHERE thread_id = t.id ORDER BY ts DESC, id DESC LIMIT 1) AS latest_subject,
-                  (SELECT extra_json FROM messages WHERE thread_id = t.id ORDER BY ts DESC, id DESC LIMIT 1) AS latest_extra_json
-           FROM threads t`,
+                  m.sender_id AS latest_sender_id, m.subject AS latest_subject, m.extra_json AS latest_extra_json
+           FROM threads t LEFT JOIN messages m ON m.id = (${LATEST_DELIVERED_SQL})`,
         )
         .all() as SqlRow[];
 
@@ -3046,7 +3198,7 @@ export class SqliteStore {
         const prevNoiseKind = row.noise_kind ? String(row.noise_kind) : null;
         const prevLabelsJson = String(row.labels_json ?? "[]");
         const nextLabelsJson = JSON.stringify(nextLabels);
-        const nextNeedsReply = fromMe || nextNoiseKind !== null ? 0 : 1;
+        const nextNeedsReply = fromMe || nextNoiseKind !== null || (row.channel === "gmail" && !row.last_message_at) ? 0 : 1;
 
         if (nextClientId !== prevClientId) clientsUpdated++;
         if (resolved.title !== String(row.title)) titlesUpdated++;
@@ -3247,6 +3399,12 @@ export class SqliteStore {
       conditions.push("t.client_id = ?");
       params.push(query.clientId);
     }
+    if (query.decisionAction !== undefined) {
+      const action = normalizeDecisionAction(query.decisionAction);
+      if (!action) throw new HubError(400, "invalid_request", "Invalid decisionAction");
+      conditions.push("t.id IN (SELECT thread_id FROM thread_decisions WHERE action = ?)");
+      params.push(action);
+    }
     if (query.needsReply) {
       conditions.push("t.needs_reply = 1 AND t.muted = 0 AND t.noise_kind IS NULL");
     }
@@ -3387,11 +3545,17 @@ export class SqliteStore {
       )
       .all(threadId) as SqlRow[];
     const pendingOutbox = outboxRows.map((r) => this.mapPublicOutbox(r));
+    const failed = this.db.prepare(`
+      SELECT * FROM outbox WHERE thread_id = ? AND client_request_id IS NOT NULL
+        AND state IN ('failed_before_send', 'denied')
+      ORDER BY updated_at DESC LIMIT 5
+    `).all(threadId) as SqlRow[];
 
     return {
       thread,
       messages,
       pendingOutbox,
+      deliveryFailures: failed.map(row => this.mapPublicOutbox(row)),
       complete: !truncated,
       truncated,
       more,
@@ -3981,6 +4145,24 @@ export class SqliteStore {
     return row ? this.mapMessageRow(row) : null;
   }
 
+  getLatestMessageByArrival(threadId: string): CommsMessage | null {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM messages WHERE thread_id = ? ORDER BY ts DESC, rowid DESC LIMIT 1",
+      )
+      .get(threadId) as SqlRow | undefined;
+    return row ? this.mapMessageRow(row) : null;
+  }
+
+  getLatestMessageAfterSeq(threadId: string, seq: number): CommsMessage | null {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM messages WHERE thread_id = ? AND rowid > ? ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(threadId, seq) as SqlRow | undefined;
+    return row ? this.mapMessageRow(row) : null;
+  }
+
   updateThreadState(threadId: string, patch: UpdateThreadStateRequest): CommsThread | null {
     const existing = this.getThread(threadId);
     if (!existing) return null;
@@ -4198,6 +4380,30 @@ export class SqliteStore {
       transcriptStatus: String(row.transcript_status ?? "none") as TranscriptStatus,
       createdAt: Number(row.created_at),
     };
+  }
+
+  enqueueTranscription(messageId: string, attachmentId: string): void {
+    this.db.prepare(`INSERT INTO transcription_jobs(attachment_id, message_id, available_at) VALUES (?, ?, ?)
+      ON CONFLICT(attachment_id) DO NOTHING`).run(attachmentId, messageId, Date.now());
+  }
+
+  transcriptionJobs(limit: number): TranscriptionJob[] {
+    return this.db.prepare(`SELECT attachment_id AS attachmentId, message_id AS messageId,
+      attempts, available_at AS availableAt FROM transcription_jobs ORDER BY available_at, rowid LIMIT ?`)
+      .all(limit).map(row => ({
+        attachmentId: String(row.attachmentId), messageId: String(row.messageId),
+        attempts: Number(row.attempts), availableAt: Number(row.availableAt),
+      }));
+  }
+
+  retryTranscription(job: TranscriptionJob, availableAt: number): void {
+    this.db.prepare(`UPDATE transcription_jobs SET attempts = attempts + 1, available_at = ?
+      WHERE attachment_id = ? AND message_id = ?`).run(availableAt, job.attachmentId, job.messageId);
+  }
+
+  removeTranscription(job: TranscriptionJob): void {
+    this.db.prepare("DELETE FROM transcription_jobs WHERE attachment_id = ? AND message_id = ?")
+      .run(job.attachmentId, job.messageId);
   }
 
   setMessageTranscript(messageId: string, id: string, text: string | null): CommsMessage | null {
@@ -4658,8 +4864,21 @@ export class SqliteStore {
       );
   }
 
+  private digestWindow?: { key: string; after: number; rows: SqlRow[] };
+  private ownerCache?: { revision: string; owners: Map<string, string> };
+
+  private digestRevision(): string {
+    const row = this.db.prepare("SELECT total_changes() AS local, data_version AS external FROM pragma_data_version").get()!;
+    return `${row.local}:${row.external}`;
+  }
+
   digestRows(channels: string[], after: number) {
     if (!channels.length) return [];
+    const key = this.digestRevision() + JSON.stringify(channels);
+    const cached = this.digestWindow;
+    if (!this.txOpen && cached?.key === key && cached.after <= after) {
+      return cached.after === after ? cached.rows : cached.rows.filter(row => Number(row.last_message_at) > after);
+    }
     const rows = this.db.prepare(`
       SELECT t.id, t.channel, t.account_id, t.external_id, t.title, t.is_group, t.client_id,
              t.last_message_at, t.last_message_sender, t.last_message_from_me, t.needs_reply,
@@ -4673,12 +4892,12 @@ export class SqliteStore {
              json_extract(m.extra_json, '$.mentionNames') AS mention_names
         FROM threads t
         JOIN clients c ON c.id = t.client_id
-        JOIN messages m ON m.id = (
-          SELECT id FROM messages WHERE thread_id = t.id ORDER BY ts DESC, id DESC LIMIT 1
-        )
+        JOIN messages m ON m.id = (${LATEST_DELIVERED_SQL})
+        LEFT JOIN thread_decisions d ON d.thread_id = t.id
        WHERE t.last_message_at > ? AND t.channel IN (${channels.map(() => "?").join(",")})
-       ORDER BY t.last_message_at DESC, t.id DESC
+       ORDER BY COALESCE(d.priority, 2), t.last_message_at DESC, t.id DESC
     `).all(after, ...channels) as SqlRow[];
+    this.digestWindow = !this.txOpen && rows.length <= 10000 ? { key, after, rows } : undefined;
     return rows;
   }
 
@@ -4690,13 +4909,17 @@ export class SqliteStore {
   }
 
   slackOwners(): Map<string, string> {
+    const revision = this.digestRevision();
+    if (!this.txOpen && this.ownerCache?.revision === revision) return new Map(this.ownerCache.owners);
     const rows = this.db.prepare(`
-      SELECT t.account_id, m.sender_id, max(m.ts)
-      FROM threads t JOIN messages m ON m.thread_id = t.id
-      WHERE t.channel = 'slack' AND m.is_from_me = 1 AND m.sender_id LIKE 'U%'
-      GROUP BY t.account_id
+      SELECT account_id, sender_id, max(ts)
+      FROM messages
+      WHERE channel = 'slack' AND is_from_me = 1 AND sender_id LIKE 'U%'
+      GROUP BY account_id
     `).all();
-    return new Map(rows.map(row => [String(row.account_id), String(row.sender_id)]));
+    const owners = new Map(rows.map(row => [String(row.account_id), String(row.sender_id)]));
+    if (!this.txOpen) this.ownerCache = { revision, owners };
+    return new Map(owners);
   }
 
   listChannelHealth(): AdapterHealth[] {
@@ -4764,10 +4987,10 @@ export class SqliteStore {
       evaluatedMessageId: String(row.evaluated_message_id),
       policyVersion: String(row.policy_version),
       tier: String(row.tier) as DecisionTier,
-      action: String(row.action) as DecisionAction,
+      action: normalizeDecisionAction(row.action) ?? String(row.action) as ThreadDecision["action"],
       priority,
       confidence: Number(row.confidence),
-      owner: String(row.owner) as DecisionOwner,
+      owner: normalizeDecisionOwner(row.owner) ?? String(row.owner) as ThreadDecision["owner"],
       reason: String(row.reason),
       signals: safeJsonParse<string[]>(row.signals_json, []),
       suggestedReplyIntent: row.suggested_reply_intent ? String(row.suggested_reply_intent) : null,
@@ -4784,9 +5007,9 @@ export class SqliteStore {
     const bounded = Math.max(1, Math.min(50, Math.floor(limit)));
     const rows = this.db
       .prepare(
-        `SELECT * FROM messages
-         WHERE thread_id = ? AND deleted = 0
-         ORDER BY ts DESC, id DESC
+        `SELECT * FROM messages m
+         WHERE thread_id = ? AND deleted = 0 AND NOT ${NON_DELIVERED_SUMMARY_SQL}
+         ORDER BY ts DESC, rowid DESC
          LIMIT ?`,
       )
       .all(threadId, bounded) as SqlRow[];
@@ -4796,9 +5019,9 @@ export class SqliteStore {
   getLatestMessageIdForThread(threadId: string): string | null {
     const row = this.db
       .prepare(
-        `SELECT id FROM messages
-         WHERE thread_id = ? AND deleted = 0
-         ORDER BY ts DESC, id DESC
+        `SELECT id FROM messages m
+         WHERE thread_id = ? AND deleted = 0 AND NOT ${NON_DELIVERED_SUMMARY_SQL}
+         ORDER BY ts DESC, rowid DESC
          LIMIT 1`,
       )
       .get(threadId) as SqlRow | undefined;
@@ -4809,6 +5032,53 @@ export class SqliteStore {
     this.db
       .prepare("UPDATE threads SET needs_reply = ?, manual_override = 1, updated_at = ? WHERE id = ?")
       .run(needsReply ? 1 : 0, Date.now(), threadId);
+  }
+
+  listThreadClaims(query: ListClaimsQuery, now: number): ThreadClaim[] {
+    const where: string[] = [];
+    const params: (string | number)[] = [];
+    if (query.activeOnly !== false) {
+      where.push("expires_at > ?");
+      params.push(now);
+    }
+    if (query.threadId !== undefined) {
+      where.push("thread_id = ?");
+      params.push(query.threadId);
+    }
+    if (query.assignee !== undefined) {
+      where.push("assignee = ?");
+      params.push(query.assignee);
+    }
+    const rows = this.db.prepare(`
+      SELECT * FROM thread_claims ${where.length ? "WHERE " + where.join(" AND ") : ""}
+      ORDER BY expires_at, thread_id
+    `).all(...params);
+    return rows.map(row => ({
+      threadId: String(row.thread_id), assignee: String(row.assignee), assigneeType: row.assignee_type as ThreadClaim["assigneeType"],
+      claimedAt: Number(row.claimed_at), expiresAt: Number(row.expires_at),
+      note: row.note === null ? null : String(row.note), issueRef: row.issue_ref === null ? null : String(row.issue_ref),
+    }));
+  }
+
+  saveThreadClaim(claim: ThreadClaim): void {
+    this.db.prepare(`
+      INSERT INTO thread_claims(thread_id, assignee, assignee_type, claimed_at, expires_at, note, issue_ref)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(thread_id) DO UPDATE SET assignee = excluded.assignee, assignee_type = excluded.assignee_type,
+        claimed_at = excluded.claimed_at, expires_at = excluded.expires_at, note = excluded.note, issue_ref = excluded.issue_ref
+    `).run(claim.threadId, claim.assignee, claim.assigneeType, claim.claimedAt, claim.expiresAt, claim.note, claim.issueRef);
+  }
+
+  deleteThreadClaim(threadId: string): boolean {
+    return Number(this.db.prepare("DELETE FROM thread_claims WHERE thread_id = ?").run(threadId).changes) > 0;
+  }
+
+  hasNewerInbound(threadId: string, createdAt: number, contractorView: boolean): boolean {
+    const scope = contractorView ? VISIBLE_MESSAGE_SQL
+      : `m.thread_id = :threadId AND m.ts > :visibleFrom AND NOT ${NON_DELIVERED_SUMMARY_SQL}`;
+    return !!this.db.prepare(`
+      SELECT 1 FROM messages m WHERE ${scope} AND m.is_from_me = 0 AND m.deleted = 0 LIMIT 1
+    `).get({ threadId, visibleFrom: createdAt });
   }
 
   getThreadDecision(threadId: string): ThreadDecision | null {
@@ -4832,7 +5102,14 @@ export class SqliteStore {
     return out;
   }
 
-  upsertThreadDecision(decision: ThreadDecision): ThreadDecision {
+  upsertThreadDecision(input: Omit<ThreadDecision, "action" | "owner"> & {
+    readonly action: DecisionActionInput;
+    readonly owner: DecisionOwnerInput;
+  }): ThreadDecision {
+    const action = normalizeDecisionAction(input.action);
+    const owner = normalizeDecisionOwner(input.owner);
+    if (!action || !owner) throw new HubError(400, "invalid_request", "Invalid decision action or owner");
+    const decision = { ...input, action, owner };
     const updatedAt = decision.updatedAt ?? decision.createdAt;
     this.db
       .prepare(
@@ -4881,12 +5158,17 @@ export class SqliteStore {
   insertDecisionFeedback(input: {
     readonly threadId: string;
     readonly messageId?: string | null;
-    readonly predictedAction?: DecisionAction | null;
-    readonly actualAction: DecisionAction;
+    readonly predictedAction?: DecisionActionInput | null;
+    readonly actualAction: DecisionActionInput;
     readonly source: string;
     readonly note?: string | null;
     readonly now?: number;
   }): DecisionFeedbackRecord {
+    const actualAction = normalizeDecisionAction(input.actualAction);
+    const predictedAction = normalizeDecisionAction(input.predictedAction) ?? null;
+    if (!actualAction || (input.predictedAction != null && !predictedAction)) {
+      throw new HubError(400, "invalid_request", "Invalid decision action");
+    }
     const id = `dfb_${randomUUID()}`;
     const createdAt = input.now ?? Date.now();
     this.db
@@ -4899,8 +5181,8 @@ export class SqliteStore {
         id,
         input.threadId,
         input.messageId ?? null,
-        input.predictedAction ?? null,
-        input.actualAction,
+        predictedAction,
+        actualAction,
         input.source,
         input.note ?? null,
         createdAt,
@@ -4909,8 +5191,8 @@ export class SqliteStore {
       id,
       threadId: input.threadId,
       messageId: input.messageId ?? null,
-      predictedAction: input.predictedAction ?? null,
-      actualAction: input.actualAction,
+      predictedAction,
+      actualAction,
       source: input.source,
       note: input.note ?? null,
       createdAt,
@@ -5006,6 +5288,37 @@ export class SqliteStore {
     this.db.prepare("DELETE FROM webhook_pending WHERE webhook_id = ?").run(id);
   }
 
+  clearWebhookDeadLetters(id: string): void {
+    this.db.prepare("DELETE FROM webhook_dead_letters WHERE webhook_id = ?").run(id);
+  }
+
+  webhookHealth(id: string): WebhookHealth {
+    const row = this.db.prepare("SELECT * FROM webhook_health WHERE webhook_id = ?").get(id);
+    const dead = this.db.prepare("SELECT COUNT(*) AS n FROM webhook_dead_letters WHERE webhook_id = ?").get(id);
+    return {
+      consecutiveFailures: Number(row?.consecutive_failures ?? 0),
+      lastSuccessAt: row?.last_success_at == null ? null : Number(row.last_success_at),
+      lastFailureAt: row?.last_failure_at == null ? null : Number(row.last_failure_at),
+      deadLetterCount: Number(dead?.n ?? 0),
+    };
+  }
+
+  requeueWebhook(id: string, deliveryId: string, capacity: number): void {
+    this.withTransaction(() => {
+      const row = this.db.prepare(
+        `SELECT l.payload_json FROM webhook_deliveries d
+         LEFT JOIN webhook_dead_letters l ON l.delivery_id = d.id AND l.webhook_id = d.webhook_id
+         WHERE d.webhook_id = ? AND d.id = ?`,
+      ).get(id, deliveryId);
+      if (!row) throw new HubError(404, "delivery_not_found", "Webhook delivery not found");
+      if (!row.payload_json) throw new HubError(409, "delivery_unavailable", "No failed payload available for replay");
+      if (!this.enqueueWebhook(id, JSON.parse(String(row.payload_json)) as WebhookPayload, capacity)) {
+        throw new HubError(409, "queue_full", "Webhook delivery queue is full");
+      }
+      this.db.prepare("DELETE FROM webhook_dead_letters WHERE delivery_id = ?").run(deliveryId);
+    });
+  }
+
   listWebhooks(): StoredWebhook[] {
     const rows = this.db.prepare("SELECT * FROM outbound_webhooks ORDER BY created_at, rowid").all() as SqlRow[];
     return rows.map((r) => ({
@@ -5045,11 +5358,11 @@ export class SqliteStore {
     return Number(this.db.prepare("DELETE FROM outbound_webhooks WHERE id = ?").run(id).changes) > 0;
   }
 
-  insertWebhookDelivery(d: WebhookDelivery): void {
+  insertWebhookDelivery(d: WebhookDelivery, failedPayload?: WebhookPayload): void {
     this.withTransaction(() => {
       const inserted = this.db
         .prepare(
-          `INSERT INTO webhook_deliveries
+          `INSERT OR REPLACE INTO webhook_deliveries
              (id, webhook_id, event_type, status_code, ok, attempts, error, delivered_at, duration_ms)
            SELECT ?, id, ?, ?, ?, ?, ?, ?, ? FROM outbound_webhooks WHERE id = ?`,
         )
@@ -5058,6 +5371,19 @@ export class SqliteStore {
           d.webhookId,
         );
       if (Number(inserted.changes) === 0) return;
+      if (!d.ok && failedPayload) {
+        this.db.prepare("INSERT INTO webhook_dead_letters(delivery_id, webhook_id, payload_json) VALUES (?, ?, ?)")
+          .run(d.id, d.webhookId, JSON.stringify(failedPayload));
+      }
+      if (d.attempts > 0) {
+        this.db.prepare(
+          `INSERT INTO webhook_health(webhook_id, consecutive_failures, last_success_at, last_failure_at)
+           VALUES (?, ?, ?, ?) ON CONFLICT(webhook_id) DO UPDATE SET
+             consecutive_failures = CASE WHEN excluded.consecutive_failures = 0 THEN 0 ELSE consecutive_failures + 1 END,
+             last_success_at = COALESCE(excluded.last_success_at, last_success_at),
+             last_failure_at = COALESCE(excluded.last_failure_at, last_failure_at)`,
+        ).run(d.webhookId, d.ok ? 0 : 1, d.ok ? d.deliveredAt : null, d.ok ? null : d.deliveredAt);
+      }
       this.db.prepare("DELETE FROM webhook_pending WHERE id = ? AND webhook_id = ?").run(d.id, d.webhookId);
       this.db
         .prepare(
@@ -5072,13 +5398,16 @@ export class SqliteStore {
   listWebhookDeliveries(webhookId: string, limit = 50): WebhookDelivery[] {
     const rows = this.db
       .prepare(
-        "SELECT * FROM webhook_deliveries WHERE webhook_id = ? ORDER BY delivered_at DESC, rowid DESC LIMIT ?",
+        `SELECT d.*, l.delivery_id AS replayable FROM webhook_deliveries d
+         LEFT JOIN webhook_dead_letters l ON l.delivery_id = d.id
+         WHERE d.webhook_id = ? ORDER BY d.delivered_at DESC, d.rowid DESC LIMIT ?`,
       )
       .all(webhookId, Math.min(Math.max(1, Math.floor(limit)), WEBHOOK_DELIVERY_LOG_LIMIT)) as SqlRow[];
     return rows.map((r) => ({
       id: String(r.id),
       webhookId: String(r.webhook_id),
       eventType: String(r.event_type) as WebhookDelivery["eventType"],
+      ...(!!r.replayable && { replayable: true }),
       statusCode: r.status_code == null ? null : Number(r.status_code),
       ok: Number(r.ok) === 1,
       attempts: Number(r.attempts),

@@ -40,7 +40,7 @@ function createFakeWaShim(opts: {
 
   const defaultChats = opts.chats ?? [
     {
-      jid: "15551234567@s.whatsapp.net",
+      jid: "15550100001@s.whatsapp.net",
       name: "Alice Client",
       lastMessage: "",
       lastTimestamp: 1734567890,
@@ -49,12 +49,12 @@ function createFakeWaShim(opts: {
   ];
 
   const defaultMessages: Record<string, Record<string, unknown>> = {
-    "15551234567@s.whatsapp.net": {
-      jid: "15551234567@s.whatsapp.net",
+    "15550100001@s.whatsapp.net": {
+      jid: "15550100001@s.whatsapp.net",
       name: "Alice Client",
       messages: [
         {
-          from: "15551234567@s.whatsapp.net",
+          from: "15550100001@s.whatsapp.net",
           fromMe: false,
           body: "Full untruncated message body from Alice about the Q4 invoice",
           formatted_body: "Full untrunc...",
@@ -83,7 +83,7 @@ function createFakeWaShim(opts: {
       return Response.json({
         ok: opts.healthOk ?? true,
         portals: defaultChats.length,
-        self: "15550000000",
+        self: "15550100000",
         sends: true,
       });
     }
@@ -135,7 +135,7 @@ function createFakeWaShim(opts: {
 runAdapterConformanceSuite("whatsapp", () => {
   const { fetchImpl } = createFakeWaShim();
   const adapter = new WhatsAppAdapter({
-    shimBaseUrl: "http://wa-shim.local:3100",
+    shimBaseUrl: "http://wa-shim.test:3100",
     apiKey: "test-wa-key",
     allowSends: true,
     allowGroupSends: false,
@@ -143,11 +143,11 @@ runAdapterConformanceSuite("whatsapp", () => {
   });
   return {
     adapter,
-    sampleThreadExternalId: "15551234567@s.whatsapp.net",
+    sampleThreadExternalId: "15550100001@s.whatsapp.net",
     sampleSendRequest: {
       clientRequestId: "11111111-1111-4111-8111-111111111111",
       accountId: "default",
-      externalThreadId: "15551234567@s.whatsapp.net",
+      externalThreadId: "15550100001@s.whatsapp.net",
       text: "Got it, thanks!",
       isGroup: false,
     },
@@ -186,10 +186,10 @@ test("whatsapp: LID mapping resolves @lid and lid- handles to E.164 phones", asy
   });
 
   const adapter = new WhatsAppAdapter({
-    shimBaseUrl: "http://wa-shim.local:3100",
+    shimBaseUrl: "http://wa-shim.test:3100",
     apiKey: "test-wa-key",
     lidMap: {
-      "100000000000001@lid": "+1 (555) 987-6543",
+      "100000000000001@lid": "+1 (555) 010-0004",
     },
     fetchImpl,
   });
@@ -201,34 +201,34 @@ test("whatsapp: LID mapping resolves @lid and lid- handles to E.164 phones", asy
   assert.equal(events.length, 1);
   const first = events[0];
   assert.ok(first && first.kind === "message.upserted");
-  assert.deepEqual(first.thread.participantHandles, ["+15559876543"]);
-  assert.equal(first.message.senderId, "+15559876543");
+  assert.deepEqual(first.thread.participantHandles, ["+15550100004"]);
+  assert.equal(first.message.senderId, "+15550100004");
 
   const env = await adapter.fetchThreadHistory(lidJid);
-  assert.deepEqual(env.thread.participantHandles, ["+15559876543"]);
-  assert.equal(env.messages[0]?.senderId, "+15559876543");
+  assert.deepEqual(env.thread.participantHandles, ["+15550100004"]);
+  assert.equal(env.messages[0]?.senderId, "+15550100004");
 
   assert.equal(
-    resolveWhatsAppHandle("lid-100000000000001", new Map([["100000000000001", "+15559876543"]])),
-    "+15559876543",
+    resolveWhatsAppHandle("lid-100000000000001", new Map([["100000000000001", "+15550100004"]])),
+    "+15550100004",
   );
 });
 
 test("whatsapp: preserves case-sensitive Matrix !room:server IDs and normalizes phone JIDs", async () => {
-  const roomId = "!AbCdEfGhIjKlMnOpQr:matrix.example.internal";
+  const roomId = "!AbCdEfGhIjKlMnOpQr:matrix.example";
   assert.equal(isMatrixRoomId(roomId), true);
   assert.equal(normalizeWhatsAppJid(roomId), roomId);
-  assert.equal(normalizeWhatsAppJid("+1 (555) 222-3333"), "15552223333@s.whatsapp.net");
-  assert.equal(normalizeWhatsAppJid("15552223333@S.WHATSAPP.NET"), "15552223333@s.whatsapp.net");
-  assert.equal(normalizeWhatsAppJid("15550100001'; DROP TABLE portal; --"), "");
+  assert.equal(normalizeWhatsAppJid("+1 (555) 010-0002"), "15550100002@s.whatsapp.net");
+  assert.equal(normalizeWhatsAppJid("15550100002@S.WHATSAPP.NET"), "15550100002@s.whatsapp.net");
+  assert.equal(normalizeWhatsAppJid("15550100006'; DROP TABLE portal; --"), "");
   assert.equal(isDirectConversationJid("status@broadcast"), false);
-  assert.equal(isGroupJid("120363012345678901@g.us"), true);
-  assert.equal(isGroupJid("120363012345678901@G.US"), false);
+  assert.equal(isGroupJid("100000000000000001@g.us"), true);
+  assert.equal(isGroupJid("100000000000000001@G.US"), false);
 
   const { fetchImpl, state } = createFakeWaShim({
     chats: [
       {
-        jid: "15552223333@s.whatsapp.net",
+        jid: "15550100002@s.whatsapp.net",
         roomId,
         name: "Case Sensitive Portal",
         lastTimestamp: 1734568100,
@@ -240,7 +240,7 @@ test("whatsapp: preserves case-sensitive Matrix !room:server IDs and normalizes 
         name: "Case Sensitive Portal",
         messages: [
           {
-            from: "15552223333@s.whatsapp.net",
+            from: "15550100002@s.whatsapp.net",
             fromMe: false,
             body: "Full message body inside Matrix room",
             formatted_body: "Truncated...",
@@ -253,7 +253,7 @@ test("whatsapp: preserves case-sensitive Matrix !room:server IDs and normalizes 
   });
 
   const adapter = new WhatsAppAdapter({
-    shimBaseUrl: "http://wa-shim.local:3100",
+    shimBaseUrl: "http://wa-shim.test:3100",
     apiKey: "test-wa-key",
     allowSends: true,
     fetchImpl,
@@ -276,7 +276,7 @@ test("whatsapp: preserves case-sensitive Matrix !room:server IDs and normalizes 
 });
 
 test("whatsapp: maps voice notes and attachments with transcriptStatus pending/ok/none", async () => {
-  const jid = "15553334444@s.whatsapp.net";
+  const jid = "15550100003@s.whatsapp.net";
   const { fetchImpl } = createFakeWaShim({
     messagesByTarget: {
       [jid]: {
@@ -326,7 +326,7 @@ test("whatsapp: maps voice notes and attachments with transcriptStatus pending/o
   });
 
   const adapter = new WhatsAppAdapter({
-    shimBaseUrl: "http://wa-shim.local:3100",
+    shimBaseUrl: "http://wa-shim.test:3100",
     apiKey: "test-wa-key",
     fetchImpl,
   });
@@ -344,7 +344,7 @@ test("whatsapp: maps voice notes and attachments with transcriptStatus pending/o
 test("whatsapp: kill-switch denies sends with zero network calls", async () => {
   const { fetchImpl, state } = createFakeWaShim();
   const adapter = new WhatsAppAdapter({
-    shimBaseUrl: "http://wa-shim.local:3100",
+    shimBaseUrl: "http://wa-shim.test:3100",
     apiKey: "test-wa-key",
     allowSends: false,
     allowGroupSends: true,
@@ -354,7 +354,7 @@ test("whatsapp: kill-switch denies sends with zero network calls", async () => {
   const res = await adapter.send({
     clientRequestId: "33333333-3333-4333-8333-333333333333",
     accountId: "default",
-    externalThreadId: "15551234567@s.whatsapp.net",
+    externalThreadId: "15550100001@s.whatsapp.net",
     text: "Should be blocked",
     isGroup: false,
   });
@@ -366,10 +366,10 @@ test("whatsapp: kill-switch denies sends with zero network calls", async () => {
 
 test("whatsapp: the shim cannot send files, so a message with one is not sent without it", async () => {
   const { fetchImpl, state } = createFakeWaShim();
-  const adapter = new WhatsAppAdapter({ shimBaseUrl: "http://wa-shim.local:3100", apiKey: "test-wa-key", allowSends: true, fetchImpl });
+  const adapter = new WhatsAppAdapter({ shimBaseUrl: "http://wa-shim.test:3100", apiKey: "test-wa-key", allowSends: true, fetchImpl });
   assert.equal(adapter.manifest.capabilities.attachments, false);
   const res = await adapter.send({
-    clientRequestId: "33333333-3333-4333-8333-333333333334", accountId: "default", externalThreadId: "15551234567@s.whatsapp.net",
+    clientRequestId: "33333333-3333-4333-8333-333333333334", accountId: "default", externalThreadId: "15550100001@s.whatsapp.net",
     text: "The plan is attached", isGroup: false,
     attachments: [{ id: "att-1", name: "plan.pdf", mime: "application/pdf", bytesBase64: "eA==" }],
   });
@@ -378,11 +378,11 @@ test("whatsapp: the shim cannot send files, so a message with one is not sent wi
 });
 
 test("whatsapp: group-send kill switch blocks groups, and enables /messages/send-group when allowed", async () => {
-  const groupJid = "120363012345678901@g.us";
+  const groupJid = "100000000000000001@g.us";
 
   const blockedShim = createFakeWaShim();
   const blockedAdapter = new WhatsAppAdapter({
-    shimBaseUrl: "http://wa-shim.local:3100",
+    shimBaseUrl: "http://wa-shim.test:3100",
     apiKey: "test-wa-key",
     allowSends: true,
     allowGroupSends: false,
@@ -422,7 +422,7 @@ test("whatsapp: group-send kill switch blocks groups, and enables /messages/send
 
   const allowedShim = createFakeWaShim();
   const allowedAdapter = new WhatsAppAdapter({
-    shimBaseUrl: "http://wa-shim.local:3100",
+    shimBaseUrl: "http://wa-shim.test:3100",
     apiKey: "test-wa-key",
     allowSends: true,
     allowGroupSends: true,
@@ -454,14 +454,14 @@ const voiceRequest = {
   kind: "voice",
   clientRequestId: "66666666-6666-4666-8666-666666666666",
   accountId: "default",
-  externalThreadId: "15551234567@s.whatsapp.net",
+  externalThreadId: "15550100001@s.whatsapp.net",
   isGroup: false,
   text: "Private script for the preview",
   audioBytes: Uint8Array.of(99, 79, 103, 103, 83, 0, 255, 99).subarray(1, 7),
   durationMs: 2345,
 } as const;
 
-const shimConfig = { shimBaseUrl: "http://wa-shim.local:3100", apiKey: "test-wa-key" };
+const shimConfig = { shimBaseUrl: "http://wa-shim.test:3100", apiKey: "test-wa-key" };
 
 function voiceShim(allowSends: boolean, allowGroupSends: boolean) {
   const calls: { request: Request; body: RequestInit["body"] }[] = [];
@@ -524,7 +524,7 @@ test("whatsapp: voice retries bind the key to the audio, metadata and send kind"
 
 test("whatsapp: disabled sends and disabled groups block voice before any HTTP request", async () => {
   const disabled = voiceShim(false, true);
-  const group = { ...voiceRequest, externalThreadId: "120363012345678901@g.us", isGroup: true };
+  const group = { ...voiceRequest, externalThreadId: "100000000000000001@g.us", isGroup: true };
   for (const req of [voiceRequest, group]) {
     const result = await disabled.adapter.send(req);
     assert.equal(result.outcome, "failed_before_send");
@@ -541,7 +541,7 @@ test("whatsapp: disabled sends and disabled groups block voice before any HTTP r
 });
 
 test("whatsapp: enabled voice groups use the group endpoint for JIDs and Matrix rooms", async () => {
-  for (const [field, target] of [["chatId", "120363012345678901@g.us"], ["roomId", "!Room:matrix.test"]] as const) {
+  for (const [field, target] of [["chatId", "100000000000000001@g.us"], ["roomId", "!Room:matrix.test"]] as const) {
     const { adapter, calls } = voiceShim(true, true);
     const result = await adapter.send({
       ...voiceRequest, externalThreadId: target, isGroup: true, audioMimeType: "audio/ogg",

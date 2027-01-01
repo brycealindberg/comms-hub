@@ -9,6 +9,11 @@
   ],
   "ownerNames": ["Alex"],
   "mentionHandles": ["alex"],
+  "classification": {
+    "promoDomains": ["offers.example"],
+    "automatedSenders": ["robot@service.test"],
+    "partnerClientIds": []
+  },
   "server": {
     "host": "127.0.0.1",
     "port": 4740,
@@ -56,6 +61,8 @@
     "allowPrivateUrls": false
   },
   "media": {
+    "transcriptionConcurrency": 2,
+    "transcriptionBackoffMs": 1000,
     "maxAttachmentBytes": 26214400,
     "whisperUrl": "",
     "ttsUrl": ""
@@ -90,6 +97,26 @@
     }
   ],
   "channels": {
+    "calls": {
+      "enabled": false, "allowSends": false,
+      "jsonlPath": "./data/calls.jsonl", "bearerTokenEnv": "CALLS_FEED_TOKEN"
+    },
+    "instantly": {
+      "enabled": false, "allowSends": false,
+      "apiKeyEnv": "INSTANTLY_API_KEY"
+    },
+    "telegram": {
+      "enabled": false, "allowSends": false,
+      "botTokenEnv": "TELEGRAM_BOT_TOKEN"
+    },
+    "gchat": {
+      "enabled": false, "allowSends": false,
+      "accessTokenEnv": "GCHAT_ACCESS_TOKEN", "selfUser": "users/123456789"
+    },
+    "chatwoot": {
+      "enabled": false, "allowSends": false,
+      "accountId": "1", "baseUrl": "https://chatwoot.example.com", "tokenEnv": "CHATWOOT_TOKEN"
+    },
     "whatsapp": {
       "enabled": false,
       "allowSends": false,

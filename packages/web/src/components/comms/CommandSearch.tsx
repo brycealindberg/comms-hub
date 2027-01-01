@@ -12,7 +12,7 @@ import {
   UsersIcon,
   ZapIcon,
 } from "lucide-react";
-import { useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -137,7 +137,12 @@ function SearchBody({
     [quickActions, onSelectView, showPeople],
   );
   const itemCount = hasQuery ? hits.length : actions.length;
-  const active = Math.min(cursor, Math.max(0, itemCount - 1));
+  const active = Math.max(0, Math.min(cursor, itemCount - 1));
+  const resultsId = useId();
+  const activeId = itemCount ? `${resultsId}-${active}` : undefined;
+  useEffect(() => {
+    if (activeId) document.getElementById(activeId)?.scrollIntoView({ block: "nearest" });
+  }, [activeId]);
 
   const pickHit = (hit: SearchHit) => {
     onSelectThread(hit.message.threadId, hit.message.id);
@@ -173,6 +178,11 @@ function SearchBody({
         <SearchIcon className="size-4 shrink-0 text-muted-foreground" />
         <input
           autoFocus
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded="true"
+          aria-controls={resultsId}
+          aria-activedescendant={activeId}
           value={query}
           onChange={(e) => {
             setQuery(e.target.value);
@@ -222,7 +232,7 @@ function SearchBody({
       )}
 
       <ScrollArea className="max-h-[min(60vh,28rem)]">
-        <div className="flex flex-col gap-0.5 p-1.5" role="listbox" aria-label="Results">
+        <div className="flex flex-col gap-0.5 p-1.5" id={resultsId} role="listbox" aria-label="Results">
           {!hasQuery ? (
             actions.length > 0 ? (
               <>
@@ -232,6 +242,8 @@ function SearchBody({
                     key={action.label}
                     type="button"
                     role="option"
+                    id={`${resultsId}-${i}`}
+                    tabIndex={-1}
                     aria-selected={i === active}
                     onMouseEnter={() => setCursor(i)}
                     onClick={() => pickAction(action)}
@@ -273,6 +285,8 @@ function SearchBody({
                   key={hit.message.id}
                   type="button"
                   role="option"
+                  id={`${resultsId}-${i}`}
+                  tabIndex={-1}
                   aria-selected={i === active}
                   onMouseEnter={() => setCursor(i)}
                   onClick={() => pickHit(hit)}

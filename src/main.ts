@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { CommsHub, createContractorServer, createHubServer, shutDown } from "@comms-hub/core";
 import { loadHubWithAdaptersAsync } from "./bootstrap.ts";
 
-// WARNING: Keep this under systemd's 90 s stop limit and the 45 s that ops/watchdog-host/watchdog.ts gives a restart.
+// WARNING: Keep this under systemd's 90 s stop limit and the 45 s that ops/watchdog/watchdog.ts gives a restart.
 const SHUTDOWN_LIMIT_MS = 40_000;
 
 async function main(): Promise<void> {

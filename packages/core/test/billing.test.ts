@@ -124,8 +124,8 @@ test("a person, client or VIP reporting a failed payment stays urgent, and so do
     judge(message("no-reply@acme.example", "Acme"), [contact("no-reply@acme.example", { clientId: "acme" })]),
     judge(message("no-reply@acme.example", "Acme"), [contact("No-Reply@acme.example", { clientIds: ["acme"] })]),
   ]) {
-    assert.deepEqual([urgent.decision.action, urgent.decision.priority], ["needs_bryce_now", 0]);
-    assert.equal(urgent.floorAction, "needs_bryce_now");
+    assert.deepEqual([urgent.decision.action, urgent.decision.priority], ["needs_owner_now", 0]);
+    assert.equal(urgent.floorAction, "needs_owner_now");
     assert.ok(urgent.decision.signals.includes("billing_alert"));
   }
   // A client who is merely copied in did not write the alert.
@@ -134,12 +134,12 @@ test("a person, client or VIP reporting a failed payment stays urgent, and so do
     [contact("no-reply@host.example", { clientId: "notifications" })],
   ]) {
     const { decision } = judge(message("no-reply@host.example", "Host"), contacts);
-    assert.deepEqual([decision.action, decision.priority], ["needs_bryce_today", 2]);
+    assert.deepEqual([decision.action, decision.priority], ["needs_owner_today", 2]);
   }
 
   for (const text of ["Your API key expires tomorrow", "Your account is locked: account locked", "Production outage"]) {
     const { decision } = judge({ ...message("no-reply@host.example", "Host"), text });
-    assert.deepEqual([decision.action, decision.priority], ["needs_bryce_now", 0], text);
+    assert.deepEqual([decision.action, decision.priority], ["needs_owner_now", 0], text);
   }
 });
 
@@ -227,8 +227,8 @@ test("alerts stored under the old rule are ranked and grouped when the hub opens
     const { thread } = before.ingestEvent(mail(m));
     ids.set(m.id, thread!.id);
     before.upsertThreadDecision({
-      threadId: thread!.id, evaluatedMessageId: "m", policyVersion: "v1", tier: "deterministic", action: "needs_bryce_now",
-      priority: 0, confidence: 1, owner: "bryce", reason: "old", signals, latencyMs: 0, createdAt: NOW,
+      threadId: thread!.id, evaluatedMessageId: "m", policyVersion: "v1", tier: "deterministic", action: "needs_owner_now",
+      priority: 0, confidence: 1, owner: "owner", reason: "old", signals, latencyMs: 0, createdAt: NOW,
     });
   };
   const from = "no-reply@host.example";
@@ -252,7 +252,7 @@ test("alerts stored under the old rule are ranked and grouped when the hub opens
     assert.deepEqual(page.threads.map((x) => x.externalId), ["marked", "person", "new"], run);
     assert.equal(page.totalNeedsYou, 3);
     assert.deepEqual(page.threads.map((x) => x.decision?.priority), [0, 0, 2]);
-    assert.equal(page.threads[2]?.decision?.action, "needs_bryce_today");
+    assert.equal(page.threads[2]?.decision?.action, "needs_owner_today");
     assert.equal(page.threads[2]?.alertGroup?.count, 3);
     assert.equal(after.getThreadDecision(ids.get("old")!)?.priority, 2);
     assert.equal(after.getThread(ids.get("old")!)?.needsReply, true);
@@ -268,8 +268,8 @@ test("mail judged by an earlier billing rule is judged again on the next open", 
   const ids = ["older", "newer"].map((id, i) => {
     const { thread } = before.ingestEvent(mail({ id, from: "acme@notification.acme.example", name: "Acme", ts: NOW - 2_000 + i }));
     before.upsertThreadDecision({
-      threadId: thread!.id, evaluatedMessageId: "m", policyVersion: "v1", tier: "deterministic", action: "needs_bryce_now",
-      priority: 0, confidence: 1, owner: "bryce", reason: "old", signals: ["billing_alert"], latencyMs: 0, createdAt: NOW,
+      threadId: thread!.id, evaluatedMessageId: "m", policyVersion: "v1", tier: "deterministic", action: "needs_owner_now",
+      priority: 0, confidence: 1, owner: "owner", reason: "old", signals: ["billing_alert"], latencyMs: 0, createdAt: NOW,
     });
     return thread!.id;
   });
@@ -345,6 +345,8 @@ test("alerts stored by an older build during a rollback are picked up on the nex
   judge(idOf("later"), ["billing_alert"]);
   say(idOf("marked"), "no-reply@other.example", NOW - 1_000, "Your payment failed.");
   judge(idOf("marked"), ["billing_alert", "user_override"]);
+  old.prepare(`INSERT INTO decision_feedback (id, thread_id, predicted_action, actual_action, source, created_at)
+    VALUES ('legacy', ?, 'needs_bryce_today', 'needs_bryce_now', 'cli', 1)`).run(joined.id);
   old.close();
 
   for (const run of ["upgrade", "restart"]) {
@@ -355,7 +357,14 @@ test("alerts stored by an older build during a rollback are picked up on the nex
       [["marked", 0, 1], ["later", 2, 2], ["joined", 0, undefined]], run,
     );
     assert.equal(totalNeedsYou, 3);
+    assert.deepEqual(threads.map(t => [t.decision?.action, t.decision?.owner]), [
+      ["needs_owner_now", "owner"], ["needs_owner_today", "owner"], ["needs_owner_now", "owner"],
+    ], run);
     store.close();
+    const upgraded = new DatabaseSync(path);
+    assert.deepEqual({ ...upgraded.prepare("SELECT predicted_action, actual_action FROM decision_feedback WHERE id = 'legacy'").get() },
+      { predicted_action: "needs_owner_today", actual_action: "needs_owner_now" }, run);
+    upgraded.close();
   }
 });
 

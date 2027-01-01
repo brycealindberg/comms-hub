@@ -1,15 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type {
   AdapterHealth,
   CommsThread,
   CommsMessage,
-  CommsAttachment,
   HubHealthResponse,
   ListProfilesResponse,
   RewriteMessageResponse,
 } from "@comms-hub/contracts";
 import { useComposer, type PrepareInput } from "@comms-hub/react";
-import { ChevronDown, Mic, Paperclip, Smile, Sparkles, X } from "lucide-react";
+import { ChevronDown, AudioLines, Paperclip, Smile, Sparkles, X } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -24,13 +23,20 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
+import { clearSentDraft, composerAvailability, newerMessages, readDraft, saveDraft, subscribeDrafts, type Draft } from "./drafts";
 import { tooManyFiles } from "./attachFiles";
 import { EmojiPickerPopover } from "./EmojiPickerPopover";
 import { FileChips } from "./FileChips";
+import { SnippetsPopover } from "./SnippetsPopover";
+import { isSnippetShortcut } from "./snippets";
 import { PolicyGateDialog } from "./PolicyGateDialog";
 
 export interface ComposerBarProps {
   thread: CommsThread;
+  messages: readonly CommsMessage[];
+  draftScope?: string;
+  onDraftStart?: () => void;
+  onRefreshMessages?: () => void;
   channelHealth?: AdapterHealth;
   hubFeatures?: HubHealthResponse["features"];
   profiles?: ListProfilesResponse["profiles"];
@@ -89,6 +95,10 @@ export function ComposerBar(props: ComposerBarProps) {
 }
 function Editor({
   thread,
+  messages,
+  draftScope = "inbox",
+  onDraftStart,
+  onRefreshMessages,
   channelHealth: health,
   hubFeatures: features,
   profiles = [],
@@ -109,17 +119,35 @@ function Editor({
       mounted.current = false;
     };
   }, []);
-  const [text, setText] = useState("");
-  const [subject, setSubject] = useState("");
-  const [cc, setCc] = useState("");
-  const [all, setAll] = useState(false);
-  const [expanded, setExpanded] = useState(false);
-  const [files, setFiles] = useState<CommsAttachment[]>([]);
+  const key = `comms:draft:${draftScope}:${thread.id}`;
+  const snapshot = () => readDraft(key);
+  const draft = useSyncExternalStore(subscribeDrafts, snapshot, snapshot);
+  const { text, subject, cc, all, files, sinceMessageId } = draft;
+  const [expanded, setExpanded] = useState(!!(subject || cc || all));
+  const latest = messages.at(-1)?.id;
+  const newer = newerMessages(messages, sinceMessageId);
+  function reviewedHead() {
+    const pane = textarea.current?.closest("[data-conversation]")?.querySelector("[data-timeline]");
+    if (!pane) return latest;
+    const bounds = pane.getBoundingClientRect();
+    const rows = pane.querySelectorAll<HTMLElement>("[data-message-id]");
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const row = rows[i]!;
+      const rect = row.getBoundingClientRect();
+      if (rect.top < bounds.bottom && rect.bottom > bounds.top) return row.dataset.messageId;
+    }
+    return undefined;
+  }
+  function change(patch: Partial<Draft>) {
+    if (!sinceMessageId) onDraftStart?.();
+    saveDraft(key, patch, sinceMessageId || reviewedHead());
+  }
   const [uploading, setUploading] = useState<readonly string[]>([]);
   const [failure, setFailure] = useState("");
   const [profile, setProfile] = useState("");
   const [instruction, setInstruction] = useState("");
   const [rewrite, setRewrite] = useState<RewriteMessageResponse | null>(null);
+  const [snippetsOpen, setSnippetsOpen] = useState(false);
   const [styleOpen, setStyleOpen] = useState(false);
   const [voice, setVoice] = useState(false);
   const [presetId, setPresetId] = useState("");
@@ -127,30 +155,18 @@ function Editor({
   const [locked, setLocked] = useState<PrepareInput | null>(null);
   const presets = features?.voicePresets ?? [];
   const preset = presets.find((v) => v.id === presetId) ?? presets[0];
-  const canVoice = c?.voiceNotes && features?.ttsEnabled;
-  const notice =
-    !health || health.channel !== thread.channel
-      ? "Waiting for channel permissions."
-      : !health.allowSends
-        ? "Read only. Sending is disabled for this channel."
-        : thread.isGroup && (!health.allowGroupSends || !c?.groupSend)
-          ? "Read only. Group sends are disabled."
-          : !c?.reply
-            ? "This channel does not support replies."
-            : "";
-  const invalid =
-    notice ||
-    (replyTo && (replyTo.threadId !== thread.id || replyTo.deleted)
-      ? "Clear the unavailable reply target."
-      : files.length && !c?.attachments
-        ? "Remove files to continue."
-        : voice && !canVoice
-          ? "Voice notes unavailable. Turn voice off."
-          : all && !c?.replyAll
-            ? "Reply all is unavailable. Select Reply."
-            : !c?.subject && (subject || cc || all)
-              ? "Email fields are no longer supported. Clear them to continue."
-              : "");
+  const canVoice = Boolean(c?.voiceNotes && features?.ttsEnabled);
+  const { notice, invalid } = composerAvailability({
+    thread,
+    health,
+    replyTo,
+    filesCount: files.length,
+    voice,
+    canVoice,
+    all,
+    subject,
+    cc,
+  });
   const busy =
     uploading.length > 0 ||
     composer.preparing ||
@@ -165,14 +181,19 @@ function Editor({
     (prepared.channel !== thread.channel ||
       (prepared.kind ?? "text") !== locked?.kind ||
       (locked?.replyToId ?? null) !== (replyTo?.id ?? null));
+  const raceHead = prepared?.verdict.findings.find(f => f.confirmation === "raceOk")?.details?.latestMessageId;
+  const stale = prepared && (prepared.verdict.requiredConfirmations.includes("raceOk")
+    ? !newer.length || raceHead !== latest
+    : newer.length > 0);
   const gateError =
+    (stale ? "The conversation changed. Cancel to reload messages and review again." : "") ||
     invalid ||
     (composer.lastOutbox?.state === "uncertain"
       ? "Delivery uncertain. Check the outbox before retrying."
       : "") ||
     (mismatch ? "The draft target or type changed. Prepare it again." : "");
   function update(value: string) {
-    setText(value);
+    change({ text: value });
     setRewrite(null);
     setFailure("");
   }
@@ -191,19 +212,20 @@ function Editor({
     const problem = tooManyFiles(files, selected);
     setFailure(problem ?? "");
     if (problem) return;
+    const head = sinceMessageId || reviewedHead();
+    onDraftStart?.();
     setUploading(selected.map(({ name }) => name));
     try {
       for (const file of selected) {
         const bytesBase64 = await base64(file);
-        if (!mounted.current) return;
         const { attachment } = await composer.uploadAttachment({
           name: file.name,
           mime: file.type || "application/octet-stream",
           bytesBase64,
         });
-        setFiles((prev) =>
-          prev.some((f) => f.id === attachment.id) ? prev : [...prev, attachment],
-        );
+        const current = readDraft(key).files;
+        if (!current.some(f => f.id === attachment.id))
+          saveDraft(key, { files: [...current, attachment] }, head);
         setUploading((names) => names.slice(1));
       }
     } catch (e) {
@@ -216,6 +238,7 @@ function Editor({
     if (!ready) return;
     const request: PrepareInput = {
       text,
+      sinceMessageId: sinceMessageId || "no-message-reviewed",
       kind: voice ? "voice" : "text",
       profileId: profile || undefined,
       replyToId: replyTo?.id,
@@ -259,11 +282,37 @@ function Editor({
   }
   return (
     <div
+      onDragOver={event => {
+        if (event.dataTransfer.types.includes("Files")) {
+          event.preventDefault();
+          event.dataTransfer.dropEffect = disabled || voice || !c?.attachments ? "none" : "copy";
+        }
+      }}
+      onDrop={event => {
+        if (!event.dataTransfer.files.length) return;
+        event.preventDefault();
+        void upload(Array.from(event.dataTransfer.files));
+      }}
+      onPaste={event => {
+        if (!event.clipboardData.files.length) return;
+        event.preventDefault();
+        void upload(Array.from(event.clipboardData.files));
+      }}
       className={cn(
         "flex max-h-[60dvh] min-w-0 shrink-0 flex-col gap-2 overflow-y-auto border-t border-border bg-card p-3 [&>*]:shrink-0",
         className,
       )}
     >
+      {newer.length > 0 && (
+        <Alert variant="warning">
+          <AlertDescription>
+            <p className="line-clamp-2 [overflow-wrap:anywhere]">
+              New since you started drafting · {newer.at(-1)?.sender} · {newer.at(-1)?.deleted
+                ? "Message deleted" : newer.at(-1)?.text || "Attachment"}
+            </p>
+          </AlertDescription>
+        </Alert>
+      )}
       {(invalid || failure) && (
         <Alert variant={invalid ? "warning" : "destructive"}>
           <AlertDescription className="[overflow-wrap:anywhere]">
@@ -308,20 +357,20 @@ function Editor({
                 placeholder="Subject"
                 value={subject}
                 disabled={disabled}
-                onChange={(e) => setSubject(e.target.value)}
+                onChange={(e) => change({ subject: e.target.value })}
               />
               <Input
                 aria-label="CC"
                 placeholder="CC, separated by commas"
                 value={cc}
                 disabled={disabled}
-                onChange={(e) => setCc(e.target.value)}
+                onChange={(e) => change({ cc: e.target.value })}
               />
               <Choice
                 label="Reply mode"
                 disabled={disabled}
                 value={all ? "reply_all" : "reply"}
-                change={(v) => setAll(v === "reply_all")}
+                change={(v) => change({ all: v === "reply_all" })}
                 items={[
                   { value: "reply", label: "Reply" },
                   ...(c?.replyAll || all
@@ -338,7 +387,7 @@ function Editor({
         files={files}
         uploading={uploading}
         disabled={busy}
-        onRemove={(id) => setFiles(files.filter((file) => file.id !== id))}
+        onRemove={(id) => change({ files: files.filter(file => file.id !== id) })}
       />
       {voice && (
         <div className="flex min-w-0 flex-wrap items-center gap-3 rounded-lg bg-muted p-2 text-sm">
@@ -364,16 +413,23 @@ function Editor({
         </div>
       )}
       <Textarea
+        data-composer
         ref={textarea}
         aria-label="Message"
         value={text}
         placeholder={
-          notice ? "Sending unavailable" : voice ? "Write your voice memo…" : "Write a message…"
+          notice ? "Sending unavailable" : voice ? "Type text to generate speech…" : "Write a message…"
         }
         disabled={disabled}
         className="max-h-44 min-h-16 resize-none field-sizing-content"
         onChange={(e) => update(e.target.value)}
         onKeyDown={(e) => {
+          if (e.key === "/" && !e.nativeEvent.isComposing && !e.metaKey && !e.ctrlKey && !e.altKey &&
+              isSnippetShortcut(text, e.currentTarget.selectionStart)) {
+            e.preventDefault();
+            setSnippetsOpen(true);
+            return;
+          }
           if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
             e.preventDefault();
             void review();
@@ -381,6 +437,7 @@ function Editor({
         }}
       />
       <div className="flex min-w-0 flex-wrap items-center gap-1">
+        <SnippetsPopover open={snippetsOpen} onOpenChange={setSnippetsOpen} scope={draftScope} onInsert={insert} disabled={disabled} />
         <EmojiPickerPopover
           onSelect={insert}
           trigger={
@@ -493,15 +550,16 @@ function Editor({
         )}
         {(canVoice || voice) && (
           <Button
-            size="icon"
+            size="sm"
+            className="min-h-8"
             variant={voice ? "secondary" : "ghost"}
             disabled={disabled || !!files.length}
             aria-pressed={voice}
-            aria-label="Voice memo"
-            title="Voice memo"
+            aria-label="Text to speech"
+            title="Generate a voice note from the written message"
             onClick={() => setVoice(!voice)}
           >
-            <Mic />
+            <AudioLines /> Text to speech
           </Button>
         )}
         <Button className="ml-auto" disabled={!ready} onClick={review}>
@@ -515,6 +573,9 @@ function Editor({
                 ...prepared,
                 ...locked,
                 targetTitle: thread.title,
+                targetId: thread.externalId,
+                participants: thread.participantHandles,
+                newerMessages: newer,
                 attachmentNames: files.map((f) => f.name || "File"),
               }
             : null
@@ -524,13 +585,13 @@ function Editor({
         attachmentUrl={attachmentUrl}
         error={gateError ? new Error(gateError) : composer.error}
         onCancel={() => {
+          if (stale || composer.error) onRefreshMessages?.();
           composer.discard();
           setLocked(null);
         }}
         onConfirmSend={async (options) => {
           if (!prepared || !locked || gateError) throw new Error(gateError || "Missing draft");
           const { outbox } = await composer.send(options);
-          if (!mounted.current) return;
           if (
             outbox.state !== "sent" &&
             outbox.state !== "queued" &&
@@ -542,13 +603,11 @@ function Editor({
                 : outbox.error || "Message was not sent",
             );
           }
+          clearSentDraft(key, draft);
+          if (!mounted.current) return;
           composer.reset();
           setLocked(null);
-          update("");
-          setSubject("");
-          setCc("");
-          setAll(false);
-          setFiles([]);
+          setRewrite(null);
           setVoice(false);
           setExpanded(false);
           onClearReply();

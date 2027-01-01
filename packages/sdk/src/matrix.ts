@@ -8,9 +8,12 @@ import type {
   OutgoingFiles,
 } from "@comms-hub/contracts";
 import { MSGSCHEMA_VERSION, stripReplyFallback } from "@comms-hub/contracts";
-import { createHealthSnapshot } from "./helpers.ts";
+import { createHealthSnapshot, type InMemoryCursorStore } from "./helpers.ts";
+
+type CursorStore = Pick<InMemoryCursorStore, "get" | "set">;
 
 export interface MatrixOptions {
+  readonly cursorStore?: CursorStore;
   homeserverUrl: string;
   homeserverAddress?: string;
   accessToken: string;
@@ -105,7 +108,7 @@ export interface MatrixEvent {
 
 interface RoomDelta {
   state?: { events?: MatrixEvent[] };
-  timeline?: { events?: MatrixEvent[]; limited?: boolean };
+  timeline?: { events?: MatrixEvent[]; limited?: boolean; prev_batch?: string };
   unread_notifications?: { notification_count?: number };
 }
 
@@ -130,6 +133,19 @@ interface Portal {
   /** The one of them that is our own contact, if the room shows which. */
   ownContact?: string;
   unread: number;
+}
+
+interface MatrixCursor {
+  next_batch: string;
+  user: string;
+  server: string;
+  protocol: string;
+  management: string;
+  bot?: string;
+  managementJoined: boolean;
+  botPresent: boolean;
+  portals: [string, Omit<Portal, "members"> & { members: [string, string][] }][];
+  lastEvents: [string, string][];
 }
 
 type Bytes = Uint8Array<ArrayBuffer>;
@@ -240,6 +256,10 @@ export class MatrixAdapter implements ChannelAdapter {
   private ownContacts: ReadonlySet<string> = new Set();
   private readonly rooms = new Map<string, Portal>();
   private nextBatch?: string;
+  private matrixUser?: string;
+  private lastEvents = new Map<string, string>();
+  private syncing = false;
+  syncCursor?: string;
   private lastSyncAt: number | null = null;
   private error: string | null = null;
   private managementJoined = false;
@@ -501,8 +521,8 @@ export class MatrixAdapter implements ChannelAdapter {
     };
   }
 
-  async *syncSince(_cursor: string | null): AsyncIterable<InboundEvent> {
-    yield* this.trackedSync(this.options.syncTimeoutMs ?? 0);
+  async *syncSince(cursor: string | null): AsyncIterable<InboundEvent> {
+    yield* this.trackedSync(this.options.syncTimeoutMs ?? 0, undefined, cursor);
   }
 
   /** Waits up to `timeoutMs` for new events. Call it in a loop for realtime delivery; aborting `signal` ends it quietly. */
@@ -511,7 +531,7 @@ export class MatrixAdapter implements ChannelAdapter {
   }
 
   /** Starts a background `/sync` long-poll loop when `realtime: true` is configured. Returns a stop function. */
-  startRealtime(onEvents: (events: InboundEvent[]) => Promise<void>): () => void {
+  startRealtime(onEvents: (events: InboundEvent[]) => Promise<void>, store?: CursorStore): () => void {
     if (!this.options.realtime) return () => {};
     const controller = new AbortController();
     const timeoutMs = Math.max(1_000, this.options.syncTimeoutMs ?? 25_000);
@@ -520,14 +540,14 @@ export class MatrixAdapter implements ChannelAdapter {
       while (!controller.signal.aborted) {
         try {
           const batch: InboundEvent[] = [];
-          for await (const ev of this.syncLongPoll(timeoutMs, controller.signal)) {
+          const acknowledge = async () => {
+            if (batch.length) await onEvents(batch);
+          };
+          for await (const ev of this.trackedSync(timeoutMs, controller.signal, null, store, acknowledge)) {
             if (controller.signal.aborted) return;
             batch.push(ev);
           }
           failures = 0;
-          if (batch.length > 0 && !controller.signal.aborted) {
-            await onEvents(batch);
-          }
         } catch {
           if (controller.signal.aborted) return;
           failures += 1;
@@ -549,15 +569,99 @@ export class MatrixAdapter implements ChannelAdapter {
     };
   }
 
-  private async *trackedSync(timeoutMs: number, signal?: AbortSignal): AsyncIterable<InboundEvent> {
+  private restoreRooms(saved?: MatrixCursor): void {
+    this.rooms.clear();
+    for (const [id, room] of saved?.portals ?? []) this.rooms.set(id, { ...room, members: new Map(room.members) });
+    this.refreshOwnContacts();
+    this.managementJoined = saved?.managementJoined ?? false;
+    this.botPresent = saved?.botPresent ?? false;
+  }
+
+  private async restore(cursor?: string | null): Promise<void> {
+    const me = await this.request<{ user_id: string }>("/account/whoami");
+    if (!me.user_id || (this.options.user && me.user_id !== this.options.user)) {
+      throw new Error("Matrix account mismatch");
+    }
+    this.self.add(me.user_id);
+    if (cursor?.startsWith("{")) {
+      const saved = JSON.parse(cursor) as MatrixCursor;
+      if (saved.next_batch && saved.server === this.options.homeserverUrl && saved.user === me.user_id &&
+          saved.protocol === this.protocolId && saved.management === this.options.managementRoom && saved.bot === this.options.bot) {
+        this.restoreRooms(saved);
+        this.lastEvents = new Map(saved.lastEvents);
+        this.nextBatch = saved.next_batch;
+        this.syncCursor = cursor;
+      }
+    }
+    this.matrixUser = me.user_id;
+  }
+
+  private async *trackedSync(
+    timeoutMs: number, signal?: AbortSignal, cursor?: string | null, store = this.options.cursorStore,
+    acknowledge?: () => Promise<void>,
+  ): AsyncIterable<InboundEvent> {
+    if (this.syncing) {
+      if (acknowledge) await new Promise(resolve => setTimeout(resolve, 100));
+      return;
+    }
+    this.syncing = true;
+    let committed = false;
     try {
-      yield* this.sync(timeoutMs, signal);
+      if (!this.matrixUser) await this.restore(cursor ?? store?.get(this.manifest.id));
+      const { token, lastEvents } = yield* this.sync(timeoutMs, signal);
+      signal?.throwIfAborted();
+      await acknowledge?.();
+      signal?.throwIfAborted();
+      const checkpoint: MatrixCursor = {
+        user: this.matrixUser!, server: this.options.homeserverUrl, protocol: this.protocolId,
+        management: this.options.managementRoom, bot: this.options.bot,
+        managementJoined: this.managementJoined, botPresent: this.botPresent,
+        portals: [...this.rooms].map(([id, room]) => [id, { ...room, members: [...room.members] }]),
+        next_batch: token, lastEvents: [...lastEvents],
+      };
+      const serialized = JSON.stringify(checkpoint);
+      store?.set(this.manifest.id, serialized);
+      this.syncCursor = serialized;
+      this.nextBatch = token;
+      this.lastEvents = lastEvents;
+      committed = true;
     } catch (error) {
       if (signal?.aborted) return;
       this.error = "Matrix sync failed";
-      if (!this.nextBatch) this.rooms.clear();
       throw error;
+    } finally {
+      this.syncing = false;
+      if (!committed) this.restoreRooms(this.syncCursor ? JSON.parse(this.syncCursor) as MatrixCursor : undefined);
     }
+  }
+
+  private async recoverGap(id: string, delta: RoomDelta, signal?: AbortSignal): Promise<MatrixEvent[]> {
+    const timeline = delta.timeline!;
+    const anchor = this.lastEvents.get(id);
+    const current = timeline.events ?? [];
+    const overlap = anchor ? current.findIndex(e => e.event_id === anchor) : -1;
+    if (overlap >= 0) return current.slice(overlap + 1);
+    const seen = new Set(current.map(e => e.event_id));
+    const older: MatrixEvent[] = [];
+    let from = timeline.prev_batch;
+    for (let page = 0; page < 10; page++) {
+      const params = new URLSearchParams({ dir: "b", limit: "100" });
+      if (from) params.set("from", from);
+      if (!anchor && this.nextBatch) params.set("to", this.nextBatch);
+      const { chunk, end } = await this.request<{ chunk: MatrixEvent[]; end?: string }>(
+        roomPath(id) + "/messages?" + params, undefined, { timeoutMs: REQUEST_TIMEOUT_MS, signal },
+      );
+      for (const e of chunk) {
+        if (anchor && e.event_id === anchor) return older.reverse().concat(current);
+        if (!e.event_id || seen.has(e.event_id)) continue;
+        seen.add(e.event_id);
+        older.push(e);
+      }
+      if (!this.nextBatch || (!anchor && (!end || end === this.nextBatch))) return older.reverse().concat(current);
+      if (!end || end === from) break;
+      from = end;
+    }
+    throw new Error("Matrix timeline gap could not be recovered for " + id);
   }
 
   private async messagesWithRetry(
@@ -645,14 +749,8 @@ export class MatrixAdapter implements ChannelAdapter {
     }
   }
 
-  private async *sync(timeoutMs = 0, signal?: AbortSignal): AsyncIterable<InboundEvent> {
-    if (!this.nextBatch) {
-      const me = await this.request<{ user_id: string }>("/account/whoami");
-      if (!me.user_id || (this.options.user && me.user_id !== this.options.user)) {
-        throw new Error("Matrix account mismatch");
-      }
-      this.self.add(me.user_id);
-    }
+  private async *sync(timeoutMs = 0, signal?: AbortSignal): AsyncGenerator<InboundEvent, { token: string; lastEvents: Map<string, string> }> {
+    if (!this.matrixUser) await this.restore();
     const wait = this.nextBatch ? Math.max(0, Math.floor(timeoutMs)) : 0;
     const params = new URLSearchParams({
       timeout: String(wait), set_presence: "offline",
@@ -668,7 +766,9 @@ export class MatrixAdapter implements ChannelAdapter {
     });
     if (!data.next_batch) throw new Error("Missing Matrix sync checkpoint");
     const management = this.options.managementRoom;
+    const lastEvents = new Map(this.lastEvents);
     for (const id of Object.keys(data.rooms?.leave ?? {})) {
+      lastEvents.delete(id);
       this.rooms.delete(id);
       if (id === management) this.managementJoined = this.botPresent = false;
     }
@@ -691,11 +791,13 @@ export class MatrixAdapter implements ChannelAdapter {
     this.refreshOwnContacts();
     for (const { id, delta, fresh, room } of updated) {
       if (!room) continue;
-      const events = delta.timeline?.events ?? [];
+      const events = delta.timeline?.limited ? await this.recoverGap(id, delta, signal) : delta.timeline?.events ?? [];
+      const latest = events.findLast(e => e.event_id);
+      if (latest) lastEvents.set(id, latest.event_id);
       for (const event of events) {
         if (event.sender === this.options.bot) this.observe(event);
       }
-      if ((fresh || delta.timeline?.limited) && !events.some(e => isMessage(e) && e.sender !== this.options.bot)) {
+      if (fresh && !delta.timeline?.limited && !events.some(e => isMessage(e) && e.sender !== this.options.bot)) {
         missing.push({ id, room, events });
       } else {
         yield* this.events(id, room, events);
@@ -706,12 +808,16 @@ export class MatrixAdapter implements ChannelAdapter {
         const page = await this.messages(entry.id, 50);
         return { ...entry, events: page.chunk.reverse() };
       }));
-      for (const entry of pages) yield* this.events(entry.id, entry.room, entry.events);
+      for (const entry of pages) {
+        const latest = entry.events.findLast(e => e.event_id);
+        if (latest) lastEvents.set(entry.id, latest.event_id);
+        yield* this.events(entry.id, entry.room, entry.events);
+      }
     }
-    this.nextBatch = data.next_batch;
     this.lastSyncAt = this.now();
     this.error = !this.rooms.size ? "No joined portals. Check bridge login" :
       management && !this.managementJoined ? "Matrix management room unavailable" : null;
+    return { token: data.next_batch, lastEvents };
   }
 
   private mapReaction(e: MatrixEvent, room: Portal): CommsReaction | null {

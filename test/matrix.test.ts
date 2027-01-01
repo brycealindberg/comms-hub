@@ -507,3 +507,110 @@ test("Matrix WhatsApp sends nothing unless one finished answer names the contact
   assert.equal((await locked.send(firstMessage())).outcome, "failed_before_send");
   assert.equal(writes.length, 0);
 });
+
+test("Matrix resumes portal state and fills limited timelines in order before acknowledging a batch", async () => {
+  const { opts } = fixture("whatsapp");
+  const anchor = "$The actual latest message";
+  const msg = (event_id: string) => ({
+    event_id, origin_server_ts: initial, sender: "@ada:example", type: "m.room.message", content: { body: event_id },
+  });
+  const first = new WhatsAppMatrixAdapter(opts);
+  await collect(first.syncSince(null));
+  const saved = first.syncCursor;
+  assert.ok(saved);
+  let broken = true;
+  const pages: string[] = [];
+  const adapter = new WhatsAppMatrixAdapter({ ...opts, fetchImpl: async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith("/sync")) {
+      assert.equal(url.searchParams.get("since"), "first");
+      return Response.json({ next_batch: "second", rooms: { join: { [portal]: {
+        timeline: { limited: true, prev_batch: "edge", events: [msg("$new")] },
+      } } } });
+    }
+    if (decodeURIComponent(url.pathname).endsWith(portal + "/messages")) {
+      const from = url.searchParams.get("from")!;
+      pages.push(from);
+      if (from === "edge") return Response.json({ chunk: [msg("$new"), msg("$b")], end: "older" });
+      if (broken) return Response.json({ chunk: [], end: "older" });
+      return Response.json({ chunk: [msg("$b"), msg("$a"), msg(anchor), msg("$old")] });
+    }
+    return opts.fetchImpl(input, init);
+  } });
+  await assert.rejects(collect(adapter.syncSince(saved)), /gap/i);
+  assert.equal(adapter.syncCursor, saved);
+  broken = false;
+  const iter = adapter.syncSince(saved)[Symbol.asyncIterator]();
+  await iter.next();
+  await iter.return?.();
+  assert.equal(adapter.syncCursor, saved);
+  const events = await collect(adapter.syncSince(saved));
+  assert.deepEqual(events.flatMap(e => e.kind === "message.upserted" ? [[e.thread.title, e.message.text]] : []),
+    [["Ada", "$a"], ["Ada", "$b"], ["Ada", "$new"]]);
+  assert.deepEqual(pages, ["edge", "older", "edge", "older", "edge", "older"]);
+  assert.notEqual(adapter.syncCursor, saved);
+});
+
+test("Matrix persists empty batches and bounds recovery when the checkpoint is unreachable", async () => {
+  const { opts } = fixture("whatsapp");
+  let pages = 0;
+  let gap = false;
+  const adapter = new WhatsAppMatrixAdapter({ ...opts, fetchImpl: async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith("/sync") && url.searchParams.has("since")) {
+      if (!gap) return Response.json({ next_batch: "empty" });
+      assert.equal(url.searchParams.get("since"), "empty");
+      return Response.json({ next_batch: "unsafe", rooms: { join: { [portal]: {
+        timeline: { limited: true, prev_batch: "edge", events: [] },
+      } } } });
+    }
+    if (gap && url.pathname.endsWith("/messages")) return Response.json({ chunk: [], end: String(++pages) });
+    return opts.fetchImpl(input, init);
+  } });
+  await collect(adapter.syncSince(null));
+  const first = adapter.syncCursor;
+  assert.deepEqual(await collect(adapter.syncSince(null)), []);
+  const empty = adapter.syncCursor;
+  assert.notEqual(empty, first);
+  gap = true;
+  await assert.rejects(collect(adapter.syncSince(null)), /gap/i);
+  assert.ok(pages > 0 && pages <= 20);
+  assert.equal(adapter.syncCursor, empty);
+});
+
+test("Matrix realtime resumes from the cursor store and leaves rejected batches unacknowledged", async () => {
+  const { opts } = fixture("whatsapp");
+  const saved = new Map<string, string>();
+  const cursorStore = {
+    get: (key: string) => saved.get(key) ?? null,
+    set: (key: string, value: string) => { saved.set(key, value); },
+  };
+  await collect(new WhatsAppMatrixAdapter({ ...opts, cursorStore }).syncSince(null));
+  const before = saved.get("whatsapp");
+  assert.ok(before);
+  const realtime = new WhatsAppMatrixAdapter({ ...opts, cursorStore, realtime: true });
+  let resolve!: (count: number) => void;
+  const result = new Promise<number>(done => { resolve = done; });
+  const stop = realtime.startRealtime(async batch => {
+    stop();
+    resolve(batch.length);
+    throw new Error("ingest failed");
+  });
+  assert.equal(await result, 2);
+  assert.equal(saved.get("whatsapp"), before);
+  const restarted = new WhatsAppMatrixAdapter({ ...opts, cursorStore });
+  const retry = await collect(restarted.syncSince(null));
+  assert.equal(retry.length, 2);
+  assert.notEqual(saved.get("whatsapp"), before);
+});
+
+test("abandoning a fresh Matrix batch retries the initial room history on the same adapter", async () => {
+  const { opts } = fixture("whatsapp");
+  const adapter = new WhatsAppMatrixAdapter(opts);
+  const stream = adapter.syncSince(null)[Symbol.asyncIterator]();
+  assert.equal((await stream.next()).value.kind, "message.upserted");
+  await stream.return?.();
+  assert.equal(adapter.syncCursor, undefined);
+  const retry = await collect(adapter.syncSince(null));
+  assert.deepEqual(retry.map(e => e.kind), ["message.upserted", "message.delivered"]);
+});

@@ -9,6 +9,7 @@ import {
   RadioTowerIcon,
   RefreshCwIcon,
   SearchIcon,
+  SquarePenIcon,
   SunIcon,
   UsersIcon,
   ZapIcon,
@@ -29,6 +30,7 @@ export type NavView = "needs-you" | "drafts" | "people" | "all" | "clients" | "n
 export type SidebarConnectionState =
   | "connecting"
   | "open"
+  | "catching_up"
   | "reconnecting"
   | "closed"
   | "connected"
@@ -54,6 +56,7 @@ export interface CommsSidebarProps {
   theme: "light" | "dark";
   onToggleTheme: () => void;
   onOpenSearch: () => void;
+  onNewChat?: () => void;
   onSyncNow?: () => Promise<void> | void;
   syncing?: boolean;
   demoMode?: boolean;
@@ -73,6 +76,11 @@ const CONNECTION_PILL: Record<
     label: "Live",
     className: "bg-status-success text-status-success-foreground",
     dot: "bg-status-success-foreground",
+  },
+  catching_up: {
+    label: "Syncing",
+    className: "bg-muted text-muted-foreground",
+    dot: "bg-muted-foreground animate-pulse",
   },
   reconnecting: {
     label: "Reconnecting",
@@ -154,6 +162,7 @@ export function CommsSidebar({
   theme,
   onToggleTheme,
   onOpenSearch,
+  onNewChat,
   onSyncNow,
   syncing = false,
   demoMode = false,
@@ -220,6 +229,7 @@ export function CommsSidebar({
           )}
         </div>
 
+        {onNewChat && <Button size="lg" onClick={onNewChat}><SquarePenIcon />New chat</Button>}
         <Button
           variant="outline"
           onClick={onOpenSearch}

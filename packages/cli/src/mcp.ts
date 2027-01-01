@@ -1,7 +1,9 @@
 import { readFile } from "node:fs/promises";
 import { basename } from "node:path";
 import {
+  CLAIM_ASSIGNEE_TYPES, DEFAULT_CLAIM_TTL_MS, MAX_CLAIM_TTL_MS,
   DECISION_ACTIONS,
+  normalizeDecisionAction,
   THREAD_ACTIONS,
   WEBHOOK_EVENT_TYPES,
   WEBHOOK_FILTER_SCHEMA,
@@ -101,6 +103,7 @@ const BASE_TOOLS: readonly McpToolDefinition[] = [
       properties: {
         channel: { type: "string", description: "Filter by channel id (e.g. whatsapp, slack, gmail, imessage, upwork)." },
         clientId: { type: "string", description: "Filter by routed client id." },
+        decisionAction: { type: "string", enum: DECISION_ACTIONS },
         needsReply: { type: "boolean", description: "Only return threads currently needing a reply." },
         unreadOnly: { type: "boolean", description: "Only return threads with unread messages." },
         includeSnoozed: { type: "boolean", description: "Include snoozed threads." },
@@ -171,7 +174,7 @@ const BASE_TOOLS: readonly McpToolDefinition[] = [
         voicePreset: { type: "string" },
         expressive: { type: "boolean" },
         profileId: { type: "string" },
-        replyMode: { type: "string", enum: ["reply", "reply_all", "forward_draft"] },
+        replyMode: { type: "string", enum: ["reply", "reply_all", "forward_draft", "private_note"] },
         excludeRecipients: { type: "array", items: { type: "string" } },
         voiceClone: { type: "boolean", description: "Request voice-clone audio preview/send when supported." },
         source: { type: "string", description: "Origin tag recorded on the prepared draft." },
@@ -258,7 +261,7 @@ const EXTENSION_TOOLS: readonly McpToolDefinition[] = [
     inputSchema: {
       type: "object", required: ["threadId", "action"], additionalProperties: false,
       properties: {
-        threadId: { type: "string" }, action: { type: "string", enum: THREAD_ACTIONS },
+        threadId: { type: "string" }, action: { type: "string", enum: THREAD_ACTIONS }, status: { type: "string" },
         label: { type: "string" }, text: { type: "string" }, subject: { type: "string" },
         to: { type: "array", items: { type: "string" } }, replyToId: { type: "string" },
       },
@@ -282,7 +285,58 @@ const WEBHOOK_CREATE_PROPERTIES = {
   enabled: { type: "boolean" }, description: { type: "string" },
 };
 
+const TRIAGE_ACTIONS = ["snooze", "mute_sender", "mark_handled"] as const;
+
 const PARITY_TOOLS: readonly McpToolDefinition[] = [
+  {
+    name: "comms_claim_thread",
+    description: "Claim a thread or renew your lease. Only a human taking over may set force.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["threadId", "assignee", "assigneeType"],
+      properties: {
+        threadId: { type: "string", minLength: 1 }, assignee: { type: "string", minLength: 1 },
+        assigneeType: { type: "string", enum: CLAIM_ASSIGNEE_TYPES },
+        ttlMs: { type: "integer", minimum: 1, maximum: MAX_CLAIM_TTL_MS, default: DEFAULT_CLAIM_TTL_MS },
+        note: { type: "string" }, issueRef: { type: "string" }, force: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "comms_release_claim",
+    description: "Release a thread claim. Provide its assignee or explicitly force release.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["threadId"],
+      properties: { threadId: { type: "string", minLength: 1 }, assignee: { type: "string" }, force: { type: "boolean" } },
+    },
+  },
+  {
+    name: "comms_list_claims",
+    description: "List current thread claims. Set activeOnly to false to include expired claims.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: { activeOnly: { type: "boolean", default: true }, assignee: { type: "string" }, threadId: { type: "string" } },
+    },
+  },
+  {
+    name: "comms_batch_triage",
+    description: "Sign and apply up to 50 triage actions. Use the receipt messageId as receiptId and a stable cardId. " +
+      "mute_sender mutes the latest inbound sender. Check each result for errors. Never sends messages.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["cardId", "items"],
+      properties: {
+        cardId: { type: "string", minLength: 1 },
+        items: { type: "array", minItems: 1, maxItems: 50, items: {
+          type: "object", additionalProperties: false, required: ["action", "receiptId", "threadId"],
+          properties: {
+            action: { type: "string", enum: TRIAGE_ACTIONS },
+            receiptId: { type: "string", minLength: 1 }, threadId: { type: "string", minLength: 1 },
+            idempotencyKey: { type: "string", pattern: "^[A-Za-z0-9._:-]{1,200}$" },
+            snoozeUntil: { type: "integer", description: "Required for snooze, in epoch milliseconds." },
+          },
+        } },
+      },
+    },
+  },
   {
     name: "comms_digest",
     description:
@@ -429,6 +483,8 @@ export type McpHubBackend = Pick<CommsHubClient,
   | "health" | "listThreads" | "getThreadMessages" | "search" | "listProfiles" | "rewriteMessage"
   | "performThreadAction" | "prepareMessage" | "sendMessage" | "markRead" | "digest" | "syncNow"
   | "reactMessage" | "editMessage" | "deleteMessage" | "submitDecisionFeedback" | "recomputeDecisions"
+  | "signActions" | "executeActionBatch"
+  | "claimThread" | "releaseThreadClaim" | "listClaims"
   | "listReceipts" | "listWebhookDeliveries"
   | "uploadAttachment" | "downloadAttachment"
   | "getDecisionStats" | "listWebhooks" | "createWebhook" | "deleteWebhook" | "testWebhook" | "getOpenApi">;
@@ -550,6 +606,42 @@ function requireKnownKeys(args: Record<string, unknown>, allowed: readonly strin
   for (const key of Object.keys(args)) {
     if (!allowed.includes(key)) throw new ToolArgError(`Unexpected argument "${key}"`);
   }
+}
+
+async function batchTriage(client: McpHubBackend, args: Record<string, unknown>, signal?: AbortSignal) {
+  requireKnownKeys(args, ["cardId", "items"]);
+  const cardId = asNonEmptyString(args.cardId, "cardId");
+  if (!Array.isArray(args.items) || !args.items.length || args.items.length > 50) {
+    throw new ToolArgError("Provide 1 to 50 triage items");
+  }
+  const items = args.items.map(item => {
+    if (!isRecord(item)) throw new ToolArgError("Expected a triage item");
+    requireKnownKeys(item, ["action", "receiptId", "threadId", "snoozeUntil", "idempotencyKey"]);
+    const action = TRIAGE_ACTIONS.find(a => a === item.action);
+    if (!action) throw new ToolArgError(`Expected one of ${TRIAGE_ACTIONS.join(", ")}`);
+    const snoozeUntil = asOptionalPositiveInt(item.snoozeUntil, "snoozeUntil");
+    if ((action === "snooze") !== (snoozeUntil !== undefined)) {
+      throw new ToolArgError("snoozeUntil is required only for snooze");
+    }
+    const idempotencyKey = asOptionalString(item.idempotencyKey, "idempotencyKey");
+    if (idempotencyKey !== undefined && !/^[A-Za-z0-9._:-]{1,200}$/.test(idempotencyKey)) {
+      throw new ToolArgError("Invalid idempotencyKey");
+    }
+    const threadId = asNonEmptyString(item.threadId, "threadId");
+    const receiptId = asNonEmptyString(item.receiptId, "receiptId");
+    return { target: { action, threadId, receiptId }, snoozeUntil, idempotencyKey };
+  });
+  const signed = await client.signActions({ cardId, items: items.map(item => item.target) }, signal);
+  return client.executeActionBatch({
+    items: items.map(({ target, snoozeUntil, idempotencyKey }, index) => {
+      const signedItem = signed.descriptors[index];
+      if (!signedItem?.descriptor || signedItem.action !== target.action || signedItem.threadId !== target.threadId ||
+          signedItem.receiptId !== target.receiptId || signedItem.cardId !== cardId) {
+        throw new ToolArgError("Hub returned a mismatched triage descriptor");
+      }
+      return { action: target.action, descriptor: signedItem.descriptor, cardId, snoozeUntil, idempotencyKey };
+    }),
+  }, signal);
 }
 
 function pageLimit(value: unknown): number | undefined {
@@ -894,8 +986,29 @@ class HubToolSet implements McpToolSet {
           return toolOk(health);
         }
 
+        case "comms_claim_thread": {
+          const assigneeType = CLAIM_ASSIGNEE_TYPES.find(type => type === args.assigneeType);
+          if (!assigneeType) throw new ToolArgError("Invalid assigneeType");
+          return toolOk(await this.client.claimThread(asNonEmptyString(args.threadId, "threadId"), {
+            assignee: asNonEmptyString(args.assignee, "assignee"), assigneeType,
+            ttlMs: asOptionalPositiveInt(args.ttlMs, "ttlMs"), note: asOptionalString(args.note, "note"),
+            issueRef: asOptionalString(args.issueRef, "issueRef"), force: asOptionalBoolean(args.force, "force"),
+          }, signal));
+        }
+        case "comms_release_claim":
+          return toolOk(await this.client.releaseThreadClaim(asNonEmptyString(args.threadId, "threadId"), {
+            assignee: asOptionalString(args.assignee, "assignee"), force: asOptionalBoolean(args.force, "force"),
+          }, signal));
+        case "comms_list_claims":
+          return toolOk(await this.client.listClaims({
+            activeOnly: asOptionalBoolean(args.activeOnly, "activeOnly"), assignee: asOptionalString(args.assignee, "assignee"),
+            threadId: asOptionalString(args.threadId, "threadId"),
+          }, signal));
         case "comms_list_threads": {
+          const decisionAction = normalizeDecisionAction(args.decisionAction);
+          if (args.decisionAction !== undefined && !decisionAction) throw new ToolArgError("Invalid decisionAction");
           const query: ListThreadsQuery = {
+            decisionAction,
             channel: asOptionalString(args.channel, "channel"),
             clientId: asOptionalString(args.clientId, "clientId"),
             needsReply: asOptionalBoolean(args.needsReply, "needsReply"),
@@ -942,7 +1055,7 @@ class HubToolSet implements McpToolSet {
           const action = THREAD_ACTIONS.find(a => a === args.action);
           if (!action) throw new ToolArgError("Unknown thread action");
           return toolOk(await this.client.performThreadAction(asNonEmptyString(args.threadId, "threadId"), {
-            action, label: asOptionalString(args.label, "label"), subject: asOptionalString(args.subject, "subject"),
+            action, status: asOptionalString(args.status, "status"), label: asOptionalString(args.label, "label"), subject: asOptionalString(args.subject, "subject"),
             text: asOptionalString(args.text, "text"), replyToId: asOptionalString(args.replyToId, "replyToId"),
             to: asOptionalStringArray(args.to, "to")?.slice(),
           }, signal));
@@ -1003,6 +1116,8 @@ class HubToolSet implements McpToolSet {
           return toolOk(res);
         }
 
+        case "comms_batch_triage":
+          return toolOk(await batchTriage(this.client, args, signal));
         case "comms_digest":
           if (args.mode === "receipts") {
             requireKnownKeys(args, ["mode", "after", "channel", "limit"]);
@@ -1042,7 +1157,7 @@ class HubToolSet implements McpToolSet {
         case "comms_delete_message":
           return toolOk(await this.client.deleteMessage(asNonEmptyString(args.messageId, "messageId"), signal));
         case "comms_decision_feedback": {
-          const actualAction = DECISION_ACTIONS.find((a) => a === args.actualAction);
+          const actualAction = normalizeDecisionAction(args.actualAction);
           if (!actualAction) {
             throw new ToolArgError(`"actualAction" must be one of: ${DECISION_ACTIONS.join(", ")}`);
           }

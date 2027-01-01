@@ -1,0 +1,14 @@
+{
+  "name": "Comms Hub",
+  "short_name": "Comms Hub",
+  "description": "One inbox for your connected channels.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "theme_color": "#0f5e59",
+  "background_color": "#faf9f7",
+  "icons": [
+    { "src": "inbox-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "inbox-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

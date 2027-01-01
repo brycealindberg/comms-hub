@@ -114,7 +114,7 @@ function createFakeGmailHarness(stores: readonly FakeGmailAccountStore[]) {
     const url = new URL(typeof input === "string" ? input : input.toString());
     const method = (init?.method ?? "GET").toUpperCase();
 
-    if (url.origin === "https://oauth2.fake" && url.pathname === "/token" && method === "POST") {
+    if (url.origin === "https://oauth2.test" && url.pathname === "/token" && method === "POST") {
       const form = new URLSearchParams(typeof init?.body === "string" ? init.body : "");
       const refresh = form.get("refresh_token") ?? "";
       const store = byRefreshToken.get(refresh);
@@ -296,8 +296,8 @@ function makeAdapter(
     })),
     allowSends: overrides.allowSends ?? true,
     allowGroupSends: overrides.allowGroupSends ?? true,
-    apiBaseUrl: "https://gmail.fake/gmail/v1",
-    tokenEndpoint: "https://oauth2.fake/token",
+    apiBaseUrl: "https://gmail.test/gmail/v1",
+    tokenEndpoint: "https://oauth2.test/token",
     fetchImpl: harness.fetchImpl,
   });
   return { adapter, harness };
@@ -313,12 +313,12 @@ function addGroupMessage(store: FakeGmailAccountStore, threadId: string): void {
     payload: {
       mimeType: "text/plain",
       headers: [
-        { name: "From", value: "Alice Client <alice@client.example>" },
-        { name: "To", value: `Alex <${store.email.toUpperCase()}>, Bob <bob@client.example>` },
-        { name: "Cc", value: "carol@client.example, Dave <dave@client.example>, alice@client.example" },
+        { name: "From", value: "Alice Client <alice@client.test>" },
+        { name: "To", value: `Alex <${store.email.toUpperCase()}>, Bob <bob@client.test>` },
+        { name: "Cc", value: "carol@client.test, Dave <dave@client.test>, alice@client.test" },
         { name: "Subject", value: "Re: Launch timeline" },
-        { name: "Message-ID", value: `<${threadId}-2@client.example>` },
-        { name: "References", value: `<${threadId}-1@client.example>` },
+        { name: "Message-ID", value: `<${threadId}-2@client.test>` },
+        { name: "References", value: `<${threadId}-1@client.test>` },
       ],
       body: { data: encodeBase64Url("Looping in the team.") },
     },
@@ -355,10 +355,10 @@ function makeSampleStore(email: string, refreshToken: string, threadId: string):
     payload: {
       mimeType: "multipart/mixed",
       headers: [
-        { name: "From", value: "Alice Client <alice@client.example>" },
+        { name: "From", value: "Alice Client <alice@client.test>" },
         { name: "To", value: email },
         { name: "Subject", value: "Launch timeline" },
-        { name: "Message-ID", value: `<${threadId}-1@client.example>` },
+        { name: "Message-ID", value: `<${threadId}-1@client.test>` },
       ],
       parts: [
         {
@@ -406,7 +406,7 @@ function makeSampleStore(email: string, refreshToken: string, threadId: string):
 }
 
 runAdapterConformanceSuite("gmail", () => {
-  const store = makeSampleStore("alex@primary.dev", "rt_primary", "thr_conformance_1");
+  const store = makeSampleStore("alex@primary.test", "rt_primary", "thr_conformance_1");
   const harness = createFakeGmailHarness([store]);
   const adapter = new GmailAdapter({
     accounts: [
@@ -418,8 +418,8 @@ runAdapterConformanceSuite("gmail", () => {
       },
     ],
     allowSends: true,
-    apiBaseUrl: "https://gmail.fake/gmail/v1",
-    tokenEndpoint: "https://oauth2.fake/token",
+    apiBaseUrl: "https://gmail.test/gmail/v1",
+    tokenEndpoint: "https://oauth2.test/token",
     fetchImpl: harness.fetchImpl,
   });
 
@@ -437,8 +437,8 @@ runAdapterConformanceSuite("gmail", () => {
 });
 
 test("gmail multi-account sync yields isolated account events and supports incremental cursor", async () => {
-  const primary = makeSampleStore("alex@primary.dev", "rt_primary", "thr_p1");
-  const secondary = makeSampleStore("ops@secondary.dev", "rt_secondary", "thr_s1");
+  const primary = makeSampleStore("alex@primary.test", "rt_primary", "thr_p1");
+  const secondary = makeSampleStore("ops@secondary.test", "rt_secondary", "thr_s1");
   const harness = createFakeGmailHarness([primary, secondary]);
 
   const adapter = new GmailAdapter({
@@ -447,8 +447,8 @@ test("gmail multi-account sync yields isolated account events and supports incre
       { email: secondary.email, clientId: "cid", refreshToken: secondary.refreshToken },
     ],
     allowSends: true,
-    apiBaseUrl: "https://gmail.fake/gmail/v1",
-    tokenEndpoint: "https://oauth2.fake/token",
+    apiBaseUrl: "https://gmail.test/gmail/v1",
+    tokenEndpoint: "https://oauth2.test/token",
     fetchImpl: harness.fetchImpl,
   });
 
@@ -457,8 +457,8 @@ test("gmail multi-account sync yields isolated account events and supports incre
     initialEvents.push(ev);
   }
   assert.deepEqual(initialEvents.map((e) => [e.accountId, e.kind]), [
-    ["alex@primary.dev", "history.lost"], ["alex@primary.dev", "history.lost"], ["alex@primary.dev", "message.upserted"],
-    ["ops@secondary.dev", "history.lost"], ["ops@secondary.dev", "history.lost"], ["ops@secondary.dev", "message.upserted"],
+    ["alex@primary.test", "history.lost"], ["alex@primary.test", "history.lost"], ["alex@primary.test", "message.upserted"],
+    ["ops@secondary.test", "history.lost"], ["ops@secondary.test", "history.lost"], ["ops@secondary.test", "message.upserted"],
   ]);
 
   const cursor = initialEvents[initialEvents.length - 1]!.cursor ?? null;
@@ -473,8 +473,8 @@ test("gmail multi-account sync yields isolated account events and supports incre
     payload: {
       mimeType: "text/html",
       headers: [
-        { name: "From", value: "Bob <bob@vendor.io>" },
-        { name: "To", value: "ops@secondary.dev" },
+        { name: "From", value: "Bob <bob@vendor.test>" },
+        { name: "To", value: "ops@secondary.test" },
         { name: "Subject", value: "Re: Launch timeline" },
       ],
       body: {
@@ -500,7 +500,7 @@ test("gmail multi-account sync yields isolated account events and supports incre
   assert.ok(htmlFallbackEv && htmlFallbackEv.kind === "message.upserted");
   assert.equal(htmlFallbackEv.message.text, "HTML-only follow up & notes.");
 
-  const env = await adapter.fetchThreadHistory("thr_s1", { accountId: "ops@secondary.dev", limit: 1 });
+  const env = await adapter.fetchThreadHistory("thr_s1", { accountId: "ops@secondary.test", limit: 1 });
   assert.deepEqual(validateEnvelope(env), []);
   assert.equal(env.count, 1);
   assert.equal(env.truncated, true);
@@ -513,7 +513,7 @@ test("gmail multi-account sync yields isolated account events and supports incre
       name: "brief.pdf",
       mime: "application/pdf",
     },
-    "alex@primary.dev",
+    "alex@primary.test",
   );
   assert.equal(Buffer.from(att.bytes).toString("utf8"), "PDF-BYTES-OK");
 
@@ -529,22 +529,22 @@ test("gmail multi-account sync yields isolated account events and supports incre
       ],
     },
   });
-  const withInline = await adapter.fetchThreadHistory("thr_s1", { accountId: "ops@secondary.dev" });
+  const withInline = await adapter.fetchThreadHistory("thr_s1", { accountId: "ops@secondary.test" });
   const inline = withInline.messages.find((m) => m.externalId === "msg_inline")!.attachments[0]!;
-  const inlineFile = await adapter.downloadAttachment(inline, "ops@secondary.dev");
+  const inlineFile = await adapter.downloadAttachment(inline, "ops@secondary.test");
   assert.equal(inlineFile.mime, "image/png");
   assert.equal(Buffer.from(inlineFile.bytes).toString("utf8"), "INLINE-PNG");
 });
 
 test("gmail surfaces HTTP 401 and OAuth failures in syncSince and health (never silent empty inbox)", async () => {
-  const store = makeSampleStore("expired@primary.dev", "rt_expired", "thr_exp");
+  const store = makeSampleStore("expired@primary.test", "rt_expired", "thr_exp");
   store.forceHttpStatus = 401;
   const harness = createFakeGmailHarness([store]);
 
   const adapter = new GmailAdapter({
     accounts: [{ email: store.email, clientId: "cid", refreshToken: store.refreshToken }],
-    apiBaseUrl: "https://gmail.fake/gmail/v1",
-    tokenEndpoint: "https://oauth2.fake/token",
+    apiBaseUrl: "https://gmail.test/gmail/v1",
+    tokenEndpoint: "https://oauth2.test/token",
     fetchImpl: harness.fetchImpl,
   });
 
@@ -562,8 +562,8 @@ test("gmail surfaces HTTP 401 and OAuth failures in syncSince and health (never 
   store.forceOAuthStatus = 403;
   const adapter2 = new GmailAdapter({
     accounts: [{ email: store.email, clientId: "cid", refreshToken: store.refreshToken }],
-    apiBaseUrl: "https://gmail.fake/gmail/v1",
-    tokenEndpoint: "https://oauth2.fake/token",
+    apiBaseUrl: "https://gmail.test/gmail/v1",
+    tokenEndpoint: "https://oauth2.test/token",
     fetchImpl: harness.fetchImpl,
   });
 
@@ -579,28 +579,28 @@ test("gmail surfaces HTTP 401 and OAuth failures in syncSince and health (never 
 });
 
 test("gmail MIME encoder builds reply headers, HTML alternative, and decodes payloads cleanly", () => {
-  const html = textToGmailHtml("Check https://example.com/docs.\n\nEmail bob@example.com for details.");
+  const html = textToGmailHtml("Check https://example.test/docs.\n\nEmail bob@example.test for details.");
   assert.ok(html.startsWith('<div dir="ltr">'));
-  assert.ok(html.includes('<a href="https://example.com/docs">https://example.com/docs</a>.'));
-  assert.ok(html.includes('<a href="mailto:bob@example.com">bob@example.com</a>'));
+  assert.ok(html.includes('<a href="https://example.test/docs">https://example.test/docs</a>.'));
+  assert.ok(html.includes('<a href="mailto:bob@example.test">bob@example.test</a>'));
   assert.ok(html.includes("<div><br></div>"));
 
   const raw = buildRfc2822Message({
-    from: "alex@primary.dev",
-    to: ["alice@client.example"],
-    cc: ["pm@client.example"],
+    from: "alex@primary.test",
+    to: ["alice@client.test"],
+    cc: ["pm@client.test"],
     subject: "Re: Launch — Q4",
-    inReplyTo: "<msg-1@client.example>",
-    references: ["<msg-0@client.example>"],
+    inReplyTo: "<msg-1@client.test>",
+    references: ["<msg-0@client.test>"],
     text: "Sounds good!\nLet's ship it.",
     boundary: "test_bound",
   });
 
-  assert.ok(raw.includes("To: alice@client.example\r\n"));
-  assert.ok(raw.includes("Cc: pm@client.example\r\n"));
+  assert.ok(raw.includes("To: alice@client.test\r\n"));
+  assert.ok(raw.includes("Cc: pm@client.test\r\n"));
   assert.ok(raw.includes("Subject: =?UTF-8?B?"));
-  assert.ok(raw.includes("In-Reply-To: <msg-1@client.example>\r\n"));
-  assert.ok(raw.includes("References: <msg-0@client.example> <msg-1@client.example>\r\n"));
+  assert.ok(raw.includes("In-Reply-To: <msg-1@client.test>\r\n"));
+  assert.ok(raw.includes("References: <msg-0@client.test> <msg-1@client.test>\r\n"));
   assert.ok(raw.includes('Content-Type: multipart/alternative; boundary="test_bound_alt"'));
   assert.ok(raw.includes('Content-Type: text/plain; charset="UTF-8"'));
   assert.ok(raw.includes('Content-Type: text/html; charset="UTF-8"'));
@@ -631,14 +631,14 @@ test("gmail MIME encoder builds reply headers, HTML alternative, and decodes pay
 });
 
 test("gmail send enforces kill-switch, group-send guard, and populates reply threading headers", async () => {
-  const store = makeSampleStore("alex@primary.dev", "rt_primary", "thr_reply");
+  const store = makeSampleStore("alex@primary.test", "rt_primary", "thr_reply");
   const harness = createFakeGmailHarness([store]);
 
   const locked = new GmailAdapter({
     accounts: [{ email: store.email, clientId: "cid", refreshToken: store.refreshToken }],
     allowSends: false,
-    apiBaseUrl: "https://gmail.fake/gmail/v1",
-    tokenEndpoint: "https://oauth2.fake/token",
+    apiBaseUrl: "https://gmail.test/gmail/v1",
+    tokenEndpoint: "https://oauth2.test/token",
     fetchImpl: harness.fetchImpl,
   });
 
@@ -657,8 +657,8 @@ test("gmail send enforces kill-switch, group-send guard, and populates reply thr
     accounts: [{ email: store.email, clientId: "cid", refreshToken: store.refreshToken }],
     allowSends: true,
     allowGroupSends: false,
-    apiBaseUrl: "https://gmail.fake/gmail/v1",
-    tokenEndpoint: "https://oauth2.fake/token",
+    apiBaseUrl: "https://gmail.test/gmail/v1",
+    tokenEndpoint: "https://oauth2.test/token",
     fetchImpl: harness.fetchImpl,
   });
 
@@ -676,7 +676,7 @@ test("gmail send enforces kill-switch, group-send guard, and populates reply thr
     clientRequestId: "00000000-0000-4000-8000-000000000012",
     accountId: store.email,
     externalThreadId: "thr_reply",
-    cc: ["team@client.example"],
+    cc: ["team@client.test"],
     text: "Confirmed for Friday!",
     isGroup: false,
   });
@@ -684,14 +684,14 @@ test("gmail send enforces kill-switch, group-send guard, and populates reply thr
   assert.equal(harness.sentPayloads.length, 1);
   const captured = harness.sentPayloads[0]!;
   assert.equal(captured.threadId, "thr_reply");
-  assert.ok(captured.decodedRfc2822.includes("To: alice@client.example\r\n"));
-  assert.ok(captured.decodedRfc2822.includes("Cc: team@client.example\r\n"));
+  assert.ok(captured.decodedRfc2822.includes("To: alice@client.test\r\n"));
+  assert.ok(captured.decodedRfc2822.includes("Cc: team@client.test\r\n"));
   assert.ok(captured.decodedRfc2822.includes("Subject: Re: Launch timeline\r\n"));
-  assert.ok(captured.decodedRfc2822.includes("In-Reply-To: <thr_reply-1@client.example>\r\n"));
+  assert.ok(captured.decodedRfc2822.includes("In-Reply-To: <thr_reply-1@client.test>\r\n"));
 });
 
 test("gmail answers the named email, and sends nothing when that email is gone", async () => {
-  const store = makeSampleStore("alex@primary.dev", "rt_primary", "thr_named");
+  const store = makeSampleStore("alex@primary.test", "rt_primary", "thr_named");
   addGroupMessage(store, "thr_named");
   const { adapter, harness } = makeAdapter([store]);
   const reply = (clientRequestId: string, replyToExternalId: string) => adapter.send({
@@ -704,11 +704,11 @@ test("gmail answers the named email, and sends nothing when that email is gone",
 
   const sent = await reply("00000000-0000-4000-8000-000000000014", "msg_thr_named_1");
   assert.equal(sent.outcome, "sent");
-  assert.ok(harness.sentPayloads[0]!.decodedRfc2822.includes("In-Reply-To: <thr_named-1@client.example>\r\n"));
+  assert.ok(harness.sentPayloads[0]!.decodedRfc2822.includes("In-Reply-To: <thr_named-1@client.test>\r\n"));
 });
 
 test("gmail manifest declares the full v1.1 capability set", () => {
-  const { adapter } = makeAdapter([makeSampleStore("alex@primary.dev", "rt_primary", "thr_caps")]);
+  const { adapter } = makeAdapter([makeSampleStore("alex@primary.test", "rt_primary", "thr_caps")]);
   const caps = adapter.manifest.capabilities;
   for (const flag of ["replyAll", "forwardToDraft", "archive", "trash", "labels", "nativeDrafts", "pushWatch"] as const) {
     assert.equal(caps[flag], true, `expected ${flag} capability`);
@@ -722,7 +722,7 @@ test("gmail initial sync uses the triage preset by default and honours account.q
   );
   const listQuery = async (query?: string): Promise<string | null> => {
     const { adapter, harness } = makeAdapter(
-      [makeSampleStore("alex@primary.dev", "rt_primary", "thr_q")],
+      [makeSampleStore("alex@primary.test", "rt_primary", "thr_q")],
       query === undefined ? {} : { query },
     );
     await drainSync(adapter);
@@ -738,44 +738,44 @@ test("gmail initial sync uses the triage preset by default and honours account.q
 
 test("gmail reply-all recipient assembly strips self and excluded addresses", () => {
   const fromOther = assembleReplyAllRecipients({
-    selfEmail: "Alex@Primary.dev",
-    from: "Alice <alice@client.example>",
-    to: "alex@primary.dev, Bob <bob@client.example>",
-    cc: "carol@client.example, ALEX@PRIMARY.DEV, Dave <DAVE@client.example>",
-    extraCc: ["pm@client.example", "bob@client.example"],
-    exclude: ["dave@client.example"],
+    selfEmail: "Alex@Primary.test",
+    from: "Alice <alice@client.test>",
+    to: "alex@primary.test, Bob <bob@client.test>",
+    cc: "carol@client.test, ALEX@PRIMARY.TEST, Dave <DAVE@client.test>",
+    extraCc: ["pm@client.test", "bob@client.test"],
+    exclude: ["dave@client.test"],
   });
-  assert.deepEqual(fromOther, { to: ["alice@client.example"], cc: ["bob@client.example", "carol@client.example", "pm@client.example"] });
+  assert.deepEqual(fromOther, { to: ["alice@client.test"], cc: ["bob@client.test", "carol@client.test", "pm@client.test"] });
 
   const withReplyTo = assembleReplyAllRecipients({
-    selfEmail: "alex@primary.dev",
-    from: "Alice <alice@client.example>",
-    replyTo: "List <list@client.example>",
-    to: "alex@primary.dev",
-    cc: "carol@client.example",
+    selfEmail: "alex@primary.test",
+    from: "Alice <alice@client.test>",
+    replyTo: "List <list@client.test>",
+    to: "alex@primary.test",
+    cc: "carol@client.test",
   });
-  assert.deepEqual(withReplyTo, { to: ["list@client.example"], cc: ["carol@client.example"] });
+  assert.deepEqual(withReplyTo, { to: ["list@client.test"], cc: ["carol@client.test"] });
 
   const fromSelf = assembleReplyAllRecipients({
-    selfEmail: "alex@primary.dev",
-    from: "Alex <alex@primary.dev>",
-    to: "alice@client.example, bob@client.example",
-    cc: "carol@client.example",
+    selfEmail: "alex@primary.test",
+    from: "Alex <alex@primary.test>",
+    to: "alice@client.test, bob@client.test",
+    cc: "carol@client.test",
   });
-  assert.deepEqual(fromSelf, { to: ["alice@client.example", "bob@client.example"], cc: ["carol@client.example"] });
+  assert.deepEqual(fromSelf, { to: ["alice@client.test", "bob@client.test"], cc: ["carol@client.test"] });
 
   const primaryExcluded = assembleReplyAllRecipients({
-    selfEmail: "alex@primary.dev",
-    from: "alice@client.example",
-    to: "alex@primary.dev, bob@client.example",
-    cc: "carol@client.example",
-    exclude: ["ALICE@client.example"],
+    selfEmail: "alex@primary.test",
+    from: "alice@client.test",
+    to: "alex@primary.test, bob@client.test",
+    cc: "carol@client.test",
+    exclude: ["ALICE@client.test"],
   });
-  assert.deepEqual(primaryExcluded, { to: ["bob@client.example"], cc: ["carol@client.example"] });
+  assert.deepEqual(primaryExcluded, { to: ["bob@client.test"], cc: ["carol@client.test"] });
 });
 
 test("gmail send reply_all threads the reply and sends To/Cc without self or exclusions", async () => {
-  const store = makeSampleStore("alex@primary.dev", "rt_primary", "thr_all");
+  const store = makeSampleStore("alex@primary.test", "rt_primary", "thr_all");
   addGroupMessage(store, "thr_all");
   const { adapter, harness } = makeAdapter([store]);
 
@@ -785,19 +785,19 @@ test("gmail send reply_all threads the reply and sends To/Cc without self or exc
     externalThreadId: "thr_all",
     text: "Thanks all, Friday it is.",
     replyMode: "reply_all",
-    excludeRecipients: ["Dave@client.example"],
-    cc: ["pm@client.example"],
+    excludeRecipients: ["Dave@Client.test"],
+    cc: ["pm@client.test"],
     isGroup: true,
   });
   assert.equal(result.outcome, "sent");
   assert.equal(harness.sentPayloads.length, 1);
   const raw = harness.sentPayloads[0]!.decodedRfc2822;
   assert.equal(harness.sentPayloads[0]!.threadId, "thr_all");
-  assert.ok(raw.includes("To: alice@client.example\r\n"), raw);
-  assert.ok(raw.includes("Cc: bob@client.example, carol@client.example, pm@client.example\r\n"), raw);
-  assert.ok(!/dave@client\.example/i.test(raw.split("\r\n\r\n")[0]!));
-  assert.ok(raw.includes("In-Reply-To: <thr_all-2@client.example>\r\n"));
-  assert.ok(raw.includes("References: <thr_all-1@client.example> <thr_all-2@client.example>\r\n"));
+  assert.ok(raw.includes("To: alice@client.test\r\n"), raw);
+  assert.ok(raw.includes("Cc: bob@client.test, carol@client.test, pm@client.test\r\n"), raw);
+  assert.ok(!/dave@client\.test/i.test(raw.split("\r\n\r\n")[0]!));
+  assert.ok(raw.includes("In-Reply-To: <thr_all-2@client.test>\r\n"));
+  assert.ok(raw.includes("References: <thr_all-1@client.test> <thr_all-2@client.test>\r\n"));
   assert.ok(raw.includes("Subject: Re: Launch timeline\r\n"));
 
   const misuse = await adapter.send({
@@ -805,7 +805,7 @@ test("gmail send reply_all threads the reply and sends To/Cc without self or exc
     accountId: store.email,
     externalThreadId: "thr_all",
     text: "exclusions without reply_all",
-    excludeRecipients: ["bob@client.example"],
+    excludeRecipients: ["bob@client.test"],
     isGroup: false,
   });
   assert.equal(misuse.outcome, "failed_before_send");
@@ -813,7 +813,7 @@ test("gmail send reply_all threads the reply and sends To/Cc without self or exc
 });
 
 test("gmail send forward_draft stages a draft and never calls messages.send", async () => {
-  const store = makeSampleStore("alex@primary.dev", "rt_primary", "thr_fwd");
+  const store = makeSampleStore("alex@primary.test", "rt_primary", "thr_fwd");
   const { adapter, harness } = makeAdapter([store]);
   const req = {
     clientRequestId: "00000000-0000-4000-8000-000000000030",
@@ -836,9 +836,9 @@ test("gmail send forward_draft stages a draft and never calls messages.send", as
   assert.ok(draft.decodedRfc2822.includes("Subject: Fwd: Launch timeline\r\n"));
   const draftHeaders = draft.decodedRfc2822.split("\r\n\r\n")[0]!;
   assert.ok(!/^To:/m.test(draftHeaders), "forward draft leaves To for the human to fill in");
-  assert.ok(draft.decodedRfc2822.includes("In-Reply-To: <thr_fwd-1@client.example>\r\n"));
+  assert.ok(draft.decodedRfc2822.includes("In-Reply-To: <thr_fwd-1@client.test>\r\n"));
   assert.ok(draft.decodedRfc2822.includes("---------- Forwarded message ---------"));
-  assert.ok(draft.decodedRfc2822.includes("From: Alice Client <alice@client.example>"));
+  assert.ok(draft.decodedRfc2822.includes("From: Alice Client <alice@client.test>"));
   assert.ok(draft.decodedRfc2822.includes("Can we confirm Friday?"));
   assert.ok(draft.decodedRfc2822.includes('filename="brief.pdf"'));
   assert.ok(draft.decodedRfc2822.includes(Buffer.from("PDF-BYTES-OK").toString("base64")));
@@ -849,7 +849,7 @@ test("gmail send forward_draft stages a draft and never calls messages.send", as
 });
 
 test("gmail sends several files in one email, without words too, and keeps their names in every mail app", async () => {
-  const store = makeSampleStore("alex@primary.dev", "rt_primary", "thr_files");
+  const store = makeSampleStore("alex@primary.test", "rt_primary", "thr_files");
   const { adapter, harness } = makeAdapter([store]);
   const names = ["plan.pdf", 'Café "plan" – v2.pdf', "计划.pdf"];
   const req = (more: object) => ({
@@ -880,14 +880,14 @@ test("gmail sends several files in one email, without words too, and keeps their
 test("gmail: 25 MB of files stays below the 35 MB that Google takes", () => {
   const bytesBase64 = Buffer.alloc(MAX_MESSAGE_FILE_BYTES).toString("base64");
   const raw = buildRfc2822Message({
-    from: "alex@primary.dev", to: ["alice@client.example"], subject: "Plans", text: "word ".repeat(2_000),
+    from: "alex@primary.test", to: ["alice@client.test"], subject: "Plans", text: "word ".repeat(2_000),
     attachments: [{ name: "plans.zip", mime: "application/zip", bytesBase64 }],
   });
   assert.ok(buildUploadBody({ threadId: "t" }, raw).bytes.byteLength < 36_700_160);
 });
 
 test("gmail thread actions archive, trash, mark unread, and manage labels", async () => {
-  const store = makeSampleStore("alex@primary.dev", "rt_primary", "thr_act");
+  const store = makeSampleStore("alex@primary.test", "rt_primary", "thr_act");
   store.labels = [
     { id: "INBOX", name: "INBOX", type: "system" },
     { id: "Label_9", name: "Clients", type: "user" },
@@ -938,7 +938,7 @@ test("gmail thread actions archive, trash, mark unread, and manage labels", asyn
 });
 
 test("gmail save_native_draft and forward_draft actions create drafts without sending", async () => {
-  const store = makeSampleStore("alex@primary.dev", "rt_primary", "thr_draft");
+  const store = makeSampleStore("alex@primary.test", "rt_primary", "thr_draft");
   const { adapter, harness } = makeAdapter([store], { allowSends: false });
   const base = { accountId: store.email, externalThreadId: "thr_draft" };
 
@@ -949,16 +949,16 @@ test("gmail save_native_draft and forward_draft actions create drafts without se
   );
   const savedRaw = harness.drafts[0]!.decodedRfc2822;
   assert.equal(harness.drafts[0]!.threadId, "thr_draft");
-  assert.ok(savedRaw.includes("To: alice@client.example\r\n"));
+  assert.ok(savedRaw.includes("To: alice@client.test\r\n"));
   assert.ok(savedRaw.includes("Subject: Re: Launch timeline\r\n"));
-  assert.ok(savedRaw.includes("In-Reply-To: <thr_draft-1@client.example>\r\n"));
+  assert.ok(savedRaw.includes("In-Reply-To: <thr_draft-1@client.test>\r\n"));
 
   await assert.rejects(adapter.performThreadAction({ ...base, action: "save_native_draft", text: " " }), /text/);
 
   const forwarded = await adapter.performThreadAction({
     ...base,
     action: "forward_draft",
-    to: ["legal@partner.io"],
+    to: ["legal@partner.test"],
     text: "Please review.",
   });
   assert.deepEqual(
@@ -966,7 +966,7 @@ test("gmail save_native_draft and forward_draft actions create drafts without se
     { ok: true, action: "forward_draft", threadId: "thr_draft", externalDraftId: "draft_2" },
   );
   const fwdRaw = harness.drafts[1]!.decodedRfc2822;
-  assert.ok(fwdRaw.includes("To: legal@partner.io\r\n"));
+  assert.ok(fwdRaw.includes("To: legal@partner.test\r\n"));
   assert.ok(fwdRaw.includes("Subject: Fwd: Launch timeline\r\n"));
   assert.ok(fwdRaw.includes("Please review."));
   assert.ok(fwdRaw.includes('filename="brief.pdf"'));
@@ -976,37 +976,37 @@ test("gmail save_native_draft and forward_draft actions create drafts without se
 });
 
 test("gmail thread actions resolve account-scoped thread ids across accounts", async () => {
-  const primary = makeSampleStore("alex@primary.dev", "rt_primary", "thr_p1");
-  const secondary = makeSampleStore("ops@secondary.dev", "rt_secondary", "thr_s1");
+  const primary = makeSampleStore("alex@primary.test", "rt_primary", "thr_p1");
+  const secondary = makeSampleStore("ops@secondary.test", "rt_secondary", "thr_s1");
   const { adapter, harness } = makeAdapter([primary, secondary]);
 
   const result = await adapter.performThreadAction({
-    accountId: "ops@secondary.dev",
-    externalThreadId: "gmail:ops@secondary.dev:thr_s1",
+    accountId: "ops@secondary.test",
+    externalThreadId: "gmail:ops@secondary.test:thr_s1",
     action: "archive",
   });
   assert.equal(result.threadId, "thr_s1");
   const call = harness.requests.find((r) => r.path.endsWith("/modify"));
-  assert.equal(call?.email, "ops@secondary.dev");
+  assert.equal(call?.email, "ops@secondary.test");
   assert.equal(call?.path, "/users/me/threads/thr_s1/modify");
 
   const scopedOnly = await adapter.performThreadAction({
     accountId: "",
-    externalThreadId: "alex@primary.dev:thr_p1",
+    externalThreadId: "alex@primary.test:thr_p1",
     action: "mark_unread",
   });
   assert.equal(scopedOnly.threadId, "thr_p1");
-  assert.equal(harness.requests.filter((r) => r.path.endsWith("/modify")).at(-1)?.email, "alex@primary.dev");
+  assert.equal(harness.requests.filter((r) => r.path.endsWith("/modify")).at(-1)?.email, "alex@primary.test");
 
   await assert.rejects(
-    adapter.performThreadAction({ accountId: "alex@primary.dev", externalThreadId: "ops@secondary.dev:thr_s1", action: "trash" }),
+    adapter.performThreadAction({ accountId: "alex@primary.test", externalThreadId: "ops@secondary.test:thr_s1", action: "trash" }),
     /belongs to account/,
   );
 });
 
 test("gmail Pub/Sub push webhook decodes, matches the account, and syncs incrementally", async () => {
-  assert.deepEqual(decodePubSubPush(pubSubBody("ops@secondary.dev", 105)), {
-    emailAddress: "ops@secondary.dev",
+  assert.deepEqual(decodePubSubPush(pubSubBody("ops@secondary.test", 105)), {
+    emailAddress: "ops@secondary.test",
     historyId: "105",
     messageId: "pubsub-1",
   });
@@ -1014,8 +1014,8 @@ test("gmail Pub/Sub push webhook decodes, matches the account, and syncs increme
   assert.equal(decodePubSubPush("not json"), null);
   assert.equal(decodePubSubPush(null), null);
 
-  const primary = makeSampleStore("alex@primary.dev", "rt_primary", "thr_p1");
-  const secondary = makeSampleStore("ops@secondary.dev", "rt_secondary", "thr_s1");
+  const primary = makeSampleStore("alex@primary.test", "rt_primary", "thr_p1");
+  const secondary = makeSampleStore("ops@secondary.test", "rt_secondary", "thr_s1");
   const { adapter, harness } = makeAdapter([primary, secondary]);
 
   await drainSync(adapter);
@@ -1029,8 +1029,8 @@ test("gmail Pub/Sub push webhook decodes, matches the account, and syncs increme
     payload: {
       mimeType: "text/plain",
       headers: [
-        { name: "From", value: "Bob <bob@vendor.io>" },
-        { name: "To", value: "ops@secondary.dev" },
+        { name: "From", value: "Bob <bob@vendor.test>" },
+        { name: "To", value: "ops@secondary.test" },
         { name: "Subject", value: "Re: Launch timeline" },
       ],
       body: { data: encodeBase64Url("Pushed update") },
@@ -1042,49 +1042,49 @@ test("gmail Pub/Sub push webhook decodes, matches the account, and syncs increme
   const events = await adapter.handleWebhook({
     channel: "gmail",
     headers: {},
-    body: pubSubBody("OPS@Secondary.DEV", "105"),
+    body: pubSubBody("OPS@Secondary.TEST", "105"),
   });
   const pushed = events.find((e) => e.kind === "message.upserted" && e.message.externalId === "msg_thr_s1_push");
   assert.ok(pushed && pushed.kind === "message.upserted");
-  assert.equal(pushed.accountId, "ops@secondary.dev");
+  assert.equal(pushed.accountId, "ops@secondary.test");
   assert.equal(pushed.message.text, "Pushed update");
-  assert.ok(events.every((e) => e.channel === "gmail" && e.accountId === "ops@secondary.dev"));
+  assert.ok(events.every((e) => e.channel === "gmail" && e.accountId === "ops@secondary.test"));
   const historyCall = harness.requests.find((r) => r.path === "/users/me/history");
   assert.equal(historyCall?.search.get("startHistoryId"), "100");
-  assert.equal(historyCall?.email, "ops@secondary.dev");
+  assert.equal(historyCall?.email, "ops@secondary.test");
   const cursor = JSON.parse(pushed.cursor ?? "{}") as { accounts: Record<string, string> };
-  assert.deepEqual(cursor.accounts, { "alex@primary.dev": "100", "ops@secondary.dev": "105" });
+  assert.deepEqual(cursor.accounts, { "alex@primary.test": "100", "ops@secondary.test": "105" });
 
   const historyCalls = harness.requests.filter((r) => r.path === "/users/me/history").length;
-  const replay = await adapter.handleWebhook({ channel: "gmail", headers: {}, body: pubSubBody("ops@secondary.dev", "105") });
+  const replay = await adapter.handleWebhook({ channel: "gmail", headers: {}, body: pubSubBody("ops@secondary.test", "105") });
   assert.deepEqual(replay, []);
   assert.equal(harness.requests.filter((r) => r.path === "/users/me/history").length, historyCalls);
 
   assert.deepEqual(
-    await adapter.handleWebhook({ channel: "gmail", headers: {}, body: pubSubBody("stranger@elsewhere.io", "999") }),
+    await adapter.handleWebhook({ channel: "gmail", headers: {}, body: pubSubBody("stranger@elsewhere.test", "999") }),
     [],
   );
   assert.deepEqual(await adapter.handleWebhook({ channel: "gmail", headers: {}, body: { message: {} } }), []);
 });
 
 test("gmail Pub/Sub push without a stored cursor falls back to an initial sync for that account only", async () => {
-  const primary = makeSampleStore("alex@primary.dev", "rt_primary", "thr_p1");
-  const secondary = makeSampleStore("ops@secondary.dev", "rt_secondary", "thr_s1");
+  const primary = makeSampleStore("alex@primary.test", "rt_primary", "thr_p1");
+  const secondary = makeSampleStore("ops@secondary.test", "rt_secondary", "thr_s1");
   const { adapter, harness } = makeAdapter([primary, secondary]);
 
   const events = await adapter.handleWebhook({
     channel: "gmail",
     headers: {},
-    body: JSON.stringify(pubSubBody("alex@primary.dev", "100")),
+    body: JSON.stringify(pubSubBody("alex@primary.test", "100")),
   });
   assert.deepEqual(events.map(({ kind, accountId }) => [kind, accountId]),
-    [["history.lost", "alex@primary.dev"], ["history.lost", "alex@primary.dev"], ["message.upserted", "alex@primary.dev"]]);
-  assert.ok(harness.requests.every((r) => r.email === "alex@primary.dev"));
+    [["history.lost", "alex@primary.test"], ["history.lost", "alex@primary.test"], ["message.upserted", "alex@primary.test"]]);
+  assert.ok(harness.requests.every((r) => r.email === "alex@primary.test"));
 });
 
 test("gmail incremental sync skips 404 deleted threads and still advances syncCursor", async () => {
-  const primary = makeSampleStore("alex@primary.dev", "rt_primary", "thr_p1");
-  const secondary = makeSampleStore("ops@secondary.dev", "rt_secondary", "thr_s1");
+  const primary = makeSampleStore("alex@primary.test", "rt_primary", "thr_p1");
+  const secondary = makeSampleStore("ops@secondary.test", "rt_secondary", "thr_s1");
   const { adapter, harness } = makeAdapter([primary, secondary]);
 
   const seeded: InboundEvent[] = [];
@@ -1110,8 +1110,8 @@ test("gmail incremental sync skips 404 deleted threads and still advances syncCu
   assert.ok(afterDeletedCursor);
   const parsedAfterDeleted = JSON.parse(afterDeletedCursor) as { accounts: Record<string, string> };
   assert.deepEqual(parsedAfterDeleted.accounts, {
-    "alex@primary.dev": "110",
-    "ops@secondary.dev": "100",
+    "alex@primary.test": "110",
+    "ops@secondary.test": "100",
   });
   const healthAfterDeleted = await adapter.health();
   assert.equal(healthAfterDeleted.status, "connected");
@@ -1126,8 +1126,8 @@ test("gmail incremental sync skips 404 deleted threads and still advances syncCu
     payload: {
       mimeType: "text/plain",
       headers: [
-        { name: "From", value: "Alice <alice@client.example>" },
-        { name: "To", value: "alex@primary.dev" },
+        { name: "From", value: "Alice <alice@client.test>" },
+        { name: "To", value: "alex@primary.test" },
         { name: "Subject", value: "Re: Project update" },
       ],
       body: { data: encodeBase64Url("Still here after deleted thread.") },
@@ -1153,9 +1153,9 @@ test("gmail incremental sync skips 404 deleted threads and still advances syncCu
   const parsedAfterMixed = JSON.parse(adapter.syncCursor ?? "{}") as {
     accounts: Record<string, string>;
   };
-  assert.equal(parsedAfterMixed.accounts["alex@primary.dev"], "120");
+  assert.equal(parsedAfterMixed.accounts["alex@primary.test"], "120");
   const primaryHistoryCalls = harness.requests.filter(
-    (r) => r.email === "alex@primary.dev" && r.path === "/users/me/history",
+    (r) => r.email === "alex@primary.test" && r.path === "/users/me/history",
   );
   assert.equal(primaryHistoryCalls[primaryHistoryCalls.length - 1]?.search.get("startHistoryId"), "110");
   assert.equal(
@@ -1165,7 +1165,7 @@ test("gmail incremental sync skips 404 deleted threads and still advances syncCu
 });
 
 test("gmail initial sync skips a thread that disappears with 404 between list and fetch", async () => {
-  const store = makeSampleStore("alex@primary.dev", "rt_primary", "thr_keep");
+  const store = makeSampleStore("alex@primary.test", "rt_primary", "thr_keep");
   store.threads.set("thr_vanished", {
     id: "thr_vanished",
     historyId: "101",
@@ -1183,8 +1183,8 @@ test("gmail initial sync skips a thread that disappears with 404 between list an
   };
   const adapter = new GmailAdapter({
     accounts: [{ email: store.email, clientId: "cid", refreshToken: store.refreshToken }],
-    apiBaseUrl: "https://gmail.fake/gmail/v1",
-    tokenEndpoint: "https://oauth2.fake/token",
+    apiBaseUrl: "https://gmail.test/gmail/v1",
+    tokenEndpoint: "https://oauth2.test/token",
     fetchImpl,
   });
 
@@ -1194,11 +1194,11 @@ test("gmail initial sync skips a thread that disappears with 404 between list an
   }
   assert.deepEqual(events.map((ev) => ev.kind === "message.upserted" ? ev.thread.externalId : ev.kind), ["history.lost", "history.lost", "thr_keep"]);
   const parsed = JSON.parse(adapter.syncCursor ?? "{}") as { accounts: Record<string, string> };
-  assert.equal(parsed.accounts["alex@primary.dev"], "100");
+  assert.equal(parsed.accounts["alex@primary.test"], "100");
 });
 
 test("gmail incremental sync still throws and retains cursor on non-404 thread fetch errors", async () => {
-  const store = makeSampleStore("alex@primary.dev", "rt_primary", "thr_p1");
+  const store = makeSampleStore("alex@primary.test", "rt_primary", "thr_p1");
   const harness = createFakeGmailHarness([store]);
   let failWith500 = false;
   const fetchImpl: typeof fetch = async (input, init) => {
@@ -1212,8 +1212,8 @@ test("gmail incremental sync still throws and retains cursor on non-404 thread f
   };
   const adapter = new GmailAdapter({
     accounts: [{ email: store.email, clientId: "cid", refreshToken: store.refreshToken }],
-    apiBaseUrl: "https://gmail.fake/gmail/v1",
-    tokenEndpoint: "https://oauth2.fake/token",
+    apiBaseUrl: "https://gmail.test/gmail/v1",
+    tokenEndpoint: "https://oauth2.test/token",
     fetchImpl,
   });
 
@@ -1241,17 +1241,17 @@ test("gmail incremental sync still throws and retains cursor on non-404 thread f
   }, /HTTP 500/);
 
   const parsed = JSON.parse(adapter.syncCursor ?? "{}") as { accounts: Record<string, string> };
-  assert.equal(parsed.accounts["alex@primary.dev"], "100");
+  assert.equal(parsed.accounts["alex@primary.test"], "100");
 });
 
 test("gmail HTML-to-text drops head, style, script, comments and keeps document structure", () => {
   const html = [
     "<!DOCTYPE html><html><head><title>Promo</title><style>.x{color:red}</style></head><body>",
-    "<!-- tracking comment <a href=\"https://example.com/hidden\">x</a> -->",
+    "<!-- tracking comment <a href=\"https://example.test/hidden\">x</a> -->",
     '<div style="display:none;max-height:0;overflow:hidden">Hidden preview text&nbsp;&zwnj;&nbsp;&#847;</div>',
     "<h1>Weekly Update</h1>",
     "<p>Hello there,</p>",
-    '<p>Read the <a href="https://example.com/post?a=1&amp;b=2">full post</a> today.</p>',
+    '<p>Read the <a href="https://example.test/post?a=1&amp;b=2">full post</a> today.</p>',
     "<ul><li>First item</li><li>Second item</li></ul>",
     "<hr>",
     "<p>Footer &copy; 2026</p>",
@@ -1265,7 +1265,7 @@ test("gmail HTML-to-text drops head, style, script, comments and keeps document 
       "",
       "Hello there,",
       "",
-      "Read the [full post](https://example.com/post?a=1&b=2) today.",
+      "Read the [full post](https://example.test/post?a=1&b=2) today.",
       "",
       "- First item",
       "- Second item",
@@ -1284,7 +1284,7 @@ test("gmail HTML-to-text removes every hidden preheader style but keeps visible 
     '<div style="max-height:0px; overflow:hidden;">mh-zero</div>',
     '<div style="mso-hide:all">mso</div>',
     '<div style="DISPLAY: NONE !important"><div>nested</div><span>child</span></div>',
-    '<img src="https://example.com/pixel.gif" style="display:none">',
+    '<img src="https://example.test/pixel.gif" style="display:none">',
     '<div style="max-height:0">visible-no-overflow</div>',
     '<div style="display:none;display:block">overridden-visible</div>',
     '<div style="opacity:0.5">half-opacity</div>',
@@ -1300,43 +1300,43 @@ test("gmail HTML-to-text removes every hidden preheader style but keeps visible 
 
 test("gmail HTML-to-text renders safe links as markdown and never emits empty brackets", () => {
   const html =
-    '<p><a href="https://example.com/a">Open</a> | ' +
-    '<a href="mailto:team@example.com">team@example.com</a> | ' +
-    '<a href="mailto:team@example.com?subject=Hi">Write to us</a> | ' +
-    '<a href="https://example.com/b">https://example.com/b</a> | ' +
-    '<a href="https://example.com/logo"><img src="https://example.com/logo.png" alt="Example Logo"></a>' +
-    '<a href="https://example.com/empty">  </a> | ' +
+    '<p><a href="https://example.test/a">Open</a> | ' +
+    '<a href="mailto:team@example.test">team@example.test</a> | ' +
+    '<a href="mailto:team@example.test?subject=Hi">Write to us</a> | ' +
+    '<a href="https://example.test/b">https://example.test/b</a> | ' +
+    '<a href="https://example.test/logo"><img src="https://example.test/logo.png" alt="Example Logo"></a>' +
+    '<a href="https://example.test/empty">  </a> | ' +
     '<a href="javascript:alert(1)">Bad link</a> | ' +
     '<a href="/relative">Relative</a> | ' +
     "<a>No href</a> | " +
-    '<a href="https://example.com/q?x=(1)">Paren [x]</a> | ' +
-    '<a href="https://example.com/c" class="btn"><span>Shop</span> <b>now</b></a></p>';
+    '<a href="https://example.test/q?x=(1)">Paren [x]</a> | ' +
+    '<a href="https://example.test/c" class="btn"><span>Shop</span> <b>now</b></a></p>';
   assert.equal(
     stripHtmlToText(html),
-    "[Open](https://example.com/a) | team@example.com | " +
-      "[Write to us](mailto:team@example.com?subject=Hi) | https://example.com/b | | " +
-      "Bad link | Relative | No href | [Paren \\[x\\]](https://example.com/q?x=%281%29) | " +
-      "[Shop now](https://example.com/c)",
+    "[Open](https://example.test/a) | team@example.test | " +
+      "[Write to us](mailto:team@example.test?subject=Hi) | https://example.test/b | | " +
+      "Bad link | Relative | No href | [Paren \\[x\\]](https://example.test/q?x=%281%29) | " +
+      "[Shop now](https://example.test/c)",
   );
   assert.ok(!stripHtmlToText(html).includes("[]("));
 });
 
 test("gmail HTML-to-text dedupes adjacent identical links that differ only by trailing punctuation", () => {
   const html =
-    '<p><a href="https://example.com/view">View online</a> <a href="https://example.com/view">View online.</a></p>' +
-    '<div><a href="https://example.com/shop">Shop now</a></div><div><a href="https://example.com/shop">Shop now</a>!</div>' +
-    '<p><a href="https://example.com/x">Same</a> <a href="https://example.com/y">Same</a></p>' +
-    '<p><a href="https://example.com/z">Again</a> and <a href="https://example.com/z">Again</a></p>';
+    '<p><a href="https://example.test/view">View online</a> <a href="https://example.test/view">View online.</a></p>' +
+    '<div><a href="https://example.test/shop">Shop now</a></div><div><a href="https://example.test/shop">Shop now</a>!</div>' +
+    '<p><a href="https://example.test/x">Same</a> <a href="https://example.test/y">Same</a></p>' +
+    '<p><a href="https://example.test/z">Again</a> and <a href="https://example.test/z">Again</a></p>';
   assert.equal(
     stripHtmlToText(html),
     [
-      "[View online](https://example.com/view)",
+      "[View online](https://example.test/view)",
       "",
-      "[Shop now](https://example.com/shop)!",
+      "[Shop now](https://example.test/shop)!",
       "",
-      "[Same](https://example.com/x) [Same](https://example.com/y)",
+      "[Same](https://example.test/x) [Same](https://example.test/y)",
       "",
-      "[Again](https://example.com/z) and [Again](https://example.com/z)",
+      "[Again](https://example.test/z) and [Again](https://example.test/z)",
     ].join("\n"),
   );
 });
@@ -1431,7 +1431,7 @@ function decodeAlternative(plain: string, html: string): string {
   ).text;
 }
 
-const LONG_TRACKING_URL = `https://click.example.com/ls/click?upn=${"aB3".repeat(60)}`;
+const LONG_TRACKING_URL = `https://click.example.test/ls/click?upn=${"aB3".repeat(60)}`;
 
 test("gmail decode prefers cleaned HTML when the plain part is tracking-URL noise", () => {
   const html = `<h1>Spring sale</h1><p>Save on every plan this week.</p><p><a href="${LONG_TRACKING_URL}">Shop now</a></p>`;
@@ -1440,15 +1440,15 @@ test("gmail decode prefers cleaned HTML when the plain part is tracking-URL nois
     `Spring sale\n\nSave on every plan this week.\n\nShop now [${LONG_TRACKING_URL}]`,
     "[image: Logo]\n==========\nSpring sale\n==========\nSave on every plan this week.\nShop now",
     "[cid:logo.png@01DA]\n-----------\nSpring sale\nSave on every plan this week.\nShop now",
-    `Spring sale\nSave on every plan this week.\n${"Shop now <https://example.com/s>\n".repeat(4)}`,
+    `Spring sale\nSave on every plan this week.\n${"Shop now <https://example.test/s>\n".repeat(4)}`,
   ]) {
     assert.equal(decodeAlternative(plain, html), clean, plain.slice(0, 40));
   }
 });
 
 test("gmail decode keeps human plain text and never drops words for a thin HTML part", () => {
-  const human = "Hi Bob,\n\nThe doc is at https://example.com/doc.\n\n-----\nAlice";
-  assert.equal(decodeAlternative(human, "<p>Hi Bob, the doc is <a href='https://example.com/doc'>here</a></p>"), human);
+  const human = "Hi Bob,\n\nThe doc is at https://example.test/doc.\n\n-----\nAlice";
+  assert.equal(decodeAlternative(human, "<p>Hi Bob, the doc is <a href='https://example.test/doc'>here</a></p>"), human);
   const noisy = `The full report text lives only in this part [${LONG_TRACKING_URL}]`;
   assert.equal(decodeAlternative(noisy, "<p>ignored</p>"), noisy);
 });
@@ -1458,14 +1458,14 @@ test("gmail HTML-to-text drops Outlook conditionals, tracking pixels and empty a
     "<!--[if mso]><!-- inner --><p>Outlook only</p><![endif]-->" +
     "<!--[if !mso]><!--><p>Visible</p><!--<![endif]-->" +
     "<xml><o:PixelsPerInch>96</o:PixelsPerInch></xml>" +
-    '<img src="https://t.example.com/o.gif" width="1" height="1" alt="pixel"><img src="https://t.example.com/p" width="0">' +
-    '<a href="https://example.com/x"><img src="https://example.com/x.png" height="1"></a><a href="https://example.com/y">&nbsp;</a>' +
+    '<img src="https://t.example.test/o.gif" width="1" height="1" alt="pixel"><img src="https://t.example.test/p" width="0">' +
+    '<a href="https://example.test/x"><img src="https://example.test/x.png" height="1"></a><a href="https://example.test/y">&nbsp;</a>' +
     "<div><br></div><div><br></div><div><br></div><p>End</p>";
   assert.equal(stripHtmlToText(html), "Visible\n\nEnd");
 });
 
 test("gmail opens a new conversation for an address and returns the id Gmail gave it", async () => {
-  const store = makeSampleStore("alex@primary.dev", "rt_primary", "thr_old");
+  const store = makeSampleStore("alex@primary.test", "rt_primary", "thr_old");
   const { adapter, harness: { sentPayloads } } = makeAdapter([store]);
   const sent = await adapter.send({
     clientRequestId: "00000000-0000-4000-8000-000000000050", accountId: store.email,
@@ -1483,7 +1483,7 @@ test("gmail opens a new conversation for an address and returns the id Gmail gav
 });
 
 test("gmail reports when an email becomes or stops being a draft, trash or spam, before the emails it read again", async () => {
-  const store = makeSampleStore("alex@primary.dev", "rt_primary", "thr_labels");
+  const store = makeSampleStore("alex@primary.test", "rt_primary", "thr_labels");
   const { adapter, harness } = makeAdapter([store]);
   await drainSync(adapter);
   const message = { id: "msg_thr_labels_1", threadId: "thr_labels" };
@@ -1512,7 +1512,7 @@ test("gmail reports when an email becomes or stops being a draft, trash or spam,
 });
 
 test("gmail says that changes were missed when the history is too old, at once and again when it knows where to go on", async () => {
-  const store = makeSampleStore("alex@primary.dev", "rt_primary", "thr_gap");
+  const store = makeSampleStore("alex@primary.test", "rt_primary", "thr_gap");
   const { adapter, harness } = makeAdapter([store]);
   store.oldestHistoryId = "90";
   store.historyId = "200";
@@ -1533,15 +1533,15 @@ test("gmail says that changes were missed when the history is too old, at once a
 
 /** Gmail that no longer has the changes since 50, and does not answer the requests that `isDown` names. */
 function makeGapAdapter(isDown: (path: string) => boolean) {
-  const store = makeSampleStore("alex@primary.dev", "rt_primary", "thr_one");
+  const store = makeSampleStore("alex@primary.test", "rt_primary", "thr_one");
   store.threads.set("thr_two", { ...makeSampleStore(store.email, "rt_primary", "thr_two").threads.get("thr_two")! });
   store.oldestHistoryId = "90";
   store.historyId = "200";
   const harness = createFakeGmailHarness([store]);
   const adapter = new GmailAdapter({
     accounts: [{ email: store.email, clientId: "cid", refreshToken: store.refreshToken }],
-    apiBaseUrl: "https://gmail.fake/gmail/v1",
-    tokenEndpoint: "https://oauth2.fake/token",
+    apiBaseUrl: "https://gmail.test/gmail/v1",
+    tokenEndpoint: "https://oauth2.test/token",
     fetchImpl: async (input, init) => isDown(new URL(input instanceof Request ? input.url : input).pathname)
       ? new Response("{}", { status: 503 }) : harness.fetchImpl(input, init),
   });
@@ -1578,35 +1578,35 @@ test("a gmail push that fails halfway loses nothing, and the next one starts fro
 });
 
 test("gmail stores who a plain reply to each email goes to, with the name and the exact address", async () => {
-  const store = makeSampleStore("alex@primary.dev", "rt_primary", "thr_who");
+  const store = makeSampleStore("alex@primary.test", "rt_primary", "thr_who");
   const add = (id: string, headers: { name: string; value: string }[]) => store.threads.get("thr_who")!.messages.push({
     id, threadId: "thr_who", internalDate: "1730000100000",
     payload: { mimeType: "text/plain", headers, body: { data: encodeBase64Url("Hi") } },
   });
-  const from = { name: "From", value: "Alice Client <alice@client.example>" };
-  add("elsewhere", [from, { name: "Reply-To", value: "\"Support, Tickets\" <Tickets@client.example>" }]);
-  add("two", [from, { name: "Reply-To", value: "alice@client.example, Bob <bob@client.example>" }]);
-  add("back-to-me", [from, { name: "Reply-To", value: "Alex <ALEX@primary.dev>" }, { name: "To", value: "Bob <bob@client.example>" }]);
-  add("bare", [from, { name: "Reply-To", value: "help@client.example" }]);
+  const from = { name: "From", value: "Alice Client <alice@client.test>" };
+  add("elsewhere", [from, { name: "Reply-To", value: "\"Support, Tickets\" <Tickets@Client.test>" }]);
+  add("two", [from, { name: "Reply-To", value: "alice@client.test, Bob <bob@client.test>" }]);
+  add("back-to-me", [from, { name: "Reply-To", value: "Alex <ALEX@primary.test>" }, { name: "To", value: "Bob <bob@client.test>" }]);
+  add("bare", [from, { name: "Reply-To", value: "help@client.test" }]);
   const { adapter } = makeAdapter([store]);
   const { messages } = await adapter.fetchThreadHistory("thr_who", { accountId: store.email });
   assert.deepEqual(Object.fromEntries(messages.map(({ externalId, extra }) => [externalId, extra?.replyTo])), {
-    msg_thr_who_1: [{ name: "Alice Client", email: "alice@client.example" }],
-    elsewhere: [{ name: "Support, Tickets", email: "tickets@client.example" }],
-    two: [{ name: "Alice Client", email: "alice@client.example" }, { name: "Bob", email: "bob@client.example" }],
+    msg_thr_who_1: [{ name: "Alice Client", email: "alice@client.test" }],
+    elsewhere: [{ name: "Support, Tickets", email: "tickets@client.test" }],
+    two: [{ name: "Alice Client", email: "alice@client.test" }, { name: "Bob", email: "bob@client.test" }],
     "back-to-me": [],
-    bare: [{ name: null, email: "help@client.example" }],
+    bare: [{ name: null, email: "help@client.test" }],
   });
 });
 
 test("gmail sends a reply with an expected recipient to that one address, or not at all", async () => {
-  const store = makeSampleStore("alex@primary.dev", "rt_primary", "thr_expect");
+  const store = makeSampleStore("alex@primary.test", "rt_primary", "thr_expect");
   addGroupMessage(store, "thr_expect");
   store.threads.get("thr_expect")!.messages.push({
     id: "two", threadId: "thr_expect", internalDate: "1730000200000",
     payload: {
       mimeType: "text/plain", body: { data: encodeBase64Url("Hi") },
-      headers: [{ name: "From", value: "alice@client.example" }, { name: "Reply-To", value: "alice@client.example, bob@client.example" }],
+      headers: [{ name: "From", value: "alice@client.test" }, { name: "Reply-To", value: "alice@client.test, bob@client.test" }],
     },
   });
   const { adapter, harness } = makeAdapter([store]);
@@ -1614,21 +1614,21 @@ test("gmail sends a reply with an expected recipient to that one address, or not
   const reply = (over: object) => adapter.send({
     clientRequestId: `00000000-0000-4000-8000-000000000${n += 1}`, accountId: store.email, externalThreadId: "thr_expect",
     text: "Friday works.", isGroup: false, replyMode: "reply", replyToExternalId: "msg_thr_expect_2",
-    expectedRecipient: "alice@client.example", ...over,
+    expectedRecipient: "alice@client.test", ...over,
   });
   for (const [why, over] of Object.entries({
-    "someone else": { expectedRecipient: "bob@client.example" },
+    "someone else": { expectedRecipient: "bob@client.test" },
     "an empty address": { expectedRecipient: "" },
     "two recipients": { replyToExternalId: "two" },
     "reply all": { replyMode: "reply_all" },
     "forward": { replyMode: "forward_draft" },
-    "a copy": { cc: ["carol@client.example"] },
+    "a copy": { cc: ["carol@client.test"] },
     "no named email": { replyToExternalId: null },
-    "a new conversation": { externalThreadId: "alice@client.example" },
+    "a new conversation": { externalThreadId: "alice@client.test" },
   })) {
     const refused = await reply(over);
     assert.equal(refused.outcome, "failed_before_send", why);
-    assert.match(refused.error ?? "", /alice@client\.example|expected recipient/i, why);
+    assert.match(refused.error ?? "", /alice@client\.test|expected recipient/i, why);
   }
   const answered = store.threads.get("thr_expect")!.messages.find(({ id }) => id === "msg_thr_expect_2")!;
   for (const label of ["DRAFT", "TRASH", "SPAM"]) {
@@ -1639,8 +1639,8 @@ test("gmail sends a reply with an expected recipient to that one address, or not
   Object.assign(answered, { labelIds: ["INBOX"] });
   assert.deepEqual([harness.sentPayloads.length, harness.drafts.length], [0, 0]);
 
-  assert.equal((await reply({ expectedRecipient: "Alice@client.example" })).outcome, "sent");
+  assert.equal((await reply({ expectedRecipient: "Alice@Client.test" })).outcome, "sent");
   const mail = harness.sentPayloads[0]!.decodedRfc2822;
-  assert.match(mail, /^To: alice@client\.example\r?$/m);
+  assert.match(mail, /^To: alice@client\.test\r?$/m);
   assert.doesNotMatch(mail, /^(?:cc|bcc):/im);
 });
