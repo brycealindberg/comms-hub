@@ -699,8 +699,10 @@ const DATED_SQL = "(m.channel <> 'imessage' OR json_extract(m.extra_json, '$.dat
 const mailLabelSql = (labels: string, message = "m") => `(${message}.channel = 'gmail' AND EXISTS (
   SELECT 1 FROM json_each(${message}.extra_json, '$.labelIds') label WHERE UPPER(label.value) IN (${labels})))`;
 const DRAFT_MAIL_SQL = mailLabelSql("'DRAFT'");
+const PRIVATE_NOTE_SQL = `(m.extra_json IS NOT NULL AND json_valid(m.extra_json) AND COALESCE(json_extract(m.extra_json, '$.private'), 0) = 1)`;
+const NON_DELIVERED_SUMMARY_SQL = `(${DRAFT_MAIL_SQL} OR ${PRIVATE_NOTE_SQL})`;
 const LATEST_DELIVERED_SQL = `SELECT m.id FROM messages m
-  WHERE m.thread_id = t.id AND NOT ${DRAFT_MAIL_SQL} ORDER BY m.ts DESC, m.id DESC LIMIT 1`;
+  WHERE m.thread_id = t.id AND NOT ${NON_DELIVERED_SUMMARY_SQL} ORDER BY m.ts DESC, m.id DESC LIMIT 1`;
 const HIDDEN_MAIL_SQL = mailLabelSql("'DRAFT', 'TRASH', 'SPAM'");
 
 /**
@@ -2147,9 +2149,19 @@ export class SqliteStore {
     for (const table of ["messages", "outbox", "gate_audit", "decision_feedback", "thread_aliases", "contractor_drafts", "contractor_files"]) {
       this.db.prepare(`UPDATE ${table} SET thread_id = ? WHERE thread_id = ?`).run(to, from);
     }
-    this.db.prepare(`
-      UPDATE OR IGNORE thread_claims SET thread_id = ? WHERE thread_id = ?
-    `).run(to, from);
+    const now = Date.now();
+    const fromClaim = this.db.prepare("SELECT expires_at FROM thread_claims WHERE thread_id = ?").get(from) as SqlRow | undefined;
+    const toClaim = this.db.prepare("SELECT expires_at FROM thread_claims WHERE thread_id = ?").get(to) as SqlRow | undefined;
+    if (fromClaim) {
+      const fromExp = Number(fromClaim.expires_at ?? 0);
+      const toExp = toClaim ? Number(toClaim.expires_at ?? 0) : 0;
+      const fromActive = fromExp > now;
+      const toActive = toExp > now;
+      if (!toClaim || (fromActive && (!toActive || fromExp > toExp))) {
+        if (toClaim) this.db.prepare("DELETE FROM thread_claims WHERE thread_id = ?").run(to);
+        this.db.prepare("UPDATE thread_claims SET thread_id = ? WHERE thread_id = ?").run(to, from);
+      }
+    }
     this.db.prepare("DELETE FROM threads WHERE id = ?").run(from);
     this.db.prepare("INSERT INTO thread_aliases (id, thread_id) VALUES (?, ?)").run(from, to);
   }
@@ -2352,6 +2364,7 @@ export class SqliteStore {
       if (ev.kind === "message.upserted") {
         const labels = ev.message.extra?.labelIds;
         const draft = ev.channel === "gmail" && Array.isArray(labels) && labels.includes("DRAFT");
+        const privateNote = ev.message.extra?.private === true;
         const keptApart = this.joinReportedChat(ev);
         if (keptApart) {
           const participantHandles = ev.thread.participantHandles?.filter((handle) => !isSameAddress(handle, keptApart));
@@ -2598,8 +2611,8 @@ export class SqliteStore {
         }
 
         this.refreshThreadSummary(threadId, {
-          incrementUnread: Boolean(existingThread && created && !draft && !ev.message.isFromMe),
-          explicitUnreadCount: homeThread || draft ? undefined : ev.thread.unreadCount,
+          incrementUnread: Boolean(existingThread && created && !draft && !privateNote && !ev.message.isFromMe),
+          explicitUnreadCount: homeThread || draft || privateNote ? undefined : ev.thread.unreadCount,
         });
 
         const thread = this.getThread(threadId);
@@ -2778,7 +2791,7 @@ export class SqliteStore {
       .prepare(
         `SELECT ts, text, sender, sender_id, subject, extra_json, is_from_me, deleted
          FROM messages m
-         WHERE thread_id = ? AND NOT ${DRAFT_MAIL_SQL}
+         WHERE thread_id = ? AND NOT ${NON_DELIVERED_SUMMARY_SQL}
          ORDER BY ts DESC, id DESC
          LIMIT 1`,
       )
@@ -4976,7 +4989,7 @@ export class SqliteStore {
     const rows = this.db
       .prepare(
         `SELECT * FROM messages m
-         WHERE thread_id = ? AND deleted = 0 AND NOT ${DRAFT_MAIL_SQL}
+         WHERE thread_id = ? AND deleted = 0 AND NOT ${NON_DELIVERED_SUMMARY_SQL}
          ORDER BY ts DESC, id DESC
          LIMIT ?`,
       )
@@ -4988,7 +5001,7 @@ export class SqliteStore {
     const row = this.db
       .prepare(
         `SELECT id FROM messages m
-         WHERE thread_id = ? AND deleted = 0 AND NOT ${DRAFT_MAIL_SQL}
+         WHERE thread_id = ? AND deleted = 0 AND NOT ${NON_DELIVERED_SUMMARY_SQL}
          ORDER BY ts DESC, id DESC
          LIMIT 1`,
       )
@@ -5043,7 +5056,7 @@ export class SqliteStore {
 
   hasNewerInbound(threadId: string, createdAt: number, contractorView: boolean): boolean {
     const scope = contractorView ? VISIBLE_MESSAGE_SQL
-      : `m.thread_id = :threadId AND m.ts > :visibleFrom AND NOT ${DRAFT_MAIL_SQL}`;
+      : `m.thread_id = :threadId AND m.ts > :visibleFrom AND NOT ${NON_DELIVERED_SUMMARY_SQL}`;
     return !!this.db.prepare(`
       SELECT 1 FROM messages m WHERE ${scope} AND m.is_from_me = 0 AND m.deleted = 0 LIMIT 1
     `).get({ threadId, visibleFrom: createdAt });

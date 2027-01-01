@@ -145,6 +145,8 @@ export interface PrepareNewChatRequest {
   /** Required for a new email. */
   readonly subject?: string | null;
   readonly attachmentIds?: readonly string[];
+  /** Latest reviewed message ID when replying to an existing thread through prepareNewChat. */
+  readonly sinceMessageId?: string;
   readonly profileId?: string;
   readonly source?: string;
 }

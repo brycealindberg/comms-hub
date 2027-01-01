@@ -105,6 +105,7 @@ export class InMemoryCursorStore {
 export class RoomCheckpoints {
   private readonly baseline: number;
   private readonly rooms = new Map<string, number>();
+  private readonly seen = new Map<string, Set<string>>();
 
   constructor(cursor: string | null) {
     const state = cursor ? JSON.parse(cursor) : 0;
@@ -115,18 +116,48 @@ export class RoomCheckpoints {
       if (typeof ts !== "number" || !Number.isFinite(ts) || ts < 0) throw new Error("Invalid room checkpoint");
       this.rooms.set(key, ts);
     }
+    if (state.seen && typeof state.seen === "object") {
+      for (const [key, ids] of Object.entries(state.seen)) {
+        if (!Array.isArray(ids)) throw new Error("Invalid room checkpoint seen list");
+        const valid = ids.filter((id): id is string => typeof id === "string" && id.length > 0);
+        if (valid.length > 0) this.seen.set(key, new Set(valid));
+      }
+    }
   }
 
   since(room: string): number {
     return this.rooms.get(room) ?? this.baseline;
   }
 
-  advance(room: string, ts: number): void {
-    if (ts > this.since(room)) this.rooms.set(room, ts);
+  hasSeen(room: string, ts: number, id: string): boolean {
+    return ts === this.since(room) && (this.seen.get(room)?.has(id) ?? false);
+  }
+
+  advance(room: string, ts: number, id?: string): void {
+    const prev = this.since(room);
+    if (ts > prev) {
+      this.rooms.set(room, ts);
+      if (id) this.seen.set(room, new Set([id]));
+      else this.seen.delete(room);
+    } else if (ts === prev && id) {
+      let ids = this.seen.get(room);
+      if (!ids) {
+        ids = new Set();
+        this.seen.set(room, ids);
+      }
+      ids.add(id);
+    }
   }
 
   serialize(): string {
-    return JSON.stringify({ baseline: this.baseline, rooms: Object.fromEntries(this.rooms) });
+    const seen = Object.fromEntries(
+      [...this.seen.entries()].filter(([, ids]) => ids.size > 0).map(([key, ids]) => [key, [...ids]]),
+    );
+    return JSON.stringify(
+      Object.keys(seen).length > 0
+        ? { baseline: this.baseline, rooms: Object.fromEntries(this.rooms), seen }
+        : { baseline: this.baseline, rooms: Object.fromEntries(this.rooms) },
+    );
   }
 }
 

@@ -52,6 +52,41 @@ function name(user?: User) {
   return [user?.first_name, user?.last_name].filter(Boolean).join(" ") || user?.username || String(user?.id ?? "Telegram");
 }
 
+interface TelegramDestination {
+  chatId: string;
+  topic?: number;
+  businessConnectionId?: string;
+}
+
+function formatTelegramThreadId(dest: TelegramDestination): string {
+  let id = dest.chatId;
+  if (dest.topic !== undefined) id += `#topic:${dest.topic}`;
+  if (dest.businessConnectionId) id += `#biz:${dest.businessConnectionId}`;
+  return id;
+}
+
+function parseTelegramThreadId(raw: string): TelegramDestination | null {
+  const parts = raw.split("#");
+  const chatId = parts[0];
+  if (!chatId || !/^-?\d+$/.test(chatId)) return null;
+  let topic: number | undefined;
+  let businessConnectionId: string | undefined;
+  for (const part of parts.slice(1)) {
+    if (part.startsWith("topic:")) {
+      const val = part.slice("topic:".length);
+      if (!/^\d+$/.test(val) || topic !== undefined) return null;
+      topic = Number(val);
+    } else if (part.startsWith("biz:")) {
+      const val = part.slice("biz:".length);
+      if (!val || /[\s:#]/.test(val) || businessConnectionId !== undefined) return null;
+      businessConnectionId = val;
+    } else {
+      return null;
+    }
+  }
+  return { chatId, topic, businessConnectionId };
+}
+
 export class TelegramAdapter extends FeedAdapter {
   readonly manifest = { ...feedManifest("telegram", "Telegram", { groupSend: true }), displayMeta };
   private readonly config: TelegramOptions;
@@ -77,9 +112,11 @@ export class TelegramAdapter extends FeedAdapter {
       const key = (r: Reaction) => r.emoji ?? r.custom_emoji_id ?? "paid";
       const before = reaction.old_reaction.map(key);
       const after = reaction.new_reaction.map(key);
+      const msgKey = reaction.chat.id + ":" + reaction.message_id;
+      const threadExternalId = this.recent.get(msgKey)?.thread.externalId ?? String(reaction.chat.id);
       return [...new Set([...before, ...after])].filter(k => before.includes(k) !== after.includes(k)).map(k => ({
         kind: "message.reaction", channel: "telegram", accountId: this.accountId, removed: !after.includes(k),
-        externalThreadId: String(reaction.chat.id), externalMessageId: reaction.chat.id + ":" + reaction.message_id,
+        externalThreadId: threadExternalId, externalMessageId: msgKey,
         reaction: { key: k, emoji: k, sender: name(sender), senderId: sender && String(sender.id),
           ts: reaction.date && timestampMs(reaction.date) },
       }));
@@ -87,12 +124,21 @@ export class TelegramAdapter extends FeedAdapter {
     const m = update.message ?? update.edited_message ?? update.channel_post ?? update.business_message ?? update.edited_business_message;
     if (!m) return [];
     const chat = String(m.chat.id);
+    const topic = typeof m.message_thread_id === "number" && Number.isInteger(m.message_thread_id) && m.message_thread_id > 0
+      ? m.message_thread_id
+      : undefined;
+    const businessConnectionId = typeof m.business_connection_id === "string" && m.business_connection_id.trim()
+      ? m.business_connection_id.trim()
+      : undefined;
+    const threadExternalId = formatTelegramThreadId({ chatId: chat, topic, businessConnectionId });
+    const baseTitle = m.chat.title || name(m.chat);
+    const title = topic !== undefined ? `${baseTitle} (#${topic})` : baseTitle;
     const externalId = chat + ":" + m.message_id;
     const quote = m.reply_to_message;
     const file = m.voice ?? m.document ?? m.audio ?? m.photo?.at(-1) ?? m.video;
     const mime = file?.mime_type ?? (m.voice ? "audio/ogg" : m.photo ? "image/jpeg" : "application/octet-stream");
     const event = this.event({
-      externalId: chat, title: m.chat.title || name(m.chat), isGroup: m.chat.type !== "private",
+      externalId: threadExternalId, title, isGroup: m.chat.type !== "private",
       participantHandles: [m.chat.username ? "@" + m.chat.username : chat],
     }, {
       externalId, sender: name(m.from ?? m.chat), senderId: String(m.from?.id ?? m.chat.id), isFromMe: false,
@@ -100,7 +146,7 @@ export class TelegramAdapter extends FeedAdapter {
       replyTo: quote && { id: chat + ":" + quote.message_id, text: quote.text ?? quote.caption },
       attachments: file ? [{ id: "telegram:" + this.accountId + ":" + externalId + ":" + file.file_id,
         externalId: file.file_id, size: file.file_size, name: file.file_name, mime, transcriptStatus: "none" }] : [],
-      extra: { topic: m.message_thread_id, businessConnectionId: m.business_connection_id },
+      extra: { topic, businessConnectionId },
     });
     this.recent.set(externalId, event);
     if (this.recent.size > 2000) this.recent.delete(this.recent.keys().next().value!);
@@ -155,21 +201,31 @@ export class TelegramAdapter extends FeedAdapter {
   }
 
   async markRead(id: string) {
+    const dest = parseTelegramThreadId(id);
+    if (!dest) return;
     const latest = [...this.recent.values()].reverse().find(e => e.thread.externalId === id);
-    const connection = latest?.message.extra?.businessConnectionId;
+    const connection = dest.businessConnectionId ?? (latest?.message.extra?.businessConnectionId as string | undefined);
     if (latest && connection) await this.api("readBusinessMessage", { business_connection_id: connection,
-      chat_id: id, message_id: Number(latest.message.externalId.split(":")[1]) });
+      chat_id: dest.chatId, message_id: Number(latest.message.externalId.split(":")[1]) });
   }
 
   protected async deliver(req: AdapterSendRequest) {
-    const chat = req.externalThreadId;
-    if (!/^-?\d+$/.test(chat) || (chat.startsWith("-") && !this.config.allowGroupSends)) return refused("Invalid or disabled chat");
+    const dest = parseTelegramThreadId(req.externalThreadId);
+    if (!dest || (dest.chatId.startsWith("-") && !this.config.allowGroupSends)) return refused("Invalid or disabled chat");
     const quote = req.replyToExternalId;
-    if (quote && (!quote.startsWith(chat + ":") || !/^\d+$/.test(quote.slice(chat.length + 1)))) return refused("Invalid quote");
-    const target = quote ? this.recent.get(quote) : [...this.recent.values()].reverse().find(e => e.thread.externalId === chat);
-    const sent = await this.api<Message>("sendMessage", { chat_id: chat, text: req.text,
-      business_connection_id: target?.message.extra?.businessConnectionId, message_thread_id: target?.message.extra?.topic,
+    if (quote) {
+      if (!quote.startsWith(dest.chatId + ":") || !/^\d+$/.test(quote.slice(dest.chatId.length + 1))) {
+        return refused("Invalid quote");
+      }
+      const cachedQuote = this.recent.get(quote);
+      if (cachedQuote && cachedQuote.thread.externalId !== req.externalThreadId) {
+        return refused("Quote belongs to a different Telegram topic or business connection");
+      }
+    }
+    const sent = await this.api<Message>("sendMessage", { chat_id: dest.chatId, text: req.text,
+      ...(dest.businessConnectionId !== undefined && { business_connection_id: dest.businessConnectionId }),
+      ...(dest.topic !== undefined && { message_thread_id: dest.topic }),
       ...(quote && { reply_parameters: { message_id: Number(quote.split(":")[1]) } }) });
-    return this.receipt(sent?.message_id && chat + ":" + sent.message_id);
+    return this.receipt(sent?.message_id && dest.chatId + ":" + sent.message_id);
   }
 }

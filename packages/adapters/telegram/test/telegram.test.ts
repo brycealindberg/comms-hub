@@ -15,8 +15,8 @@ function fixture() {
       { update_id: 8, message_reaction: { chat: message.chat, message_id: 5, user: message.from,
         old_reaction: [], new_reaction: [{ emoji: "⭐" }] } }] : { message_id: 6 } });
   } });
-  return { adapter, calls, sampleThreadExternalId: "42",
-    sampleSendRequest: { clientRequestId: "one", accountId: "default", externalThreadId: "42", replyToExternalId: "42:5", text: "Hi", isGroup: false } };
+  return { adapter, calls, sampleThreadExternalId: "42#biz:conn",
+    sampleSendRequest: { clientRequestId: "one", accountId: "default", externalThreadId: "42#biz:conn", replyToExternalId: "42:5", text: "Hi", isGroup: false } };
 }
 runAdapterConformanceSuite("telegram", fixture);
 test("Bot API scopes IDs to chats and maps quoted voice notes, reactions, read state and replies", async () => {
@@ -26,16 +26,64 @@ test("Bot API scopes IDs to chats and maps quoted voice notes, reactions, read s
   assert.match(adapter.manifest.displayMeta!.label!, /experimental/i);
   assert.equal(adapter.syncCursor, "9");
   assert.equal(events[1]?.kind, "message.reaction");
-  const [message] = (await adapter.fetchThreadHistory("42")).messages;
+  const [message] = (await adapter.fetchThreadHistory("42#biz:conn")).messages;
   assert.equal(message?.attachments[0]?.externalId, "file");
   assert.equal(message?.replyTo?.id, "42:4");
-  assert.equal(adapter.listThreads()[0]?.externalId, "42");
+  assert.equal(adapter.listThreads()[0]?.externalId, "42#biz:conn");
   assert.equal(adapter.search("sample").length, 1);
-  await adapter.markRead("42");
+  await adapter.markRead("42#biz:conn");
   assert.equal(calls.at(-1)?.method, "readBusinessMessage");
   await adapter.send(sampleSendRequest);
   assert.deepEqual(calls.at(-1)?.body.reply_parameters, { message_id: 5 });
+  assert.equal(calls.at(-1)?.body.business_connection_id, "conn");
   assert.equal((await adapter.send({ ...sampleSendRequest, clientRequestId: "two", replyToExternalId: "11:5" })).outcome, "failed_before_send");
+});
+
+test("Bot API binds forum topics and business connections to thread destinations without cross-topic leaks", async () => {
+  const calls: { method: string; body: Record<string, unknown> }[] = [];
+  const adapter = new TelegramAdapter({
+    botToken: "fake",
+    allowSends: true,
+    allowGroupSends: true,
+    fetchImpl: async (url, init) => {
+      const method = String(url).split("/").at(-1)!;
+      calls.push({ method, body: JSON.parse(String(init?.body)) });
+      if (method === "getUpdates") {
+        return Response.json({
+          ok: true,
+          result: [
+            { update_id: 1, message: { message_id: 10, message_thread_id: 111, date: 1700000001, chat: { id: -100123, type: "supergroup", title: "Ops" }, from: { id: 1, first_name: "Ana" }, text: "Topic 111 question" } },
+            { update_id: 2, message: { message_id: 11, message_thread_id: 222, date: 1700000002, chat: { id: -100123, type: "supergroup", title: "Ops" }, from: { id: 2, first_name: "Bob" }, text: "Topic 222 chatter" } },
+          ],
+        });
+      }
+      return Response.json({ ok: true, result: { message_id: 12 } });
+    },
+  });
+  const events = [];
+  for await (const ev of adapter.syncSince(null)) events.push(ev);
+  assert.equal(events.length, 2);
+  assert.equal(adapter.listThreads().length, 2);
+  const res = await adapter.send({
+    clientRequestId: "topic-111-reply",
+    accountId: "default",
+    externalThreadId: "-100123#topic:111",
+    text: "Reply in topic 111",
+    isGroup: true,
+  });
+  assert.equal(res.outcome, "sent");
+  assert.equal(calls.at(-1)?.body.chat_id, "-100123");
+  assert.equal(calls.at(-1)?.body.message_thread_id, 111);
+  // Quoting a message from topic 222 while sending to topic 111 must be refused
+  const crossQuote = await adapter.send({
+    clientRequestId: "topic-cross-quote",
+    accountId: "default",
+    externalThreadId: "-100123#topic:111",
+    replyToExternalId: "-100123:11",
+    text: "Wrong topic quote",
+    isGroup: true,
+  });
+  assert.equal(crossQuote.outcome, "failed_before_send");
 });
 
 test("Bot API downloads audio with the configured byte limit", async () => {

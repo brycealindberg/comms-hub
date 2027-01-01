@@ -160,11 +160,13 @@ export function NewChatDialog({ client, channels, onClose, onOpenThread }: NewCh
                       <strong>{formatChannelLabel(option.channel)}</strong> {option.address}
                       <p className="text-xs text-muted-foreground">{option.reason || option.accountLabel || option.accountId}</p>
                     </div>
-                    {option.available ? (
+                    {option.threadId ? (
+                      <Button variant="outline" onClick={() => onOpenThread(option.threadId!)}>Open chat</Button>
+                    ) : option.available ? (
                       <Button variant="outline" onClick={() => { setChoice(option); setSubject(""); }}>
-                        {option.threadId ? "Reply" : "Choose"}
+                        Choose
                       </Button>
-                    ) : option.threadId && <Button variant="outline" onClick={() => onOpenThread(option.threadId!)}>Open chat</Button>}
+                    ) : null}
                   </div>
                 ))}
               </div>

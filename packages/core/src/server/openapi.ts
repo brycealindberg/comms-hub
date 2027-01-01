@@ -799,7 +799,7 @@ export function buildOpenApiDocument(version: string): OpenApiDocument {
           description:
             "Verify X-Comms-Hub-Signature-256 as sha256= plus the hex HMAC-SHA256 of the raw body, keyed with the " +
             "signing secret. The body repeats the delivery ID and timestamp, so the signature covers both. Network " +
-            "errors and 5xx responses are retried, up to 3 attempts with the same delivery ID.",
+            "errors, 429 (honoring Retry-After), and 5xx responses are retried, up to 3 attempts with the same delivery ID.",
           security: [],
           parameters: [
             header("X-Comms-Hub-Signature-256", "sha256=<hex>"), header("X-Comms-Hub-Event", "Event type."),

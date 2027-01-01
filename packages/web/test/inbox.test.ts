@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { NewChatOption, PrepareNewChatResponse } from "@comms-hub/contracts";
+import type { AdapterHealth, NewChatOption, PrepareNewChatResponse } from "@comms-hub/contracts";
+import { composerAvailability } from "../src/components/comms/drafts.ts";
 import { checkChatTarget, matchesRecipient, newChatRequest } from "../src/components/comms/newChat.ts";
 import { filterSnippets, isSnippetShortcut, readSnippets } from "../src/components/comms/snippets.ts";
 import { threadOffsets, threadWindow } from "../src/components/comms/threadWindow.ts";
@@ -71,4 +72,50 @@ test("thread windows preserve small lists and bound work at both ends of a long 
   assert.ok(mid.start < 5000 && mid.end > 5005 && mid.end - mid.start < 30);
   assert.equal(threadWindow(offsets, offsets.at(-1)!, 600).end, rows.length);
   assert.equal(threadWindow(offsets, -10, 600).start, 0);
+});
+
+test("composer allows normal sends when allowSends is true even if quoted replies are unsupported", () => {
+  const health: AdapterHealth = {
+    channel: "whatsapp",
+    hostAffinity: "cloud",
+    status: "connected",
+    allowSends: true,
+    allowGroupSends: false,
+    lastSyncAt: null,
+    lastError: null,
+    queueDepth: 0,
+    capabilities: {
+      reply: false,
+      react: false,
+      edit: false,
+      delete: false,
+      markRead: false,
+      attachments: false,
+      voiceNotes: false,
+      subject: false,
+      threads: false,
+      realtime: false,
+      groupSend: false,
+    },
+  };
+  const thread = { id: "thr_wa", channel: "whatsapp" as const, isGroup: false };
+  const normal = composerAvailability({
+    thread, health, replyTo: null, filesCount: 0, voice: false, canVoice: false, all: false, subject: "", cc: "",
+  });
+  assert.equal(normal.notice, "");
+  assert.equal(normal.invalid, "");
+
+  const quoted = composerAvailability({
+    thread,
+    health,
+    replyTo: { threadId: "thr_wa", deleted: false },
+    filesCount: 0,
+    voice: false,
+    canVoice: false,
+    all: false,
+    subject: "",
+    cc: "",
+  });
+  assert.equal(quoted.notice, "");
+  assert.match(quoted.invalid, /quoted replies/i);
 });

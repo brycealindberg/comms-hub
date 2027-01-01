@@ -23,7 +23,7 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
-import { clearSentDraft, newerMessages, readDraft, saveDraft, subscribeDrafts, type Draft } from "./drafts";
+import { clearSentDraft, composerAvailability, newerMessages, readDraft, saveDraft, subscribeDrafts, type Draft } from "./drafts";
 import { tooManyFiles } from "./attachFiles";
 import { EmojiPickerPopover } from "./EmojiPickerPopover";
 import { FileChips } from "./FileChips";
@@ -155,30 +155,18 @@ function Editor({
   const [locked, setLocked] = useState<PrepareInput | null>(null);
   const presets = features?.voicePresets ?? [];
   const preset = presets.find((v) => v.id === presetId) ?? presets[0];
-  const canVoice = c?.voiceNotes && features?.ttsEnabled;
-  const notice =
-    !health || health.channel !== thread.channel
-      ? "Waiting for channel permissions."
-      : !health.allowSends
-        ? "Read only. Sending is disabled for this channel."
-        : thread.isGroup && (!health.allowGroupSends || !c?.groupSend)
-          ? "Read only. Group sends are disabled."
-          : !c?.reply
-            ? "This channel does not support replies."
-            : "";
-  const invalid =
-    notice ||
-    (replyTo && (replyTo.threadId !== thread.id || replyTo.deleted)
-      ? "Clear the unavailable reply target."
-      : files.length && !c?.attachments
-        ? "Remove files to continue."
-        : voice && !canVoice
-          ? "Voice notes unavailable. Turn voice off."
-          : all && !c?.replyAll
-            ? "Reply all is unavailable. Select Reply."
-            : !c?.subject && (subject || cc || all)
-              ? "Email fields are no longer supported. Clear them to continue."
-              : "");
+  const canVoice = Boolean(c?.voiceNotes && features?.ttsEnabled);
+  const { notice, invalid } = composerAvailability({
+    thread,
+    health,
+    replyTo,
+    filesCount: files.length,
+    voice,
+    canVoice,
+    all,
+    subject,
+    cc,
+  });
   const busy =
     uploading.length > 0 ||
     composer.preparing ||

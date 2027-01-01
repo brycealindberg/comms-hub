@@ -1523,8 +1523,12 @@ export class CommsHub {
       if (!opened) throw new HubError(409, "new_chat_unavailable", ALSO_HOLDS_OTHERS);
       threadId = opened.id;
     }
+    const existingSince = option.threadId
+      ? (req.sinceMessageId ?? this.store.getLatestMessage(threadId)?.id)
+      : undefined;
     const prepared = await this.prepareMessage({
       threadId, text: req.text, attachmentIds: req.attachmentIds, profileId: req.profileId, source: req.source,
+      ...(existingSince && { sinceMessageId: existingSince }),
       ...(!option.threadId && { subject: req.subject }),
     });
     return { ...prepared, address, accountId, newChat: !option.threadId };

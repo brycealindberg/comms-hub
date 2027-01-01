@@ -31,6 +31,7 @@ export interface WhatsAppAdapterConfig {
   readonly defaultMessageLimit?: number;
   readonly maxAudioBytes?: number;
   readonly fetchImpl?: FetchLike;
+  readonly now?: () => number;
 }
 
 interface WaShimHealthResponse {
@@ -397,7 +398,9 @@ export class WhatsAppAdapter implements ChannelAdapter {
   private readonly maxAudioBytes: number;
   private readonly historyRequests = new HistoryRequests();
   private readonly fetchImpl: FetchLike;
+  private readonly now: () => number;
   private readonly idempotencyCache = new Map<string, CachedSendEntry>();
+  private readonly lastChatMeta = new Map<string, { messageCount: number | null; lastMessage: string | null }>();
   private failedRooms = 0;
   private lastSyncAt: number | null = null;
   private lastError: string | null = null;
@@ -413,6 +416,7 @@ export class WhatsAppAdapter implements ChannelAdapter {
     this.defaultMessageLimit = Math.max(1, config.defaultMessageLimit ?? 50);
     this.maxAudioBytes = config.maxAudioBytes ?? 25 * 1024 * 1024;
     this.fetchImpl = config.fetchImpl ?? fetch;
+    this.now = config.now ?? (() => Date.now());
 
     this.manifest = {
       id: "whatsapp",
@@ -631,7 +635,17 @@ export class WhatsAppAdapter implements ChannelAdapter {
 
       const fetchTarget = isMatrixRoomId(rawId) ? rawId : normalizeWhatsAppJid(chat.jid);
       const sinceMs = checkpoints.since(fetchTarget);
-      if (chatLastMs > 0 && chatLastMs <= sinceMs) return;
+      const prevMeta = this.lastChatMeta.get(fetchTarget);
+      const currCount = typeof chat.messageCount === "number" ? chat.messageCount : null;
+      const currLastMsg = typeof chat.lastMessage === "string" ? chat.lastMessage : null;
+      const metaChanged =
+        (currCount !== null && prevMeta !== undefined && prevMeta.messageCount !== null && currCount > prevMeta.messageCount) ||
+        (currLastMsg !== null && prevMeta !== undefined && prevMeta.lastMessage !== null && currLastMsg !== prevMeta.lastMessage);
+      const withinSameSecondWindow = Math.abs(this.now() - chatLastMs) <= 10_000;
+      if (chatLastMs > 0 && (chatLastMs < sinceMs || (chatLastMs === sinceMs && !withinSameSecondWindow && !metaChanged))) {
+        return;
+      }
+      this.lastChatMeta.set(fetchTarget, { messageCount: currCount, lastMessage: currLastMsg });
       const msgRes = await this.historyRequests.read(this.accountId, () => this.fetchImpl(
         `${this.shimBaseUrl}/chats/${encodeURIComponent(fetchTarget)}/messages?limit=${this.defaultMessageLimit}`,
         {
@@ -656,8 +670,9 @@ export class WhatsAppAdapter implements ChannelAdapter {
         const rawMsg = rawMessages[i];
         if (!rawMsg) continue;
         const mapped = this.mapMessage(rawMsg, threadExternalId, title, i);
-        if (sinceMs > 0 && mapped.ts > 0 && mapped.ts <= sinceMs) {
-          continue;
+        if (sinceMs > 0 && mapped.ts > 0) {
+          if (mapped.ts < sinceMs) continue;
+          if (checkpoints.hasSeen(fetchTarget, mapped.ts, mapped.externalId)) continue;
         }
 
         const { id: _id, threadId: _threadId, ...messageBody } = mapped;
@@ -685,7 +700,9 @@ export class WhatsAppAdapter implements ChannelAdapter {
       }
       if (!result.value) continue;
       for (const event of result.value.events) {
-        if (event.kind === "message.upserted") checkpoints.advance(result.value.key, event.message.ts);
+        if (event.kind === "message.upserted") {
+          checkpoints.advance(result.value.key, event.message.ts, event.message.externalId);
+        }
         if (pending) yield pending;
         pending = event;
       }

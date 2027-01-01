@@ -1,4 +1,4 @@
-import type { CommsAttachment, CommsMessage } from "@comms-hub/contracts";
+import type { AdapterHealth, CommsAttachment, CommsMessage, CommsThread } from "@comms-hub/contracts";
 
 export interface Draft {
   text: string;
@@ -57,4 +57,43 @@ export function newerMessages(messages: readonly CommsMessage[], marker: string)
   if (!marker) return [];
   const index = messages.findIndex(m => m.id === marker);
   return messages.slice(index + 1);
+}
+
+export function composerAvailability(input: {
+  thread: Pick<CommsThread, "id" | "channel" | "isGroup">;
+  health?: AdapterHealth;
+  replyTo?: Pick<CommsMessage, "threadId" | "deleted"> | null;
+  filesCount: number;
+  voice: boolean;
+  canVoice: boolean;
+  all: boolean;
+  subject: string;
+  cc: string;
+}): { notice: string; invalid: string } {
+  const { thread, health, replyTo, filesCount, voice, canVoice, all, subject, cc } = input;
+  const c = health?.capabilities;
+  const notice =
+    !health || health.channel !== thread.channel
+      ? "Waiting for channel permissions."
+      : !health.allowSends
+        ? "Read only. Sending is disabled for this channel."
+        : thread.isGroup && (!health.allowGroupSends || !c?.groupSend)
+          ? "Read only. Group sends are disabled."
+          : "";
+  const invalid =
+    notice ||
+    (replyTo && (replyTo.threadId !== thread.id || replyTo.deleted)
+      ? "Clear the unavailable reply target."
+      : replyTo && !c?.reply
+        ? "This channel does not support quoted replies. Clear the reply target."
+        : filesCount && !c?.attachments
+          ? "Remove files to continue."
+          : voice && !canVoice
+            ? "Voice notes unavailable. Turn voice off."
+            : all && !c?.replyAll
+              ? "Reply all is unavailable. Select Reply."
+              : !c?.subject && (subject || cc || all)
+                ? "Email fields are no longer supported. Clear them to continue."
+                : "");
+  return { notice, invalid };
 }
