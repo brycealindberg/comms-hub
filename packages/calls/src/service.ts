@@ -90,18 +90,8 @@ export class CallsService {
 
   async handleMatrixEvent(input: unknown) {
     const event = this.source("matrix-rtc")?.normalize(input);
-    if (!event) return;
-    if (!input || typeof input !== "object" || !("room_id" in input) || typeof input.room_id !== "string") {
-      return this.handleEvent(event);
-    }
-    const room = input.room_id;
-    const existing = this.store.findOpen(event.sourceId, room);
-    if (existing && event.type !== "ring") {
-      if (existing.contact !== event.contact || event.type === "answer") return;
-      if (event.externalId !== room && existing.matrixCallId && event.externalId !== existing.matrixCallId) return;
-    }
-    return this.handleEvent({ ...event, externalId: room,
-      matrixCallId: event.externalId === room ? undefined : event.externalId });
+    if (!event || event.type === "answer") return;
+    return this.handleEvent(event);
   }
 
   async handleEvent(event: CallEvent): Promise<Call | undefined> {
@@ -109,12 +99,17 @@ export class CallsService {
     const source = "source:" + sourceId;
     const seen = this.store.eventCall(source, eventId);
     if (seen) return seen;
-    const existing = this.store.findOpen(sourceId, externalId);
+    const open = this.store.openCalls(sourceId, externalId);
+    if (!event.matrixCallId && open.length > 1) return;
+    const existing = event.matrixCallId
+      ? open.find(call => call.matrixCallId === event.matrixCallId)
+        ?? (type === "ring" ? open.find(call => !call.matrixCallId) : undefined)
+      : open[0];
     if (type === "ring") {
       const call = this.store.transaction(() => {
         const call = existing ?? this.store.createCall({ sourceId, externalId, contact, direction: "incoming" });
         this.store.recordEvent(source, eventId, call.id);
-        if (!existing && event.matrixCallId) {
+        if (!call.matrixCallId && event.matrixCallId) {
           return this.store.bindMatrixCall(call.id, event.matrixCallId);
         }
         return call;
@@ -122,10 +117,11 @@ export class CallsService {
       if (!existing) await this.notify(this.publish(call), "notifyIncomingCall");
       return call;
     }
-    if (!existing) return;
+    if (!existing || (sourceId === "matrix-rtc" && existing.contact !== contact)) return;
     return this.serialize(existing.id, async () => {
       const call = this.store.requireCall(existing.id);
       if (call.endedAt !== null || this.store.eventCall(source, eventId)) return call;
+      if (sourceId === "matrix-rtc" && !event.matrixCallId && this.store.findOpen(sourceId, externalId)?.id !== call.id) return;
       if (type === "answer") {
         const updated = this.store.transaction(() => {
           this.store.recordEvent(source, eventId, call.id);
@@ -205,7 +201,7 @@ export class CallsService {
   confirmConsent(id: string, notice: unknown) {
     return this.serialize(id, async () => {
       const call = this.store.requireCall(id);
-      if (!this.options.recorder || call.recordingStatus === "failed" || call.state !== "active" || call.endedAt !== null) {
+      if (!this.options.recorder || call.recordingStatus || call.state !== "active" || call.endedAt !== null) {
         throw new CallError(409, "Recording unavailable");
       }
       if (notice !== this.notice(call)) throw new CallError(400, "Confirm the required notice");
@@ -267,11 +263,13 @@ export class CallsService {
       if (event) this.store.recordEvent(event.source, event.eventId, id);
       if (reason === "fail" || call.recordingStatus === "failed") return this.store.transition(id, "failed");
       if (state === "ringing") return this.store.transition(id, reason === "decline" ? "declined" : "missed");
-      if (state === "recording") return this.store.finishRecording(id);
+      if (state === "recording" || call.recordingStatus === "processing") return this.store.finishRecording(id);
       return this.store.transition(id, "completed");
     });
     await this.notify(this.publish(ended), "notifyCallEnded");
-    if (ended.state === "completed") await this.options.onCallCompleted?.({ call: ended, recordings: [] });
+    if (ended.state === "completed" && ended.recordingStage !== "ingested") {
+      await this.options.onCallCompleted?.({ call: ended, recordings: [] });
+    }
     return ended;
   }
 
@@ -316,7 +314,7 @@ export class CallsService {
       if (retryable && this.store.eventCall("recording-complete", id)) return call;
       const { recorder, transcriber, onCallCompleted } = this.options;
       const stage = call.recordingStage;
-      const resume = retryable && stage && stage !== "ingested" && call.endedAt !== null;
+      const resume = retryable && stage && stage !== "ingested";
       if (call.state !== "recording" && !resume) throw new CallError(409, "Recording not expected");
       const persisted = resume && (stage === "audio_persisted" || stage === "transcribed");
       const recordings = persisted && this.mediaDir
@@ -325,22 +323,22 @@ export class CallsService {
       if (recordings.reduce((bytes, track) => bytes + track.audio.size, 0) > this.maxRecordingBytes) {
         throw new CallError(413, "Recording too large");
       }
-      if (call.endedAt === null) await this.finish(call, "hangup", true);
       if (!persisted && this.mediaDir) await persistAudio(this.mediaDir, id, recordings);
-      call = this.store.transaction(() => {
-        if (!persisted) {
+      if (!persisted) {
+        call = this.store.transaction(() => {
           this.store.saveTracks(id, recordings.map(({ name, speaker, audio, startedAtMs = 0 }) =>
             ({ name, speaker, size: audio.size, startedAtMs })));
-        }
-        return this.store.checkpoint(id, stage === "transcribed" ? stage : "audio_persisted");
-      });
-      this.publish(call);
+          return this.store.checkpoint(id, "audio_persisted");
+        });
+        this.publish(call);
+      }
       try {
         if (stage !== "transcribed") {
           const transcript = transcriber ? await transcribe(transcriber, recordings) : undefined;
           call = this.store.checkpoint(id, "transcribed", transcript);
         }
-        await onCallCompleted?.({ call: { ...call, state: "completed", recordingStatus: "completed" }, recordings });
+        await onCallCompleted?.({ call: { ...call, state: call.endedAt === null ? "active" : "completed",
+          recordingStatus: "completed" }, recordings });
       } catch (error) {
         if (!retryable) this.publish(this.store.failCapture(id));
         throw error;

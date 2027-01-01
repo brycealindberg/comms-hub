@@ -3,8 +3,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { database } from "./contractorHelpers.ts";
 import { credentials, decode, webhookToken } from "../../calls/test/fixtures.ts";
 import { MatrixAdapter } from "@comms-hub/adapter-sdk";
+import { CallsAdapter } from "@comms-hub/adapter-calls";
 import { createHubServer, createMemoryHub, validateConfig, type CallsConfig } from "../src/index.ts";
 
 const owner = "owner-test";
@@ -284,17 +286,32 @@ test("inbox retry after commit reuses the mix and indexed message without repeat
   const upload = () => request(path + "/recording-complete", key, recording(call.id), { "idempotency-key": call.id });
   const ingest = hub.ingestInboundEvent.bind(hub);
   const ids = new Set<string>();
+  const register = hub.media.registerCallMix.bind(hub.media);
   let attempts = 0;
+  hub.media.registerCallMix = async (...args) => {
+    attempts++;
+    const mix = await register(...args);
+    ids.add(mix.id);
+    return mix;
+  };
+  const notices: string[] = [];
+  hub.broker.subscribe(undefined, event => {
+    if (event.kind === "message.created" || event.kind === "message.updated") notices.push(event.kind);
+  });
+  let ingests = 0;
   hub.ingestInboundEvent = event => {
-    if (event.kind === "message.upserted") ids.add(event.message.attachments[0]!.id);
     const result = ingest(event);
-    if (++attempts === 1) throw new Error("lost acknowledgement");
+    if (++ingests === 1) throw new Error("lost acknowledgement");
     return result;
   };
   assert.equal((await upload()).status, 500);
   assert.equal((await upload()).status, 200);
   assert.equal((await upload()).status, 200);
+  assert.equal((await (await request(path)).json()).state, "active");
+  assert.equal((await request(path + "/end", owner, {})).status, 200);
   assert.equal(attempts, 2);
+  assert.equal(ingests, 1);
+  assert.deepEqual(notices, ["message.created"]);
   assert.equal(ids.size, 1);
   assert.equal(transcribed.length, 2);
   assert.equal((await (await request(path)).json()).state, "completed");
@@ -304,6 +321,11 @@ test("inbox retry after commit reuses the mix and indexed message without repeat
   assert.equal(messages.length, 1);
   assert.equal(messages[0]!.attachments.length, 1);
   assert.ok(ids.has(messages[0]!.attachments[0]!.id));
+  const rows = database(hub).prepare("SELECT id, message_id FROM attachments WHERE external_id = ?")
+    .all("livekit:" + call.id);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]!.id, messages[0]!.attachments[0]!.id);
+  assert.equal(rows[0]!.message_id, messages[0]!.id);
 });
 
 test("Matrix sync forwards caller cancellation from timeline and state", async t => {
@@ -341,4 +363,51 @@ test("Matrix sync forwards caller cancellation from timeline and state", async t
     assert.equal(call!.state, i % 2 ? "missed" : "ringing");
     assert.equal(call!.endedAt !== null, Boolean(i % 2));
   }
+});
+
+test("imported LiveKit transcript replaces the pending text and search index", async t => {
+  const { hub } = await setup(t);
+  const adapter = new CallsAdapter({});
+  const upsert = async (text: string, status: string) => {
+    const [event] = await adapter.handleWebhook({ channel: "calls", headers: {},
+      body: { id: "import", source: "livekit", participants: ["Studio"], ts: Date.now(), text, status } });
+    return hub.ingestInboundEvent(event!);
+  };
+  const initial = await upsert("Placeholder", "pending");
+  const updated = await upsert("Final transcript", "completed");
+  assert.equal(updated.thread?.id, initial.thread!.id);
+  const { messages } = hub.getThreadMessages(initial.thread!.id);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0]!.text, "Final transcript");
+  assert.equal(hub.search({ q: "Placeholder", channel: "calls" }).hits.length, 0);
+  assert.equal(hub.search({ q: "Final", channel: "calls" }).hits.length, 1);
+});
+
+test("recording completion updates a placeholder and reuses its mix on retry", async t => {
+  const { request, create, hub } = await setup(t);
+  const path = await create();
+  const { call } = await (await request(path + "/join", owner, {})).json();
+  const upload = () => request(path + "/recording-complete", key, recording(call.id), { "idempotency-key": call.id });
+  const ingest = hub.ingestInboundEvent.bind(hub);
+  const ids: string[] = [];
+  hub.ingestInboundEvent = event => {
+    if (event.kind === "message.upserted") {
+      ids.push(event.message.attachments[0]!.id);
+      if (ids.length === 1) {
+        ingest({ ...event, message: { ...event.message, text: "Placeholder", attachments: [] } });
+        throw new Error("lost acknowledgement");
+      }
+    }
+    return ingest(event);
+  };
+  assert.equal((await upload()).status, 500);
+  assert.equal((await upload()).status, 200);
+  assert.equal(ids.length, 2);
+  assert.equal(ids[0], ids[1]);
+  const { hits } = hub.search({ q: "Telescope", channel: "calls" });
+  assert.equal(hits.length, 1);
+  const { messages } = hub.getThreadMessages(hits[0]!.message.threadId);
+  assert.equal(messages.length, 1);
+  assert.deepEqual(messages[0]!.attachments.map(a => a.id), [ids[0]]);
+  assert.match(messages[0]!.text, /Telescope/);
 });

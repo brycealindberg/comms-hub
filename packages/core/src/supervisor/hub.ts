@@ -773,10 +773,6 @@ export class CommsHub {
     thread: CommsThread | null; ingested: boolean; created?: boolean;
   } {
     if (ev.kind === "message.delivered") return this.confirmDelivery(ev);
-    if (ev.kind === "message.upserted" && ev.channel === "calls" && ev.message.externalId.startsWith("livekit:")) {
-      const existing = this.store.findExternalMessage(ev.channel, ev.accountId, ev.message.externalId);
-      if (existing) return { thread: this.store.getThread(String(existing.thread_id)), ingested: false };
-    }
     if (this.transcriptions && ev.kind === "message.upserted" && !ev.message.isFromMe && !ev.message.deleted) {
       const attachments = ev.message.attachments.map(a => {
         if (a.transcript || !a.mime?.startsWith("audio/") ||

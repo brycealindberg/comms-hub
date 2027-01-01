@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { CallsService, CallsStore, createCallsRouter, MatrixRtcJwtFocus,
+import { CallsService, CallsStore, createCallsRouter, MatrixRtcCallSource, MatrixRtcJwtFocus,
   PerTrackWhisperTranscriber, type CallScope } from "../src/index.ts";
 import { credentials, decode, form, livekit, ring } from "./fixtures.ts";
 
@@ -15,7 +15,7 @@ async function setup(t: TestContext, maxRecordingBytes?: number) {
   const media = livekit();
   const transcriber = new PerTrackWhisperTranscriber({ endpoint: "https://example.test",
     fetch: async () => Response.json({ segments: [{ start: 0, end: 1, text: "hello" }] }) });
-  const service = new CallsService({ mediaDir, maxRecordingBytes, store, media, transcriber });
+  const service = new CallsService({ sources: [new MatrixRtcCallSource()], mediaDir, maxRecordingBytes, store, media, transcriber });
   const requests: string[] = [];
   const focus = new MatrixRtcJwtFocus({
     matrixHomeservers: { "example.test": "https://matrix.test" }, serviceToken: "bot",
@@ -195,6 +195,60 @@ test("delivery resumes across a crash between audio rename and the database chec
   const changed = form();
   changed.set("call.ogg", new Blob(["OggSfake.ogg"]));
   await assert.rejects(service.deliverRecording(id, changed), { status: 409 });
+  assert.equal(service.store.requireCall(id).endedAt, null);
+  await service.hangup(id);
   assert.equal((await service.deliverRecording(id, form())).state, "completed");
   assert.equal(await readFile(join(mediaDir, id, "call.ogg"), "utf8"), "OggScall.ogg");
+});
+
+function matrixEvent(event_id: string, type: string, call_id?: string, slot_id?: string) {
+  return { event_id, type, room_id: input.room, sender: "@a:example.test",
+    content: { call_id, slot_id, notification_type: "ring" } };
+}
+
+const notification = "org.matrix.msc4075.rtc.notification";
+
+test("focus call ignores mismatched hangups both before and after the synced ring", async t => {
+  const { request, service } = await setup(t);
+  const grant = await request("/livekit/jwt/sfu/get", {}, JSON.stringify(input));
+  const id = decode((await grant.json()).jwt).video.room;
+  await service.handleMatrixEvent(matrixEvent("early", "m.call.hangup", "other"));
+  assert.equal(service.store.requireCall(id).state, "ringing");
+  const synced = await service.handleMatrixEvent(matrixEvent("ring", notification, "current"));
+  assert.equal(synced?.id, id);
+  assert.equal(synced?.matrixCallId, "current");
+  await service.join(id, "speaker");
+  await service.handleMatrixEvent(matrixEvent("late", "m.call.hangup", "other"));
+  assert.equal(service.store.requireCall(id).state, "active");
+  await service.handleMatrixEvent(matrixEvent("end", "m.call.hangup", "current"));
+  assert.equal(service.store.requireCall(id).state, "completed");
+});
+
+test("overlapping Matrix rings cancel independently and ambiguous cancellation is ignored", async t => {
+  const { service } = await setup(t);
+  const first = (await service.handleMatrixEvent(matrixEvent("one", notification, "first")))!;
+  const second = (await service.handleMatrixEvent(matrixEvent("two", notification, "second")))!;
+  assert.notEqual(first.id, second.id);
+  assert.equal((await service.handleMatrixEvent(matrixEvent("repeat", notification, "second")))?.id, second.id);
+  await service.handleMatrixEvent(matrixEvent("ambiguous", "m.call.hangup"));
+  assert.equal(service.store.requireCall(first.id).state, "ringing");
+  assert.equal(service.store.requireCall(second.id).state, "ringing");
+  await service.handleMatrixEvent(matrixEvent("end", "m.call.hangup", "second"));
+  assert.equal(service.store.requireCall(second.id).state, "missed");
+  assert.equal(service.store.requireCall(first.id).state, "ringing");
+  assert.equal(service.store.listCalls().length, 2);
+});
+
+test("focus and sync use one call for a custom MatrixRTC slot", async t => {
+  const { request, service } = await setup(t);
+  const slot = "m.call#custom";
+  const grant = await request("/livekit/jwt/sfu/get", {}, JSON.stringify({ ...input, slot_id: slot }));
+  const id = decode((await grant.json()).jwt).video.room;
+  const synced = await service.handleMatrixEvent(matrixEvent("ring", notification, "current", slot));
+  assert.equal(synced?.id, id);
+  assert.equal(service.store.listCalls().length, 1);
+  await service.handleMatrixEvent(matrixEvent("wrong-slot", "m.call.hangup", "current"));
+  assert.equal(service.store.requireCall(id).state, "ringing");
+  await service.handleMatrixEvent(matrixEvent("right-slot", "m.call.hangup", "current", slot));
+  assert.equal(service.store.requireCall(id).state, "missed");
 });

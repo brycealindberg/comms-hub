@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { CallsAdapter } from "@comms-hub/adapter-calls";
 import {
   ApnsVoipNotifier, CallsService, CallsStore, LiveKitMediaEngine, MatrixRtcCallSource,
@@ -59,15 +60,20 @@ function completionHandler(hub: CommsHub, mediaDir: string) {
       body: {
         id: call.id, source: "livekit", participants: [call.contact], ts: call.createdAt,
         direction: call.direction, durationSeconds: ((call.endedAt ?? call.createdAt) - call.createdAt) / 1000,
-        text: call.transcript?.text || "Recorded call with " + call.contact, status: call.state,
+        text: call.transcript?.text || "Recorded call with " + call.contact, status: call.recordingStatus ?? call.state,
       },
     });
     if (!event) throw new Error("Missing call message");
-    if (!mix) return void hub.ingestInboundEvent(event);
-    const attachment = await hub.media.registerCallMix(
+    const attachments = mix ? [await hub.media.registerCallMix(
       join(mediaDir, call.id, mix.name), mix.audio, event.message.externalId, call.transcript?.text || null,
-    );
-    hub.ingestInboundEvent({ ...event, message: { ...event.message, attachments: [attachment] } });
+    )] : [];
+    const message = { ...event.message, attachments };
+    const row = hub.store.findExternalMessage(event.channel, event.accountId, message.externalId);
+    const previous = row && hub.store.getMessageById(String(row.id));
+    if (previous && !previous.deleted && previous.text === message.text && previous.ts === message.ts &&
+        previous.sender === message.sender && isDeepStrictEqual(previous.extra, message.extra) &&
+        isDeepStrictEqual(previous.attachments, attachments)) return;
+    hub.ingestInboundEvent({ ...event, message });
   };
 }
 

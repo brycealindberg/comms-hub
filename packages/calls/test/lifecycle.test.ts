@@ -92,6 +92,7 @@ test("consent override reaches recorder once on concurrent join, duplicate uploa
   assert.equal(service.store.requireCall(id).state, "active");
   await Promise.all([service.join(id, "bob"), service.join(id, "other")]);
   await assert.rejects(service.decline(id), { status: 409 });
+  await service.hangup(id);
   const results = await Promise.allSettled([service.ingest(id, form()), service.ingest(id, form())]);
   assert.deepEqual(results.map(r => r.status), ["fulfilled", "rejected"]);
   assert.deepEqual(log, ["beep", "stop", "completed"]);
@@ -118,6 +119,7 @@ test("invalid native ingest leaves the call intact, STT failure becomes terminal
   invalid.set("local.ogg", new Blob(["wrong"]));
   await assert.rejects(service.ingest(call.id, invalid), { status: 400 });
   assert.equal(service.store.requireCall(call.id).endedAt, null);
+  await service.hangup(call.id);
   await assert.rejects(service.ingest(call.id, form()), /503/);
   assert.equal(service.store.requireCall(call.id).state, "failed");
 });
@@ -145,6 +147,7 @@ test("recorder retries Whisper from persisted tracks after restart", async t => 
   const service = setup(t, { mediaDir, transcriber });
   const { id } = (await service.handleEvent(ring))!;
   await service.join(id, "speaker", true);
+  await service.hangup(id);
   await assert.rejects(service.deliverRecording(id, form()), /503/);
   assert.equal(service.store.requireCall(id).state, "transcribing");
   offline = false;
@@ -187,4 +190,89 @@ test("ring expiry marks abandoned calls missed with an end time", async t => {
   const missed = service.store.requireCall(call.id);
   assert.equal(missed.state, "missed");
   assert.ok(missed.endedAt);
+});
+
+for (const upload of ["deliverRecording", "ingest"] as const) {
+  test(upload + " saves audio without disconnecting an active call or duplicating completion", async t => {
+    const requests: string[] = [];
+    const completions: string[] = [];
+    const service = setup(t, {
+      media: livekit(requests),
+      onCallCompleted({ call }) {
+        assert.equal(call.endedAt, null);
+        assert.equal(call.state, "active");
+        completions.push(call.id);
+      },
+    });
+    const { id } = (await service.handleEvent(ring))!;
+    await service.join(id, "speaker", true);
+    const delivered = await service[upload](id, form());
+    assert.equal(delivered.recordingStatus, "completed");
+    assert.equal(delivered.recordingStage, "ingested");
+    assert.equal(delivered.state, "active");
+    assert.equal(delivered.endedAt, null);
+    assert.deepEqual(requests.map(url => url.split("/").pop()), ["CreateRoom"]);
+    const saved = service.store.getCallWithTracks(id)!;
+    assert.equal(saved.tracks.length, 3);
+    assert.match(saved.transcript!.text, /hello/);
+    if (upload === "deliverRecording") await service.deliverRecording(id, form());
+    const ended = await service.hangup(id);
+    assert.ok(ended.endedAt);
+    assert.equal(ended.state, "completed");
+    assert.equal(ended.recordingStatus, "completed");
+    assert.deepEqual(ended.transcript, saved.transcript);
+    assert.deepEqual(service.store.getCallWithTracks(id)!.tracks, saved.tracks);
+    assert.deepEqual(requests.map(url => url.split("/").pop()), ["CreateRoom", "DeleteRoom"]);
+    assert.deepEqual(completions, [id]);
+  });
+}
+
+test("sustained Whisper retries cannot postpone the processing timeout", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const service = setup(t, { transcriber: new PerTrackWhisperTranscriber({ endpoint: "https://example.test",
+    fetch: async () => new Response(null, { status: 503 }) }) });
+  const { id } = (await service.handleEvent(ring))!;
+  await service.join(id, "speaker", true);
+  await service.hangup(id);
+  const persistedAt = now;
+  for (let i = 0; i < 5; i++) {
+    await assert.rejects(service.deliverRecording(id, form()), /503/);
+    assert.equal(service.store.requireCall(id).recordingUpdatedAt, persistedAt);
+    await service.reconcileStaleRecordings(now, now - 3600000);
+    if (i < 4) assert.equal(service.store.requireCall(id).recordingStatus, "processing");
+    now += 1000000;
+  }
+  const timedOut = service.store.requireCall(id);
+  assert.equal(timedOut.recordingStatus, "failed");
+  assert.equal(timedOut.recordingStage, "audio_persisted");
+  assert.ok(timedOut.recordingUpdatedAt! > persistedAt);
+});
+
+test("hangup during a retry preserves the processing checkpoint and a later delivery completes once", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let attempts = 0;
+  const service = setup(t, {
+    onCallCompleted() {
+      if (++attempts === 1) throw new Error("offline");
+    },
+  });
+  const { id } = (await service.handleEvent(ring))!;
+  await service.join(id, "speaker", true);
+  await assert.rejects(service.deliverRecording(id, form()), /offline/);
+  const pending = service.store.requireCall(id);
+  assert.equal(pending.state, "active");
+  assert.equal(pending.recordingStage, "transcribed");
+  assert.equal(pending.recordingStatus, "processing");
+  now += 5000;
+  const ended = await service.hangup(id);
+  assert.equal(ended.endedAt, now);
+  assert.equal(ended.state, "transcribing");
+  assert.equal(ended.recordingUpdatedAt, pending.recordingUpdatedAt);
+  assert.equal(attempts, 1);
+  const completed = await service.deliverRecording(id, form());
+  assert.equal(completed.state, "completed");
+  assert.deepEqual(completed.transcript, pending.transcript);
+  assert.equal(attempts, 2);
 });

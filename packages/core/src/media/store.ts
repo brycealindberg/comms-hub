@@ -86,12 +86,18 @@ export class MediaStore {
   async registerCallMix(path: string, audio: Blob, externalId: string, transcript: string | null) {
     const hash = createHash("sha256");
     for await (const chunk of audio.stream()) hash.update(chunk);
-    const id = "att_" + createHash("sha256").update(externalId).digest("hex");
-    const existing = this.store.getAttachment(id);
+    const sha256 = hash.digest("hex");
+    const mixId = "att_" + createHash("sha256").update(externalId).digest("hex");
+    const existing = this.store.getAttachment(mixId) ?? this.store.findCallMix(externalId, path);
+    const id = existing?.id ?? mixId;
+    const attachment = {
+      id, name: "call.ogg", mime: "audio/ogg", size: audio.size, externalId,
+      transcript, transcriptStatus: transcript ? "ok" : "off", url: `/api/attachments/${encodeURIComponent(id)}`,
+    } satisfies CommsAttachment;
+    if (existing?.sha256 === sha256 && existing.storagePath === path && existing.externalId === externalId &&
+        existing.transcript === transcript && existing.transcriptStatus === attachment.transcriptStatus) return attachment;
     return this.store.saveAttachment({
-      id, name: "call.ogg", mime: "audio/ogg", size: audio.size,
-      storagePath: path, sha256: hash.digest("hex"), externalId, messageId: existing?.messageId ?? null,
-      transcript, transcriptStatus: transcript ? "ok" : "off", createdAt: Date.now(),
+      ...attachment, storagePath: path, sha256, messageId: existing?.messageId ?? null, createdAt: Date.now(),
     });
   }
 

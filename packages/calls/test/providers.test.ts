@@ -66,9 +66,10 @@ test("MatrixRTC room-scoped calls, legacy invites, membership and hangup normali
   const notification = "org.matrix.msc4075.rtc.notification";
   assert.deepEqual(normalize(notification, { call_id: "", notification_type: "ring" }), ring);
   assert.equal(normalize(notification, { notification_type: "notification" }), null);
-  assert.deepEqual(normalize("m.call.invite", { call_id: "id" }), { ...ring, externalId: "id" });
+  assert.deepEqual(normalize("m.call.invite", { call_id: "id" }), { ...ring, matrixCallId: "id" });
   assert.equal(normalize("m.call.member", { call_id: "", application: "m.call" })?.type, "answer");
-  assert.equal(normalize("m.call.member", { memberships: [{ application: "m.call", call_id: "id" }] })?.externalId, "id");
+  assert.deepEqual(normalize("m.call.member", { memberships: [{ application: "m.call", call_id: "id" }] }),
+    { ...ring, type: "answer", matrixCallId: "id" });
   assert.equal(normalize("org.matrix.msc3401.call.member", { application: "m.call" })?.type, "answer");
   assert.equal(normalize("m.call.member", { memberships: [] })?.type, "hangup");
   assert.equal(normalize("m.call.hangup", { call_id: "id" })?.type, "hangup");

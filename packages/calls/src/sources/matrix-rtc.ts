@@ -4,6 +4,10 @@ function object(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
+export function matrixExternalId(room: string, slot = "m.call#room") {
+  return slot === "m.call#room" || slot === "m.call#ROOM" ? room : JSON.stringify([room, slot]);
+}
+
 export class MatrixRtcCallSource implements CallSourceAdapter {
   readonly kind = "matrix-rtc";
   readonly id: string;
@@ -17,6 +21,7 @@ export class MatrixRtcCallSource implements CallSourceAdapter {
     if (typeof event_id !== "string" || !event_id || typeof sender !== "string" || !sender) return null;
     let action: CallEvent["type"];
     let callId = content.call_id;
+    let slot = content.slot_id ?? input.slot_id;
     switch (type) {
       case "org.matrix.msc4075.rtc.notification":
         if (content.notification_type === "ring") action = "ring";
@@ -34,6 +39,7 @@ export class MatrixRtcCallSource implements CallSourceAdapter {
           const member = members.find(m => object(m) && m.application === "m.call");
           if (members.length && !member) return null;
           callId = member?.call_id ?? callId;
+          slot = member?.slot_id ?? slot;
           action = member ? "answer" : "hangup";
         } else if (Object.keys(content).length === 0) {
           action = "hangup";
@@ -49,8 +55,9 @@ export class MatrixRtcCallSource implements CallSourceAdapter {
       default: return null;
     }
     if (callId != null && typeof callId !== "string") return null;
-    const externalId = callId || room_id;
-    if (!externalId || typeof externalId !== "string") return null;
-    return { type: action, sourceId: this.id, externalId, eventId: event_id, contact: sender };
+    if (typeof room_id !== "string" || !room_id) return null;
+    if (slot !== undefined && (typeof slot !== "string" || !slot.trim())) return null;
+    return { type: action, sourceId: this.id, externalId: matrixExternalId(room_id, slot),
+      eventId: event_id, contact: sender, ...(callId && { matrixCallId: callId }) };
   }
 }

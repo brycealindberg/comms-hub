@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { CallError, type CallMediaEngine } from "../contracts.ts";
+import { matrixExternalId } from "./matrix-rtc.ts";
 import type { CallsService } from "../service.ts";
 
 export interface MatrixRtcJwtOptions {
@@ -95,7 +96,7 @@ export class MatrixRtcJwtFocus {
     const { calls, media, publicLiveKitUrl } = this.options;
     let liveRoom = alias(room, slot);
     if (calls) {
-      const externalId = slot === "m.call#room" ? room : JSON.stringify([room, slot]);
+      const externalId = matrixExternalId(room, slot);
       const call = await calls.handleEvent({ type: "ring", sourceId: "matrix-rtc",
         externalId, eventId: randomUUID(), contact: sub });
       if (!call) throw new CallError(409, "Matrix call unavailable");

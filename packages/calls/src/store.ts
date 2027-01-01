@@ -62,6 +62,14 @@ export class CallsStore {
           INSERT INTO calls_migrations VALUES (2);
         `);
       }
+      if (!this.db.prepare("SELECT 1 FROM calls_migrations WHERE version=3").get()) {
+        this.db.exec(`
+          DROP INDEX calls_open;
+          CREATE UNIQUE INDEX calls_open ON calls(sourceId, externalId, coalesce(matrixCallId, ''))
+            WHERE endedAt IS NULL;
+          INSERT INTO calls_migrations VALUES (3);
+        `);
+      }
     });
   }
 
@@ -107,10 +115,14 @@ export class CallsStore {
     return { ...call, tracks: tracks.map(row => ({ ...row }) as unknown as CallTrack) };
   }
 
+  openCalls(source: string, externalId: string) {
+    return this.db.prepare("SELECT * FROM calls WHERE sourceId=? AND externalId=? AND endedAt IS NULL")
+      .all(source, externalId).map(decode);
+  }
+
   findOpen(source: string, externalId: string) {
-    const row = this.db.prepare("SELECT * FROM calls WHERE sourceId=? AND externalId=? AND endedAt IS NULL")
-      .get(source, externalId);
-    return row && decode(row);
+    const calls = this.openCalls(source, externalId);
+    return calls.length === 1 ? calls[0] : undefined;
   }
 
   eventCall(source: string, eventId: string) {
@@ -128,15 +140,15 @@ export class CallsStore {
     const { state, endedAt } = this.requireCall(id);
     if (!transitions[state].includes(next)) throw new CallError(409, "Invalid call transition");
     const ended = transitions[next].length === 0 || next === "transcribing";
-    const update = this.db.prepare(`UPDATE calls SET state=?, endedAt=?, transcript=?
+    const update = this.db.prepare(`UPDATE calls SET state=?, endedAt=?, transcript=coalesce(?, transcript)
       WHERE id=? AND state=?`).run(next, endedAt ?? (ended ? Date.now() : null),
         transcript ? JSON.stringify(transcript) : null, id, state);
     if (!update.changes) throw new CallError(409, "Call changed");
     return this.requireCall(id);
   }
 
-  bindMatrixCall(id: string, slot: string) {
-    this.db.prepare("UPDATE calls SET matrixCallId=? WHERE id=?").run(slot, id);
+  bindMatrixCall(id: string, callId: string) {
+    this.db.prepare("UPDATE calls SET matrixCallId=? WHERE id=? AND matrixCallId IS NULL").run(callId, id);
     return this.requireCall(id);
   }
 
@@ -154,7 +166,7 @@ export class CallsStore {
 
   startCapture(id: string, asyncStart: boolean) {
     this.db.prepare(`UPDATE calls SET state='recording', recordingStage='requested',
-      recordingStatus=?, recordingUpdatedAt=? WHERE id=? AND state='active' AND endedAt IS NULL`)
+      recordingStatus=?, recordingUpdatedAt=? WHERE id=? AND state='active' AND endedAt IS NULL AND recordingStatus IS NULL`)
       .run(asyncStart ? "starting" : "recording", Date.now(), id);
     return this.requireCall(id);
   }
@@ -167,23 +179,26 @@ export class CallsStore {
 
   failCapture(id: string) {
     this.db.prepare(`UPDATE calls SET state=CASE WHEN endedAt IS NULL THEN 'active' ELSE 'failed' END,
-      recordingStatus='failed', recordingUpdatedAt=? WHERE id=? AND state IN ('recording','transcribing')`)
+      recordingStatus='failed', recordingUpdatedAt=? WHERE id=? AND recordingStatus IN ('starting','recording','processing')`)
       .run(Date.now(), id);
     return this.requireCall(id);
   }
 
   finishRecording(id: string) {
     const now = Date.now();
-    this.db.prepare(`UPDATE calls SET endedAt=?, recordingStatus='processing', recordingUpdatedAt=?
-      WHERE id=? AND state='recording' AND endedAt IS NULL`).run(now, now, id);
+    this.db.prepare(`UPDATE calls SET endedAt=?, recordingStatus='processing',
+      state=CASE WHEN recordingStatus='processing' THEN 'transcribing' ELSE state END,
+      recordingUpdatedAt=CASE WHEN recordingStatus='processing' THEN recordingUpdatedAt ELSE ? END
+      WHERE id=? AND (state='recording' OR recordingStatus='processing') AND endedAt IS NULL`).run(now, now, id);
     return this.requireCall(id);
   }
 
   checkpoint(id: string, stage: "audio_persisted" | "transcribed" | "ingested", transcript?: Transcript) {
     const done = stage === "ingested";
-    this.db.prepare(`UPDATE calls SET state=?, recordingStatus=?, recordingUpdatedAt=?, recordingStage=?,
-      transcript=coalesce(?, transcript) WHERE id=? AND endedAt IS NOT NULL AND recordingStage IS NOT NULL`)
-      .run(done ? "completed" : "transcribing", done ? "completed" : "processing", Date.now(), stage,
+    this.db.prepare(`UPDATE calls SET state=CASE WHEN endedAt IS NULL THEN 'active' ELSE ? END,
+      recordingStatus=?, recordingUpdatedAt=CASE WHEN recordingStage IS ? THEN recordingUpdatedAt ELSE ? END,
+      recordingStage=?, transcript=coalesce(?, transcript) WHERE id=? AND recordingStage IS NOT NULL`)
+      .run(done ? "completed" : "transcribing", done ? "completed" : "processing", stage, Date.now(), stage,
         transcript ? JSON.stringify(transcript) : null, id);
     return this.requireCall(id);
   }
