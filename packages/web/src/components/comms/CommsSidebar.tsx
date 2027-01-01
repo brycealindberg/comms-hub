@@ -29,6 +29,7 @@ export type NavView = "needs-you" | "drafts" | "people" | "all" | "clients" | "n
 export type SidebarConnectionState =
   | "connecting"
   | "open"
+  | "catching_up"
   | "reconnecting"
   | "closed"
   | "connected"
@@ -73,6 +74,11 @@ const CONNECTION_PILL: Record<
     label: "Live",
     className: "bg-status-success text-status-success-foreground",
     dot: "bg-status-success-foreground",
+  },
+  catching_up: {
+    label: "Syncing",
+    className: "bg-muted text-muted-foreground",
+    dot: "bg-muted-foreground animate-pulse",
   },
   reconnecting: {
     label: "Reconnecting",

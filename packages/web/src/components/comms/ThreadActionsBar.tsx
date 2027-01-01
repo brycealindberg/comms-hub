@@ -141,6 +141,7 @@ export function ThreadActionsBar({
                   disabled={busy}
                   size="icon"
                   variant="ghost"
+                  data-snooze
                   aria-label="Snooze"
                   title="Snooze"
                 >

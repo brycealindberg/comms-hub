@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type { CommsMessage, ListThreadsQuery } from "@comms-hub/contracts";
+import type { CommsMessage } from "@comms-hub/contracts";
 import {
   CommsHubProvider,
   useCommsHub,
@@ -98,76 +98,43 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
   const [syncingChannel, setSyncingChannel] = useState<string | null>(null);
   const [organizing, setOrganizing] = useState(false);
 
-  const threadQuery = useMemo<ListThreadsQuery>(
-    () => ({
-      includeSnoozed: true,
-      excludeNoise: false,
-      limit: 200,
-    }),
-    [],
-  );
-
   const {
     threads: allThreads,
     clients,
-    needsYou,
-    unreadSummary,
+    totalNeedsYou,
+    totalUnread,
+    noiseCount,
+    nextCursor,
+    loadMore: loadMoreThreads,
+    loadingMore: loadingMoreThreads,
     loading: threadsLoading,
+    error: threadsError,
+    retry: retryThreads,
     organize,
-  } = useThreads(threadQuery);
-
-  const noiseThreads = useMemo(
-    () => allThreads.filter((t) => t.noiseKind !== null && t.noiseKind !== undefined),
-    [allThreads],
-  );
-
-  const needsYouClean = useMemo(
-    () => needsYou.filter((t) => !t.noiseKind).sort(compareThreadsByDecisionPriority),
-    [needsYou],
-  );
+  } = useThreads({
+    needsYou: activeView === "needs-you",
+    includeSnoozed: activeView !== "needs-you",
+    excludeNoise: activeView === "all" || !!selectedClientId,
+    clientId: selectedClientId ?? undefined,
+    channel: selectedChannel ?? undefined,
+    limit: 200,
+  });
 
   const visibleThreads = useMemo(() => {
-    let list = allThreads;
-    if (activeView === "needs-you") {
-      list = needsYouClean;
-    } else if (activeView === "noise") {
-      list = noiseThreads;
-    } else if (activeView === "all" || activeView === "clients") {
-      list = allThreads.filter((t) => !t.noiseKind);
-    }
-    if (selectedClientId) {
-      list = list.filter((t) => (t.clientId || "unsorted") === selectedClientId);
-    }
-    if (selectedChannel) {
-      list = list.filter((t) => t.channel === selectedChannel);
-    }
-    return list;
-  }, [activeView, allThreads, needsYouClean, noiseThreads, selectedClientId, selectedChannel]);
+    if (activeView === "needs-you") return [...allThreads].sort(compareThreadsByDecisionPriority);
+    if (activeView === "noise") return allThreads.filter(t => t.noiseKind);
+    return allThreads;
+  }, [activeView, allThreads]);
 
-  const effectiveThreadId = useMemo(() => {
-    if (selectedThreadId && visibleThreads.some((t) => t.id === selectedThreadId)) {
-      return selectedThreadId;
-    }
-    if (selectedClientId) {
-      return visibleThreads[0]?.id ?? null;
-    }
-    if (selectedThreadId && allThreads.some((t) => t.id === selectedThreadId)) {
-      return selectedThreadId;
-    }
-    return visibleThreads[0]?.id ?? allThreads[0]?.id ?? null;
-  }, [selectedThreadId, visibleThreads, allThreads, selectedClientId]);
-
-  const selectedThread = useMemo(
-    () => allThreads.find((t) => t.id === effectiveThreadId) ?? null,
-    [allThreads, effectiveThreadId],
-  );
-
-  const selectedChannelHealth = useMemo(
-    () => (selectedThread ? channels.find((c) => c.channel === selectedThread.channel) : undefined),
-    [channels, selectedThread],
-  );
-
+  const isInboxView =
+    activeView === "needs-you" ||
+    activeView === "all" ||
+    activeView === "noise" ||
+    (activeView === "clients" && selectedClientId !== null);
+  const effectiveThreadId = isInboxView ? selectedThreadId ?? visibleThreads[0]?.id ?? null : null;
   const {
+    thread: directThread,
+    refresh: refreshMessages,
     messages,
     pendingOutbox,
     more,
@@ -185,16 +152,50 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
     performAction,
   } = useThreadMessages(effectiveThreadId);
 
+  const selectedThread = visibleThreads.find(t => t.id === effectiveThreadId) ?? directThread;
+  const selectedChannelHealth = channels.find(c => c.channel === selectedThread?.channel);
+
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+    function restore() {
+      const thread = initialThreadId();
+      setActiveView(initialNavView());
+      setSelectedClientId(initialClientId());
+      setSelectedThreadId(thread);
+      setSelectedChannel(null);
+      setReplyTo(null);
+      setHighlightMessageId(null);
+      setMobilePane(thread ? "thread" : "list");
+      setMobileNavOpen(false);
+      setSearchOpen(false);
+    }
+    window.addEventListener("popstate", restore);
+    return () => window.removeEventListener("popstate", restore);
+  }, []);
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.repeat ||
+          searchOpen || mobileNavOpen || document.querySelector('[role="dialog"], [role="menu"], [data-popup-open]') ||
+          (event.target instanceof HTMLElement && (event.target.isContentEditable ||
+            event.target.closest('input, textarea, select, [role="textbox"], [role="combobox"]')))) return;
+      const modified = event.metaKey || event.ctrlKey;
+      if (modified ? event.key.toLowerCase() === "k" : event.key === "/") {
         event.preventDefault();
-        setSearchOpen((open) => !open);
+        setSearchOpen(true);
+        return;
       }
-    };
+      if (modified || !isInboxView || !selectedThread) return;
+      const conversation = document.querySelector<HTMLElement>("[data-conversation]");
+      if (!conversation?.getClientRects().length) return;
+      if (event.key === "r") conversation.querySelector<HTMLTextAreaElement>("[data-composer]")?.focus();
+      else if (event.key === "e") conversation.querySelector<HTMLButtonElement>("[data-done]")?.click();
+      else if (event.key === "h") conversation.querySelector<HTMLButtonElement>("[data-snooze]")?.click();
+      else return;
+      event.preventDefault();
+    }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [isInboxView, selectedThread, searchOpen, mobileNavOpen]);
 
   const hubConnection = useMemo(
     () => ({
@@ -212,35 +213,34 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
 
   const attachmentUrl = useCallback((id: string) => client.attachmentUrl(id), [client]);
 
-  const handleSelectView = useCallback((view: NavView) => {
+  const navigate = useCallback((view: NavView, clientId: string | null, threadId: string | null, messageId?: string) => {
+    const url = new URL(window.location.href);
+    url.searchParams.set("view", view);
+    if (clientId) url.searchParams.set("client", clientId);
+    else url.searchParams.delete("client");
+    if (threadId) url.searchParams.set("thread", threadId);
+    else url.searchParams.delete("thread");
+    if (url.href !== window.location.href) window.history.pushState(null, "", url);
     setActiveView(view);
-    setSelectedClientId(null);
-    setSelectedPersonId(null);
-    setSelectedChannel(null);
-    setMobileNavOpen(false);
-    setMobilePane("list");
-  }, []);
-
-  const handleSelectClient = useCallback((clientId: string) => {
-    setActiveView("clients");
     setSelectedClientId(clientId);
-    setSelectedChannel(null);
-    setSelectedThreadId(null);
-    setMobileNavOpen(false);
-    setMobilePane("list");
-  }, []);
-
-  const handleSelectThread = useCallback((threadId: string, messageId?: string) => {
     setSelectedThreadId(threadId);
+    setSelectedPersonId(null);
+    setMobileNavOpen(false);
+    setMobilePane(threadId ? "thread" : "list");
     setReplyTo(null);
     setHighlightMessageId(messageId ?? null);
-    setMobilePane("thread");
-    setActiveView((curr) =>
-      curr === "drafts" || curr === "people" || curr === "digest" || curr === "channels" || (curr === "clients" && selectedClientId === null)
-        ? "all"
-        : curr,
-    );
-  }, [selectedClientId]);
+  }, []);
+  const handleSelectView = useCallback((view: NavView) => {
+    setSelectedChannel(null);
+    navigate(view, null, null);
+  }, [navigate]);
+  const handleSelectClient = useCallback((clientId: string) => {
+    setSelectedChannel(null);
+    navigate("clients", clientId, null);
+  }, [navigate]);
+  const handleSelectThread = useCallback((threadId: string, messageId?: string) => {
+    navigate(isInboxView ? activeView : "all", selectedClientId, threadId, messageId);
+  }, [navigate, isInboxView, activeView, selectedClientId]);
 
   const handleSyncAll = useCallback(async () => {
     if (syncingAll) return;
@@ -290,22 +290,16 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
 
   const channelIds = useMemo(() => channels.map(({ channel }) => channel), [channels]);
 
-  const isInboxView =
-    activeView === "needs-you" ||
-    activeView === "all" ||
-    activeView === "noise" ||
-    (activeView === "clients" && selectedClientId !== null);
-
   const sidebarElement = (
     <CommsSidebar
       activeView={activeView}
       onSelectView={handleSelectView}
       clientCount={namedClientCount}
-      needsYouCount={needsYouClean.length}
+      needsYouCount={totalNeedsYou ?? (activeView === "needs-you" ? visibleThreads.length : undefined)}
       draftCount={contractorDrafts.enabled ? contractorDrafts.drafts.length : null}
       showPeople={people.state.enabled}
-      totalUnread={unreadSummary.totalUnread}
-      noiseCount={noiseThreads.length}
+      totalUnread={totalUnread}
+      noiseCount={noiseCount}
       channels={channels}
       connectionState={connectionState}
       theme={theme}
@@ -399,7 +393,15 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
                 selectedThreadId={effectiveThreadId}
                 onSelectThread={(id) => handleSelectThread(id)}
                 selectedChannel={selectedChannel}
-                onSelectChannel={setSelectedChannel}
+                onSelectChannel={channel => {
+                  setSelectedChannel(channel);
+                  navigate(activeView, selectedClientId, null);
+                }}
+                globalNavigation={!searchOpen && !mobileNavOpen}
+                loadingMore={loadingMoreThreads}
+                onLoadMore={nextCursor ? loadMoreThreads : undefined}
+                error={threadsError}
+                onRetry={retryThreads}
                 showNoise={activeView === "noise"}
                 loading={threadsLoading}
                 organizing={organizing}
@@ -409,12 +411,12 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
                 title={listTitle}
                 onBack={
                   activeView === "clients" && selectedClientId !== null
-                    ? () => setSelectedClientId(null)
+                    ? () => handleSelectView("clients")
                     : undefined
                 }
                 backLabel="Clients"
                 emptyMessage={
-                  activeView === "needs-you"
+                  activeView === "needs-you" && totalNeedsYou === 0 && !nextCursor && connectionState === "connected"
                     ? "You are all caught up — no conversations waiting on a reply."
                     : "No conversations match the current filter."
                 }
@@ -440,8 +442,11 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
                 error={messagesError}
                 attachmentUrl={attachmentUrl}
                 onLoadMore={loadMore}
-                onBack={() => setMobilePane("list")}
-                onReply={(msg) => setReplyTo(msg)}
+                onBack={() => navigate(activeView, selectedClientId, null)}
+                onReply={(msg) => {
+                  if (!selectedThreadId) handleSelectThread(msg.threadId);
+                  setReplyTo(msg);
+                }}
                 onToggleReaction={async (messageId, emoji, remove) => {
                   await toggleReaction(messageId, emoji, remove);
                 }}
@@ -467,9 +472,15 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
                 highlightMessageId={highlightMessageId}
                 className="min-h-0 flex-1"
                 composerSlot={
-                  selectedThread ? (
+                  selectedThread && directThread && !messagesError ? (
                     <ComposerBar
                       thread={selectedThread}
+                      messages={messages}
+                      draftScope={demoMode ? "demo" : "inbox"}
+                      onDraftStart={() => {
+                        if (!selectedThreadId) handleSelectThread(selectedThread.id);
+                      }}
+                      onRefreshMessages={refreshMessages}
                       channelHealth={selectedChannelHealth}
                       hubFeatures={features}
                       profiles={profiles}
@@ -543,7 +554,10 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
         open={searchOpen}
         onOpenChange={setSearchOpen}
         channels={channels}
-        onSelectThread={handleSelectThread}
+        onSelectThread={(id, messageId) => {
+          setSelectedChannel(null);
+          navigate("all", null, id, messageId);
+        }}
         onSelectView={(view) => handleSelectView(view)}
         showPeople={people.state.enabled}
       />

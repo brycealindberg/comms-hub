@@ -3429,11 +3429,17 @@ export class SqliteStore {
       )
       .all(threadId) as SqlRow[];
     const pendingOutbox = outboxRows.map((r) => this.mapPublicOutbox(r));
+    const failed = this.db.prepare(`
+      SELECT * FROM outbox WHERE thread_id = ? AND client_request_id IS NOT NULL
+        AND state IN ('failed_before_send', 'denied')
+      ORDER BY updated_at DESC LIMIT 5
+    `).all(threadId) as SqlRow[];
 
     return {
       thread,
       messages,
       pendingOutbox,
+      deliveryFailures: failed.map(row => this.mapPublicOutbox(row)),
       complete: !truncated,
       truncated,
       more,

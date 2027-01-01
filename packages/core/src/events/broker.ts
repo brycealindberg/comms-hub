@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { CommsHubEvent } from "@comms-hub/contracts";
 
 export type PublishableHubEvent =
@@ -26,6 +27,7 @@ export class EventBroker {
   private readonly maxBufferSize: number;
   private readonly buffer: CommsHubEvent[] = [];
   private readonly listeners = new Set<EventListener>();
+  private readonly generationId = randomUUID();
   private seq = 0;
 
   constructor(maxBufferSize: number = 1000) {
@@ -69,6 +71,8 @@ export class EventBroker {
       ts: Date.now(),
       kind: "hello",
       version,
+      generationId: this.generationId,
+      replayFloor: this.buffer[0]?.seq ?? this.seq + 1,
     };
   }
 

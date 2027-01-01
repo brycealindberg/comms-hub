@@ -105,6 +105,7 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
   }),
   ThreadMessages: obj({
     thread: ref("Thread"), messages: list(ref("Message")), pendingOutbox: list(ref("OutboxRecord")),
+    "deliveryFailures?": list(ref("OutboxRecord")),
     complete: bool, truncated: bool, more: nullable("string"),
   }),
   MarkReadRequest: obj({ "seenMessageId?": str }),
