@@ -232,6 +232,8 @@ export interface CallsConfig {
   readonly recorderUrl?: string;
   readonly recorderApiKey?: string;
   readonly recorderApiKeyEnv?: string;
+  readonly clientToken?: string;
+  readonly clientTokenEnv?: string;
   readonly recorderCallbackBaseUrl?: string;
   readonly whisperUrl?: string;
   readonly matrixHomeserverUrl?: string;
@@ -281,6 +283,7 @@ function resolveCalls(input: CallsConfig | undefined, env: NodeJS.ProcessEnv): C
     livekitApiKey: secret(input.livekitApiKey, input.livekitApiKeyEnv ?? "LIVEKIT_API_KEY"),
     livekitApiSecret: secret(input.livekitApiSecret, input.livekitApiSecretEnv ?? "LIVEKIT_API_SECRET"),
     recorderApiKey: secret(input.recorderApiKey, input.recorderApiKeyEnv ?? "RECORDER_API_KEY"),
+    clientToken: secret(input.clientToken, input.clientTokenEnv ?? "COMMS_CALLS_CLIENT_TOKEN"),
     matrixAccessToken: secret(input.matrixAccessToken, input.matrixAccessTokenEnv ?? "MATRIX_SERVICE_TOKEN"),
     webhookSecret: secret(input.webhookSecret, input.webhookSecretEnv ?? "COMMS_CALLS_WEBHOOK_SECRET"),
     matrixAllowedHomeservers: asStringList(input.matrixAllowedHomeservers, "calls.matrixAllowedHomeservers"),
