@@ -86,9 +86,11 @@ export class MediaStore {
   async registerCallMix(path: string, audio: Blob, externalId: string, transcript: string | null) {
     const hash = createHash("sha256");
     for await (const chunk of audio.stream()) hash.update(chunk);
+    const id = "att_" + createHash("sha256").update(externalId).digest("hex");
+    const existing = this.store.getAttachment(id);
     return this.store.saveAttachment({
-      id: `att_${randomUUID()}`, name: "call.ogg", mime: "audio/ogg", size: audio.size,
-      storagePath: path, sha256: hash.digest("hex"), externalId, messageId: null,
+      id, name: "call.ogg", mime: "audio/ogg", size: audio.size,
+      storagePath: path, sha256: hash.digest("hex"), externalId, messageId: existing?.messageId ?? null,
       transcript, transcriptStatus: transcript ? "ok" : "off", createdAt: Date.now(),
     });
   }

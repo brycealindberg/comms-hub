@@ -51,7 +51,9 @@ export function ActiveCallDock({ controller }: { controller: CallController }) {
         </div>
         {active && (
           <div role="status" className="flex flex-wrap items-center gap-2">
-            {active.call.state === "active" && active.canRecord && (
+            {active.call.recordingStatus === "starting" && <span>Starting recording…</span>}
+            {active.call.recordingStatus === "failed" && <Badge variant="danger">Recording failed</Badge>}
+            {active.call.state === "active" && !active.call.recordingStatus && active.canRecord && (
               <>
                 <span className="text-sm">
                   {active.consent === "off" ? "Get everyone’s consent first."
@@ -62,7 +64,7 @@ export function ActiveCallDock({ controller }: { controller: CallController }) {
                 </Button>
               </>
             )}
-            {active.call.state === "recording" && (
+            {active.call.state === "recording" && active.call.recordingStatus !== "starting" && (
               <>
                 <Badge variant="danger">Recording · Per-Track Opus</Badge>
                 <span className="text-xs text-muted-foreground">

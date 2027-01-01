@@ -6,7 +6,7 @@ import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { recordingObjectUrl } from "./api.ts";
 import { CallSelect } from "./CallSelect.tsx";
-import { activeTurnIndex, formatCallTime } from "./timing.ts";
+import { activeTurnIndex, formatCallTime, recordingTime, trackTime } from "./timing.ts";
 import type { CallRecord, CallsApiClient, CallTrack } from "./types.ts";
 
 interface PlayerProps {
@@ -31,6 +31,7 @@ function Player({ call, client }: PlayerProps) {
   const [selected, setSelected] = useState<CallTrack["name"]>("call.ogg");
   const track = tracks.find((track) => track.name === selected) ?? tracks[0];
   const name = track?.name;
+  const offsetMs = track?.startedAtMs ?? 0;
   const trackId = name === "call.ogg" ? undefined : (track?.id ?? name);
   const [media, setMedia] = useState<{ url: string; filename: string }>();
   const [attempt, setAttempt] = useState(0);
@@ -112,8 +113,8 @@ function Player({ call, client }: PlayerProps) {
 
   function seek(seconds: number) {
     if (!audio.current) return;
-    audio.current.currentTime = seconds;
-    setPosition(seconds);
+    audio.current.currentTime = trackTime(seconds, offsetMs, audio.current.duration);
+    setPosition(recordingTime(audio.current.currentTime, offsetMs));
   }
 
   function play(element: HTMLAudioElement) {
@@ -137,9 +138,10 @@ function Player({ call, client }: PlayerProps) {
                 const element = audio.current;
                 if (element && element.readyState >= HTMLMediaElement.HAVE_METADATA) {
                   resume.current = !element.paused && !element.ended;
-                  setPosition(element.currentTime);
+                  setPosition(recordingTime(element.currentTime, offsetMs));
                   element.pause();
                 }
+                setMedia(undefined);
                 setSelected(next);
               }}
             />
@@ -177,14 +179,12 @@ function Player({ call, client }: PlayerProps) {
               onLoadedMetadata={({ currentTarget: element }) => {
                 if (Number.isFinite(element.duration)) setDuration(element.duration);
                 element.playbackRate = Number(speed);
-                element.currentTime = Number.isFinite(element.duration)
-                  ? Math.min(position, element.duration)
-                  : position;
-                setPosition(element.currentTime);
+                element.currentTime = trackTime(position, offsetMs, element.duration);
+                setPosition(recordingTime(element.currentTime, offsetMs));
                 if (resume.current) play(element);
                 resume.current = false;
               }}
-              onTimeUpdate={({ currentTarget }) => setPosition(currentTarget.currentTime)}
+              onTimeUpdate={({ currentTarget }) => setPosition(recordingTime(currentTarget.currentTime, offsetMs))}
               onPlay={() => setPlaying(true)}
               onPause={() => setPlaying(false)}
               onEnded={() => setPlaying(false)}
@@ -219,18 +219,18 @@ function Player({ call, client }: PlayerProps) {
                 <input
                   aria-label="Seek recording"
                   type="range"
-                  min={0}
-                  max={duration}
+                  min={recordingTime(0, offsetMs)}
+                  max={recordingTime(duration, offsetMs)}
                   step="0.001"
                   disabled={!duration}
-                  value={Math.min(duration, position)}
+                  value={Math.min(recordingTime(duration, offsetMs), position)}
                   aria-valuetext={formatCallTime(position)}
                   onChange={(e) => seek(e.currentTarget.valueAsNumber)}
                   className="h-7 w-full cursor-pointer accent-primary"
                 />
                 <div className="flex justify-between text-xs tabular-nums text-muted-foreground">
                   <span>{formatCallTime(position)}</span>
-                  <span>{media ? formatCallTime(duration) : "Loading audio…"}</span>
+                  <span>{media ? formatCallTime(recordingTime(duration, offsetMs)) : "Loading audio…"}</span>
                 </div>
               </div>
             </div>

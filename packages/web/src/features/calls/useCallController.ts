@@ -43,7 +43,7 @@ export function useCallController(client: CallsApiClient, rtc?: CallRtcAdapter) 
   const [offline, setOffline] = useState(false);
   const [joined, setJoined] = useState<Pick<CallJoinGrant, "call" | "consent" | "canRecord">>();
   const latest = calls.find((call) => call.id === joined?.call.id);
-  const active = joined && { ...joined, call: latest?.state === "recording" ? latest : joined.call };
+  const active = joined && { ...joined, call: latest?.recordingStatus || latest?.state === "recording" ? latest : joined.call };
   const [connecting, setConnecting] = useState(false);
   const [declining, setDeclining] = useState(false);
   const [error, setError] = useState("");

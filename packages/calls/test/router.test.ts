@@ -147,3 +147,18 @@ test("HTTP LiveKit endpoint accepts only verified body-bound credentials and ded
   assert.equal(store.requireCall(call.id).state, "missed");
   assert.equal(store.eventCall("livekit", "e")?.id, call.id);
 });
+
+test("call detail retains recorder offsets including the zero-based mix", async t => {
+  const { request, service } = await serverFixture(t);
+  const { id } = (await service.handleEvent(ring))!;
+  await service.join(id, "speaker", true);
+  const data = new FormData();
+  const tracks = [{ identity: "speaker", file: "late.ogg", startedAtMs: 30000 }];
+  data.append("metadata", JSON.stringify({ callId: id, roomName: id, tracks }));
+  data.append("tracks", new Blob(["OggSlate"]), "late.ogg");
+  data.append("mix", new Blob(["OggSmix"]), "call.ogg");
+  await service.deliverRecording(id, data);
+  const detail = await (await request("/" + id, "calls:read")).json();
+  assert.deepEqual(Object.fromEntries(detail.tracks.map((track: { name: string; startedAtMs: number }) =>
+    [track.name, track.startedAtMs])), { "track-1.ogg": 30000, "call.ogg": 0 });
+});

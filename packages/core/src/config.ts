@@ -249,6 +249,9 @@ export interface CallsConfig {
   readonly autoRecordDefault?: boolean;
   readonly consentPolicy?: ConsentMode | ConsentPolicy;
   readonly retentionDays?: number;
+  readonly ringingTimeoutMs?: number;
+  readonly recordingStartTimeoutMs?: number;
+  readonly recordingProcessingTimeoutMs?: number;
   readonly maxRecordingUploadBytes?: number;
 }
 
@@ -272,6 +275,9 @@ function resolveCalls(input: CallsConfig | undefined, env: NodeJS.ProcessEnv): C
     autoRecordDefault: input.autoRecordDefault === true,
     consentPolicy: policy,
     retentionDays: asNonNegativeInt(input.retentionDays, 0, "calls.retentionDays"),
+    ringingTimeoutMs: asPositiveInt(input.ringingTimeoutMs, 90000, "calls.ringingTimeoutMs"),
+    recordingStartTimeoutMs: asPositiveInt(input.recordingStartTimeoutMs, 90000, "calls.recordingStartTimeoutMs"),
+    recordingProcessingTimeoutMs: asPositiveInt(input.recordingProcessingTimeoutMs, 3600000, "calls.recordingProcessingTimeoutMs"),
     maxRecordingUploadBytes: asPositiveInt(input.maxRecordingUploadBytes, 256 * 1024 * 1024, "calls.maxRecordingUploadBytes"),
   };
 }

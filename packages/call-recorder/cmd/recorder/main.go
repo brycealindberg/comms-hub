@@ -60,6 +60,9 @@ func main() {
 		log.Fatal("RECORDER_API_KEY is required")
 	}
 	service := recorder.New(cfg)
+	if err := service.RecoverPending(context.Background()); err != nil {
+		log.Printf("recorder recovery: %v", err)
+	}
 	server := &http.Server{Addr: env("RECORDER_LISTEN_ADDR", ":8091"), Handler: service.Handler(key),
 		ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	go func() {
@@ -69,7 +72,13 @@ func main() {
 		_ = server.Shutdown(timeout)
 	}()
 	err = server.ListenAndServe()
-	service.Shutdown()
+	drained := make(chan struct{})
+	go func() { service.Shutdown(); close(drained) }()
+	select {
+	case <-drained:
+	case <-time.After(9*time.Minute + 45*time.Second):
+		log.Print("shutdown deadline reached, pending recordings will resume at startup")
+	}
 	if !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}

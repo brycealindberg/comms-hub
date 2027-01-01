@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { CallsService, CallsStore, parseNativeRecording, PerTrackWhisperTranscriber,
   type CallState, type CallsOptions } from "../src/index.ts";
@@ -131,4 +134,57 @@ test("room_finished completes once without recursively deleting the room", async
   await Promise.all([deliver(), deliver()]);
   assert.deepEqual(complete, [call.id]);
   assert.deepEqual(requests, ["https://example.com/twirp/livekit.RoomService/CreateRoom"]);
+});
+
+test("recorder retries Whisper from persisted tracks after restart", async t => {
+  const mediaDir = await mkdtemp(join(tmpdir(), "retry-"));
+  t.after(() => rm(mediaDir, { recursive: true, force: true }));
+  let offline = true;
+  const transcriber = new PerTrackWhisperTranscriber({ endpoint: "https://example.test",
+    fetch: async () => offline ? new Response(null, { status: 503 }) : Response.json({ text: "Recovered" }) });
+  const service = setup(t, { mediaDir, transcriber });
+  const { id } = (await service.handleEvent(ring))!;
+  await service.join(id, "speaker", true);
+  await assert.rejects(service.deliverRecording(id, form()), /503/);
+  assert.equal(service.store.requireCall(id).state, "transcribing");
+  offline = false;
+  const resumed = new CallsService({ mediaDir, transcriber, store: new CallsStore(service.store.db), media: livekit() });
+  const completed = await resumed.deliverRecording(id, form());
+  assert.equal(completed.state, "completed");
+  assert.match(completed.transcript!.text, /Recovered/);
+  assert.equal(await readFile(join(mediaDir, id, "call.ogg"), "utf8"), "OggScall.ogg");
+});
+
+test("recording confirmation, failures and reconciliation publish lifecycle changes", async t => {
+  const service = setup(t, { recorder: {
+    reportsStatus: true, async startRecording() {}, async stopRecording() {}, parseRecordingIngest: parseNativeRecording,
+  } });
+  const seen: unknown[] = [];
+  service.subscribe(call => seen.push(call.recordingStatus));
+  const { id } = (await service.handleEvent(ring))!;
+  assert.equal((await service.join(id, "speaker")).call.recordingStatus, "starting");
+  await service.recordingStatus(id, "recording");
+  await service.reconcileStaleRecordings(Date.now() + 1);
+  assert.equal(service.store.requireCall(id).recordingStatus, "recording");
+  await service.hangup(id);
+  await service.reconcileStaleRecordings(Date.now() + 1);
+  assert.equal(service.store.requireCall(id).state, "failed");
+  assert.deepEqual(seen.slice(-4), ["starting", "recording", "processing", "failed"]);
+  assert.equal((await service.deliverRecording(id, form())).state, "completed");
+  const next = (await service.handleEvent({ ...ring, eventId: "next" }))!;
+  await service.join(next.id, "speaker");
+  await service.reconcileStaleRecordings(Date.now() + 1);
+  assert.equal(service.store.requireCall(next.id).recordingStatus, "failed");
+  assert.equal(service.store.requireCall(next.id).endedAt, null);
+});
+
+test("ring expiry marks abandoned calls missed with an end time", async t => {
+  const service = setup(t);
+  const call = (await service.handleEvent(ring))!;
+  await service.expireRinging(call.createdAt - 1);
+  assert.equal(service.store.requireCall(call.id).state, "ringing");
+  await service.expireRinging(call.createdAt + 1);
+  const missed = service.store.requireCall(call.id);
+  assert.equal(missed.state, "missed");
+  assert.ok(missed.endedAt);
 });

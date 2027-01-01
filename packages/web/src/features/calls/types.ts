@@ -21,6 +21,7 @@ export interface CallTrack {
   name: "call.ogg" | "remote.ogg" | "local.ogg" | `track-${number}.ogg`;
   speaker: string | null;
   size: number;
+  startedAtMs?: number;
 }
 
 export interface CallRecord {
@@ -30,6 +31,7 @@ export interface CallRecord {
   direction: "incoming" | "outgoing";
   contact: string;
   state: CallState;
+  recordingStatus?: "starting" | "recording" | "processing" | "failed" | "completed" | null;
   createdAt: number;
   endedAt: number | null;
   transcript: { text: string; turns: SpeakerTurn[] } | null;

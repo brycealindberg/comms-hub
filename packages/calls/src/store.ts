@@ -48,6 +48,20 @@ export class CallsStore {
         this.db.exec(migration);
         this.db.exec("INSERT INTO calls_migrations VALUES (1)");
       }
+      if (!this.db.prepare("SELECT 1 FROM calls_migrations WHERE version=2").get()) {
+        this.db.exec(`
+          ALTER TABLE call_tracks ADD COLUMN started_at_ms INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE calls ADD COLUMN matrixCallId TEXT;
+          ALTER TABLE calls ADD COLUMN recordingStatus TEXT;
+          ALTER TABLE calls ADD COLUMN recordingUpdatedAt INTEGER;
+          ALTER TABLE calls ADD COLUMN recordingStage TEXT;
+          UPDATE calls SET recordingStatus=CASE WHEN endedAt IS NULL THEN 'recording' ELSE 'processing' END,
+            recordingUpdatedAt=coalesce(endedAt,createdAt), recordingStage='requested' WHERE state='recording';
+          UPDATE calls SET recordingStatus='processing', recordingUpdatedAt=endedAt,
+            recordingStage='audio_persisted' WHERE state='transcribing';
+          INSERT INTO calls_migrations VALUES (2);
+        `);
+      }
     });
   }
 
@@ -89,7 +103,7 @@ export class CallsStore {
   getCallWithTracks(id: string) {
     const call = this.getCall(id);
     if (!call) return;
-    const tracks = this.db.prepare("SELECT name,speaker,size FROM call_tracks WHERE callId=?").all(id);
+    const tracks = this.db.prepare("SELECT name,speaker,size,started_at_ms AS startedAtMs FROM call_tracks WHERE callId=?").all(id);
     return { ...call, tracks: tracks.map(row => ({ ...row }) as unknown as CallTrack) };
   }
 
@@ -121,16 +135,63 @@ export class CallsStore {
     return this.requireCall(id);
   }
 
-  finishRecording(id: string) {
-    this.db.prepare("UPDATE calls SET endedAt=? WHERE id=? AND state='recording' AND endedAt IS NULL")
+  bindMatrixCall(id: string, slot: string) {
+    this.db.prepare("UPDATE calls SET matrixCallId=? WHERE id=?").run(slot, id);
+    return this.requireCall(id);
+  }
+
+  ringingBefore(before: number) {
+    return this.db.prepare("SELECT id FROM calls WHERE state='ringing' AND createdAt < ?")
+      .all(before).map(row => String(row.id));
+  }
+
+  staleRecordings(startBefore: number, processBefore: number) {
+    return this.db.prepare(`SELECT id FROM calls WHERE
+      (recordingStatus='starting' AND recordingUpdatedAt < ?) OR
+      (recordingStatus='processing' AND recordingUpdatedAt < ?)`)
+      .all(startBefore, processBefore).map(row => String(row.id));
+  }
+
+  startCapture(id: string, asyncStart: boolean) {
+    this.db.prepare(`UPDATE calls SET state='recording', recordingStage='requested',
+      recordingStatus=?, recordingUpdatedAt=? WHERE id=? AND state='active' AND endedAt IS NULL`)
+      .run(asyncStart ? "starting" : "recording", Date.now(), id);
+    return this.requireCall(id);
+  }
+
+  confirmCapture(id: string) {
+    this.db.prepare(`UPDATE calls SET recordingStatus='recording', recordingUpdatedAt=?
+      WHERE id=? AND recordingStatus='starting' AND endedAt IS NULL`).run(Date.now(), id);
+    return this.requireCall(id);
+  }
+
+  failCapture(id: string) {
+    this.db.prepare(`UPDATE calls SET state=CASE WHEN endedAt IS NULL THEN 'active' ELSE 'failed' END,
+      recordingStatus='failed', recordingUpdatedAt=? WHERE id=? AND state IN ('recording','transcribing')`)
       .run(Date.now(), id);
+    return this.requireCall(id);
+  }
+
+  finishRecording(id: string) {
+    const now = Date.now();
+    this.db.prepare(`UPDATE calls SET endedAt=?, recordingStatus='processing', recordingUpdatedAt=?
+      WHERE id=? AND state='recording' AND endedAt IS NULL`).run(now, now, id);
+    return this.requireCall(id);
+  }
+
+  checkpoint(id: string, stage: "audio_persisted" | "transcribed" | "ingested", transcript?: Transcript) {
+    const done = stage === "ingested";
+    this.db.prepare(`UPDATE calls SET state=?, recordingStatus=?, recordingUpdatedAt=?, recordingStage=?,
+      transcript=coalesce(?, transcript) WHERE id=? AND endedAt IS NOT NULL AND recordingStage IS NOT NULL`)
+      .run(done ? "completed" : "transcribing", done ? "completed" : "processing", Date.now(), stage,
+        transcript ? JSON.stringify(transcript) : null, id);
     return this.requireCall(id);
   }
 
   saveTracks(id: string, tracks: CallTrack[]) {
     this.transaction(() => {
-      const put = this.db.prepare("INSERT INTO call_tracks VALUES (?,?,?,?)");
-      for (const track of tracks) put.run(id, track.name, track.speaker, track.size);
+      const put = this.db.prepare("INSERT INTO call_tracks (callId,name,speaker,size,started_at_ms) VALUES (?,?,?,?,?)");
+      for (const track of tracks) put.run(id, track.name, track.speaker, track.size, track.startedAtMs);
     });
   }
 

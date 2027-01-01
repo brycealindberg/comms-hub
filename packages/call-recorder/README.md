@@ -35,7 +35,7 @@ All routes require `Authorization: Bearer <RECORDER_API_KEY>`. Bind with `RECORD
   "roomName": "demo",
   "livekitUrl": "wss://example.com",
   "token": "<hidden subscriber JWT>",
-  "callbackUrl": "https://example.com/api/calls/demo-1/recordings",
+  "callbackUrl": "https://example.com/api/calls/demo-1/recording-complete",
   "callbackToken": "<callback bearer>",
   "consentBeep": false,
   "participantLabels": {"caller": "Caller", "agent": "Agent"}
@@ -48,13 +48,16 @@ Use a unique call ID of 1–128 ASCII letters, digits, underscores, dots or hyph
 
 ## Output and delivery
 
+For a `/recording-complete` destination, the recorder also posts authenticated JSON to the sibling `/recording-status` endpoint. It reports `recording` after the first audio packet is written and `failed` on join, capture or mixing errors. Each status has up to three attempts.
+
 Under `RECORDER_WORK_DIR` (the working directory by default) or `--out`, each call directory contains the following files.
 
+- `job.json` stores the recovery stage, callback URL and track metadata. The recorder writes it atomically with mode 0600. It reloads the shared callback key from `RECORDER_API_KEY` on restart. A separate callback token stays in the private manifest until delivery succeeds. Keep the spool writable only by the recorder.
 - `tracks/<identity>-<trackSid>.ogg` uses safe filename characters. A repeated name gets a numeric suffix.
 - `metadata.json` contains `callId`, `roomName`, `consentBeep`, `mixBytes`, `tracks`, and `startedAtMs` (UTC Unix milliseconds when recording began, before joining). Each track has `identity`, optional `label`, `trackSid`, `file`, `bytes`, `packetCount`, and first/last packet arrival offsets `startedAtMs` and `endedAtMs`. Their difference is `durationMs`. Add the track offset to transcript times to place them on the recording timeline. Network jitter can affect arrival times.
 - `call.ogg` contains the time-aligned mix. Gaps are handled by FFmpeg during finalization.
 
-With a callback URL, the recorder sends multipart form data with a JSON text field `metadata`, repeated file parts `tracks`, and file part `mix`. It sets bearer authorization from `callbackToken` and `Idempotency-Key` to the call ID. The receiver should deduplicate retries. Each request has a two-minute timeout. Failed deliveries retry after 1, 2 and 4 seconds. Redirects are refused. Only a 2xx response permits cleanup. Omit the callback or pass `--keep-files` to retain local output. Protect retained recordings and manage their retention separately.
+With a callback URL, the recorder sends multipart form data with a JSON text field `metadata`, repeated file parts `tracks`, and file part `mix`. It sets bearer authorization from `callbackToken` and `Idempotency-Key` to the call ID. The receiver should deduplicate retries. Each request has a two-minute timeout. Failed deliveries retry after 1, 2 and 4 seconds. The recorder repeats this sequence after a minute until confirmed or shutting down. On startup it resumes unfinished jobs from available tracks or the finalized mix. It cannot recover audio that was never written. Redirects are refused. Only a 2xx response permits cleanup. Omit the callback or pass `--keep-files` to retain local output. Protect retained recordings and manage their retention separately.
 
 ## Verification
 

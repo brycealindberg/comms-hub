@@ -93,8 +93,11 @@ For an existing hub, copy the top-level `calls` block from [the example](../comm
 | `/api/calls/events` | Owner-authenticated server-sent events for ringing and lifecycle updates. |
 | `/api/calls/:id/audio` and `/:id/tracks/:name/audio` | Owner auth. Ogg playback supports full 200 and single-range 206 responses. Invalid ranges return 416. |
 | `/api/calls/webhook/livekit` | LiveKit signs the raw event digest. A room-finished event also initiates finalization. |
+| `/api/calls/:id/recording-status` | Recorder bearer key only. POST `{"status":"recording"}` once audio starts or `{"status":"failed"}` on failure. |
 | `/api/calls/:id/recording-complete` | Recorder bearer key only. The hub sends this URL and a hidden subscribe-only grant to `recorderUrl/recordings/start`. |
 | `/livekit/jwt/sfu/get` | Matrix OpenID and joined membership. Set `matrixAllowedHomeservers` to exact server names served by `matrixHomeserverUrl`. |
+
+Use `recordingStatus` for the capture indicator. An accepted recorder request stays `starting` until audio arrives. The Hub checks for abandoned calls every 15 seconds. The `calls` settings `ringingTimeoutMs` and `recordingStartTimeoutMs` default to 90000 each. `recordingProcessingTimeoutMs` defaults to 3600000. A late delivery with `Idempotency-Key` equal to the call ID can still resume after a processing timeout. The Hub checkpoints persisted audio and transcription before inbox delivery.
 
 The recorder sends multipart `metadata`, repeated `tracks` and a `mix`. Synchronized `remote.ogg`, `local.ogg` and `call.ogg` fields are also accepted. `maxRecordingUploadBytes` defaults to 256 MiB including multipart overhead. Budget memory for parsing. Only speaker tracks go to `whisperUrl` with `response_format=verbose_json`. The hub applies each track’s start offset before sorting turns. Omit the URL for audio-only capture.
 

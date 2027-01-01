@@ -1,3 +1,11 @@
+export function recordingTime(currentTime: number, startedAtMs = 0) {
+  return currentTime + startedAtMs / 1000;
+}
+
+export function trackTime(seconds: number, startedAtMs = 0, duration = Infinity) {
+  return Math.min(Math.max(0, seconds - startedAtMs / 1000), Number.isFinite(duration) ? duration : Infinity);
+}
+
 export function formatCallTime(seconds: number): string {
   const total = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
   const pad = (n: number) => String(n).padStart(2, "0");

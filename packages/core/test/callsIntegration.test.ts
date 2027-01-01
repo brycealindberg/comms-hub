@@ -257,3 +257,88 @@ test("audio-only recording is available without Whisper, automatic recording sta
   assert.equal(hub.search({ q: "Studio", channel: "calls" }).hits.length, 1);
   assert.equal((await request(path + "/audio")).status, 200);
 });
+
+test("only recorder credentials can confirm capture or report a failed join", async t => {
+  const { request, create, hub } = await setup(t);
+  for (const status of ["recording", "failed"]) {
+    const path = await create();
+    const { call } = await (await request(path + "/join", owner, {})).json();
+    assert.equal(call.recordingStatus, "starting");
+    const route = path + "/recording-status";
+    assert.equal((await request(route, owner, { status })).status, 401);
+    assert.equal((await request(route, key, { status: "unknown" })).status, 400);
+    assert.equal((await request(route, key, { status })).status, 200);
+    const detail = await (await request(path)).json();
+    assert.equal(detail.recordingStatus, status);
+    if (status === "failed") assert.equal(detail.state, "active");
+    await request(path + "/end", owner, {});
+    await hub.calls!.service.reconcileStaleRecordings(Date.now() + 1);
+    assert.equal((await (await request(path)).json()).state, "failed");
+  }
+});
+
+test("inbox retry after commit reuses the mix and indexed message without repeating Whisper", async t => {
+  const { request, create, hub, transcribed } = await setup(t);
+  const path = await create();
+  const { call } = await (await request(path + "/join", owner, {})).json();
+  const upload = () => request(path + "/recording-complete", key, recording(call.id), { "idempotency-key": call.id });
+  const ingest = hub.ingestInboundEvent.bind(hub);
+  const ids = new Set<string>();
+  let attempts = 0;
+  hub.ingestInboundEvent = event => {
+    if (event.kind === "message.upserted") ids.add(event.message.attachments[0]!.id);
+    const result = ingest(event);
+    if (++attempts === 1) throw new Error("lost acknowledgement");
+    return result;
+  };
+  assert.equal((await upload()).status, 500);
+  assert.equal((await upload()).status, 200);
+  assert.equal((await upload()).status, 200);
+  assert.equal(attempts, 2);
+  assert.equal(ids.size, 1);
+  assert.equal(transcribed.length, 2);
+  assert.equal((await (await request(path)).json()).state, "completed");
+  const { hits } = hub.search({ q: "Telescope", channel: "calls" });
+  assert.equal(hits.length, 1);
+  const { messages } = hub.getThreadMessages(hits[0]!.message.threadId);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0]!.attachments.length, 1);
+  assert.ok(ids.has(messages[0]!.attachments[0]!.id));
+});
+
+test("Matrix sync forwards caller cancellation from timeline and state", async t => {
+  const { hub } = await setup(t);
+  const room = "!room:example.test";
+  const sender = "@member:example.test";
+  let batch = 0;
+  const notification = "org.matrix.msc4075.rtc.notification";
+  const events = [
+    { type: "m.call.hangup", content: { call_id: "slot" } },
+    { type: "m.call.member", content: { memberships: [] } },
+    { type: "org.matrix.msc3401.call.member", content: {} },
+    { type: notification, content: { notification_type: "cancel" } },
+  ];
+  const adapter = new MatrixAdapter("whatsapp", {
+    homeserverUrl: "https://matrix.test", managementRoom: "!management", accessToken: "fake",
+    fetchImpl: async url => {
+      if (String(url).endsWith("/whoami")) return Response.json({ user_id: "@self:example.test" });
+      const base = { sender, origin_server_ts: Date.now() };
+      const terminal = events[Math.floor(batch / 2)]!;
+      const event = { ...base, event_id: "rtc-" + batch, ...(batch % 2 ? terminal :
+        { type: notification, content: { notification_type: "ring", call_id: "slot" } }) };
+      const state = batch % 2 && terminal.type.endsWith(".member");
+      return Response.json({ next_batch: String(++batch), rooms: { join: { [room]: {
+        state: { events: [{ type: "m.bridge", content: { protocol: { id: "whatsapp" } } }, ...(state ? [event] : [])] },
+        timeline: { events: [...(state ? [] : [event]), { ...base, type: "m.room.message", event_id: "msg-" + batch,
+          content: { msgtype: "m.text", body: "Sync" } }] },
+      } } } });
+    },
+  });
+  hub.registerAdapter(adapter);
+  for (let i = 0; i < events.length * 2; i++) {
+    for await (const event of adapter.syncSince(null)) assert.ok(event);
+    const [call] = hub.calls!.service.store.listCalls();
+    assert.equal(call!.state, i % 2 ? "missed" : "ringing");
+    assert.equal(call!.endedAt !== null, Boolean(i % 2));
+  }
+});

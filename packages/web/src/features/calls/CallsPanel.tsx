@@ -31,6 +31,8 @@ export interface CallsPanelProps {
 }
 
 function status(call: CallRecord) {
+  if (call.recordingStatus === "failed") return "Recording failed";
+  if (call.recordingStatus === "starting") return "Starting recording";
   switch (call.state) {
     case "completed":
       return call.transcript || call.tracks?.length ? "Recorded" : "Completed";
@@ -44,6 +46,7 @@ function status(call: CallRecord) {
 }
 
 function statusVariant(call: CallRecord) {
+  if (call.recordingStatus === "failed") return "danger";
   switch (call.state) {
     case "completed":
       return "success";
@@ -291,7 +294,9 @@ export function CallsPanel({ client: supplied, rtc, background, channels = defau
                 <RecordingDetail key={selected.id} client={client} call={selected} />
               ) : (
                 <p className="text-muted-foreground">
-                  {selected.state === "transcribing"
+                  {selected.recordingStatus === "processing"
+                    ? "Processing the recording…"
+                    : selected.state === "transcribing"
                     ? "The transcript will appear here when it’s ready."
                     : selected.endedAt !== null
                       ? "No recording for this call."

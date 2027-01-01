@@ -1,9 +1,10 @@
-import { constants } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, rename, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { constants, openAsBlob } from "node:fs";
+import { lstat, readdir, mkdir, mkdtemp, open, rename, rm, writeFile } from "node:fs/promises";
 import type { ServerResponse } from "node:http";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
-import { CallError, type Recording } from "./contracts.ts";
+import { CallError, type CallTrack, type Recording } from "./contracts.ts";
 
 function directory(root: string, id: string) {
   if (!/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,127}$/.test(id)) throw new CallError(404, "Invalid call ID");
@@ -24,6 +25,26 @@ export async function removeAudio(root: string, id: string, names: string[]) {
   for (const name of names) await rm(join(dir, name), { force: true });
 }
 
+export async function storedAudio(root: string, id: string, tracks: CallTrack[]): Promise<Recording[]> {
+  const dir = directory(root, id);
+  if (!(await lstat(dir)).isDirectory() || !tracks.length || (await readdir(dir)).length !== tracks.length) {
+    throw new CallError(409, "Recording files changed");
+  }
+  return Promise.all(tracks.map(async ({ name, size, speaker, startedAtMs }) => {
+    if (!safeName(name)) throw new CallError(400, "Invalid track name");
+    const path = join(dir, name);
+    const stat = await lstat(path);
+    if (!stat.isFile() || stat.size !== size) throw new CallError(409, "Recording file changed");
+    return { name, speaker, startedAtMs, audio: await openAsBlob(path, { type: "audio/ogg" }) };
+  }));
+}
+
+async function digest(audio: Blob) {
+  const hash = createHash("sha256");
+  for await (const chunk of audio.stream()) hash.update(chunk);
+  return hash.digest("hex");
+}
+
 export async function persistAudio(root: string, id: string, recordings: Recording[]) {
   const target = directory(root, id);
   await mkdir(root, { recursive: true, mode: 0o700 });
@@ -36,7 +57,15 @@ export async function persistAudio(root: string, id: string, recordings: Recordi
     await rename(staging, target);
   } catch (error) {
     await rm(staging, { recursive: true, force: true });
-    throw error;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOTEMPTY" && code !== "EEXIST") throw error;
+    const existing = await storedAudio(root, id, recordings.map(({ name, speaker, audio, startedAtMs = 0 }) =>
+      ({ name, speaker, startedAtMs, size: audio.size })));
+    for (const [i, track] of existing.entries()) {
+      if (await digest(track.audio) !== await digest(recordings[i]!.audio)) {
+        throw new CallError(409, "Recording file changed");
+      }
+    }
   }
 }
 

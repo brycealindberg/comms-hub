@@ -314,7 +314,7 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
 
   const callsRouter = hub.calls && createCallsRouter(hub.calls.service, async req => {
     const path = req.url?.split("?")[0] ?? "";
-    if (/^\/api\/calls\/[^/]+\/(recording-complete|recordings)$/.test(path)) {
+    if (/^\/api\/calls\/[^/]+\/(recording-complete|recording-status|recordings)$/.test(path)) {
       const expected = hub.config.calls?.recorderApiKey;
       const token = extractBearerToken(req);
       return expected && token && safeTokenEqual(token, expected)

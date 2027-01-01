@@ -5,7 +5,7 @@ import test from "node:test";
 
 import { createDemoCallsApiClient, createHttpCallsApiClient } from "./api.ts";
 import { createLiveKitCallRtcAdapter, type LiveKitSdkLike } from "./livekitAdapter.ts";
-import { activeTurnIndex, formatCallTime } from "./timing.ts";
+import { activeTurnIndex, formatCallTime, recordingTime, trackTime } from "./timing.ts";
 
 test("clock truncates fractional seconds and handles unknown durations", () => {
   assert.equal(formatCallTime(-10), "00:00");
@@ -430,4 +430,16 @@ test("a disabled response cannot replace the call list with an error object", as
     fetch: async () => Response.json({ ok: false, error: "calls_disabled" }),
   });
   await assert.rejects(client.listCalls(), /history unavailable/);
+});
+
+test("late speaker playback, transcript seeks and track switches share the recording clock", () => {
+  const turns = [{ start: 5, end: 9 }, { start: 35, end: 40 }];
+  const recorded = recordingTime(5, 30000);
+  assert.equal(recorded, 35);
+  assert.equal(activeTurnIndex(turns, recorded), 1);
+  assert.equal(trackTime(turns[1]!.start, 30000), 5);
+  assert.equal(trackTime(turns[0]!.start, 30000), 0);
+  assert.equal(trackTime(recorded, 0), 35);
+  assert.equal(trackTime(recorded, 12000), 23);
+  assert.equal(trackTime(recorded, 30000, 4), 4);
 });

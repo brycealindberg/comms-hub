@@ -28,38 +28,90 @@ func (cfg Config) Record(ctx context.Context, r Request) error {
 	if err := os.Mkdir(filepath.Join(dir, "tracks"), 0700); err != nil {
 		return err
 	}
-	c := capture{dir: dir, started: started}
+	m := &manifest{Metadata: Metadata{CallID: r.CallID, RoomName: r.RoomName, StartedAtMS: started.UnixMilli(), ConsentBeep: r.ConsentBeep},
+		CallbackURL: r.CallbackURL, CallbackToken: r.CallbackToken, Stage: "capturing"}
+	if err := m.save(dir); err != nil {
+		return err
+	}
+	c := capture{dir: dir, started: started, manifest: m, request: r}
 	if err := c.join(ctx, r, cfg.Grace); err != nil {
 		return err
 	}
-	m := Metadata{CallID: r.CallID, RoomName: r.RoomName, StartedAtMS: started.UnixMilli(), ConsentBeep: r.ConsentBeep, Tracks: c.tracks}
-	mixCtx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
-	defer cancel()
-	cmd := exec.CommandContext(mixCtx, "ffmpeg", mixArgs(m.Tracks)...)
-	cmd.Dir = dir
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("mix: %w", err)
+	m.Tracks = c.tracks
+	return cfg.finalize(context.WithoutCancel(ctx), r, dir, m)
+}
+
+func (cfg Config) finalize(ctx context.Context, r Request, dir string, m *manifest) error {
+	if len(m.Tracks) == 0 {
+		return errors.New("no recorded tracks")
 	}
-	info, err := os.Stat(filepath.Join(dir, "call.ogg"))
-	if err != nil {
-		return err
+	for i, t := range m.Tracks {
+		if filepath.Base(t.File) != t.File || !strings.HasSuffix(t.File, ".ogg") {
+			return errors.New("invalid track path")
+		}
+		info, err := os.Lstat(filepath.Join(dir, "tracks", t.File))
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			return errors.New("invalid track")
+		}
+		m.Tracks[i].Bytes = info.Size()
+	}
+	mix := filepath.Join(dir, "call.ogg")
+	info, err := os.Lstat(mix)
+	if errors.Is(err, os.ErrNotExist) {
+		m.Stage = "finalizing"
+		if err = m.save(dir); err != nil {
+			return err
+		}
+		mixCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+		defer cancel()
+		args := mixArgs(m.Tracks)
+		args[len(args)-1] = "mix.partial.ogg"
+		cmd := exec.CommandContext(mixCtx, "ffmpeg", append([]string{"-y"}, args...)...)
+		cmd.Dir = dir
+		cmd.Stderr = os.Stderr
+		if err = cmd.Run(); err != nil {
+			return fmt.Errorf("mix: %w", err)
+		}
+		if err = os.Rename(filepath.Join(dir, "mix.partial.ogg"), mix); err != nil {
+			return err
+		}
+		info, err = os.Lstat(mix)
+	}
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return errors.New("invalid mix")
 	}
 	m.MixBytes = info.Size()
-	data, err := json.Marshal(m)
+	data, err := json.Marshal(m.Metadata)
 	if err != nil {
 		return err
 	}
 	if err = os.WriteFile(filepath.Join(dir, "metadata.json"), data, 0600); err != nil {
 		return err
 	}
-	if r.CallbackURL == "" {
-		return nil
+	if r.CallbackURL != "" {
+		m.Stage = "delivering"
+		if err = m.save(dir); err != nil {
+			return err
+		}
+		for {
+			if err = deliver(r, dir, m.Tracks, data); err == nil {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-cfg.draining:
+				return err
+			case <-time.After(time.Minute):
+			}
+		}
 	}
-	if err = deliver(r, dir, m.Tracks, data); err != nil {
+	m.Stage = "done"
+	m.CallbackToken = ""
+	if err = m.save(dir); err != nil {
 		return err
 	}
-	if cfg.KeepFiles {
+	if cfg.KeepFiles || r.CallbackURL == "" {
 		return nil
 	}
 	return os.RemoveAll(dir)

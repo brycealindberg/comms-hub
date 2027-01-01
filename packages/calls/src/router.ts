@@ -167,6 +167,14 @@ export function createCallsRouter(service: CallsService, auth: CallsAuth, focus?
         }
       }
       if (method === "POST" && id && action) {
+        if (action === "recording-status") {
+          requireScope("calls:ingest");
+          const { status, error } = await json(request);
+          if ((status !== "recording" && status !== "failed") ||
+              (error !== undefined && typeof error !== "string")) throw new CallError(400, "Invalid recorder status");
+          const call = await service.recordingStatus(id, status);
+          return send({ id, recordingStatus: call.recordingStatus });
+        }
         if (action === "recordings" || action === "recording-complete") {
           requireScope("calls:ingest");
           const form = await multipart(request, service.maxRecordingBytes);

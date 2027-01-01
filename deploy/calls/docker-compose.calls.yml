@@ -90,7 +90,7 @@ services:
     <<: *service
     build: ../../packages/call-recorder
     mem_limit: 256m
-    stop_grace_period: 60s
+    stop_grace_period: 10m
     environment:
       RECORDER_LISTEN_ADDR: ":8091"
       EMPTY_ROOM_GRACE_MS: "30000"

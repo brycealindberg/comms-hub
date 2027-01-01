@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { CallError, type Call, type CallEvent, type CallMediaEngine, type CallNotifier,
   type CallRecorder, type CallSourceAdapter, type CallTranscriber, type CompletedCall,
   type ConsentPolicy, type Recording } from "./contracts.ts";
-import { persistAudio, removeAudio } from "./audio.ts";
+import { persistAudio, removeAudio, storedAudio } from "./audio.ts";
 import { parseRecorderUpload } from "./recorder-upload.ts";
 import type { CallsStore } from "./store.ts";
 
@@ -90,7 +90,18 @@ export class CallsService {
 
   async handleMatrixEvent(input: unknown) {
     const event = this.source("matrix-rtc")?.normalize(input);
-    if (event) return this.handleEvent(event);
+    if (!event) return;
+    if (!input || typeof input !== "object" || !("room_id" in input) || typeof input.room_id !== "string") {
+      return this.handleEvent(event);
+    }
+    const room = input.room_id;
+    const existing = this.store.findOpen(event.sourceId, room);
+    if (existing && event.type !== "ring") {
+      if (existing.contact !== event.contact || event.type === "answer") return;
+      if (event.externalId !== room && existing.matrixCallId && event.externalId !== existing.matrixCallId) return;
+    }
+    return this.handleEvent({ ...event, externalId: room,
+      matrixCallId: event.externalId === room ? undefined : event.externalId });
   }
 
   async handleEvent(event: CallEvent): Promise<Call | undefined> {
@@ -103,6 +114,9 @@ export class CallsService {
       const call = this.store.transaction(() => {
         const call = existing ?? this.store.createCall({ sourceId, externalId, contact, direction: "incoming" });
         this.store.recordEvent(source, eventId, call.id);
+        if (!existing && event.matrixCallId) {
+          return this.store.bindMatrixCall(call.id, event.matrixCallId);
+        }
         return call;
       });
       if (!existing) await this.notify(this.publish(call), "notifyIncomingCall");
@@ -150,13 +164,48 @@ export class CallsService {
       this.options.onError?.(error);
       throw new CallError(502, "Recorder unavailable");
     }
-    return this.publish(this.store.transition(call.id, "recording"));
+    return this.publish(this.store.startCapture(call.id, this.options.recorder?.reportsStatus === true));
+  }
+
+  recordingStatus(id: string, status: "recording" | "failed") {
+    return this.serialize(id, async () => {
+      const call = this.store.requireCall(id);
+      if (!call.recordingStage) throw new CallError(409, "Recording not requested");
+      if (call.state !== "recording") return call;
+      if (status === "failed") return this.publish(this.store.failCapture(id));
+      return call.recordingStatus === "starting" ? this.publish(this.store.confirmCapture(id)) : call;
+    });
+  }
+
+  async expireRinging(before: number) {
+    for (const id of this.store.ringingBefore(before)) {
+      await this.serialize(id, async () => {
+        const call = this.store.requireCall(id);
+        if (call.state !== "ringing") return;
+        try { await this.finish(call, "hangup", false); }
+        catch (error) { this.options.onError?.(error); }
+      });
+    }
+  }
+
+  async reconcileStaleRecordings(startBefore: number, processBefore = startBefore) {
+    for (const id of this.store.staleRecordings(startBefore, processBefore)) {
+      await this.serialize(id, async () => {
+        const call = this.store.requireCall(id);
+        const updated = call.recordingUpdatedAt ?? call.createdAt;
+        if (call.recordingStatus === "starting" && updated < startBefore) {
+          try { await this.options.recorder?.stopRecording(call); }
+          catch (error) { this.options.onError?.(error); }
+        } else if (call.recordingStatus !== "processing" || updated >= processBefore) return;
+        this.publish(this.store.failCapture(id));
+      });
+    }
   }
 
   confirmConsent(id: string, notice: unknown) {
     return this.serialize(id, async () => {
       const call = this.store.requireCall(id);
-      if (!this.options.recorder || call.state !== "active" || call.endedAt !== null) {
+      if (!this.options.recorder || call.recordingStatus === "failed" || call.state !== "active" || call.endedAt !== null) {
         throw new CallError(409, "Recording unavailable");
       }
       if (notice !== this.notice(call)) throw new CallError(400, "Confirm the required notice");
@@ -177,7 +226,7 @@ export class CallsService {
       if (call.state === "ringing") call = this.publish(this.store.transition(id, "active"));
       const automatic = recorder && (autoRecordDefault ?? true);
       let recordingFailed = false;
-      if (call.state === "active" && (record || automatic) && (!requireNoticeConfirmation || mode === "off")) {
+      if (call.state === "active" && !call.recordingStatus && (record || automatic) && (!requireNoticeConfirmation || mode === "off")) {
         try {
           call = await this.startRecording(call);
         } catch (error) {
@@ -216,7 +265,7 @@ export class CallsService {
     }
     const ended = this.store.transaction(() => {
       if (event) this.store.recordEvent(event.source, event.eventId, id);
-      if (reason === "fail") return this.store.transition(id, "failed");
+      if (reason === "fail" || call.recordingStatus === "failed") return this.store.transition(id, "failed");
       if (state === "ringing") return this.store.transition(id, reason === "decline" ? "declined" : "missed");
       if (state === "recording") return this.store.finishRecording(id);
       return this.store.transition(id, "completed");
@@ -266,41 +315,52 @@ export class CallsService {
       let call = this.store.requireCall(id);
       if (retryable && this.store.eventCall("recording-complete", id)) return call;
       const { recorder, transcriber, onCallCompleted } = this.options;
-      if (call.state !== "recording") throw new CallError(409, "Recording not expected");
-      const recordings = recorder ? await recorder.parseRecordingIngest(form, call)
-        : await parseNativeRecording(form, call);
+      const stage = call.recordingStage;
+      const resume = retryable && stage && stage !== "ingested" && call.endedAt !== null;
+      if (call.state !== "recording" && !resume) throw new CallError(409, "Recording not expected");
+      const persisted = resume && (stage === "audio_persisted" || stage === "transcribed");
+      const recordings = persisted && this.mediaDir
+        ? await storedAudio(this.mediaDir, id, this.store.getCallWithTracks(id)!.tracks)
+        : recorder ? await recorder.parseRecordingIngest(form, call) : await parseNativeRecording(form, call);
       if (recordings.reduce((bytes, track) => bytes + track.audio.size, 0) > this.maxRecordingBytes) {
         throw new CallError(413, "Recording too large");
       }
       if (call.endedAt === null) await this.finish(call, "hangup", true);
-      if (this.mediaDir) await persistAudio(this.mediaDir, id, recordings);
-      const processing = this.store.transaction(() => {
-        this.store.saveTracks(id, recordings.map(({ name, speaker, audio }) => ({ name, speaker, size: audio.size })));
-        return this.store.transition(id, "transcribing");
-      });
-      this.publish(processing);
-      try {
-        if (!transcriber) {
-          call = this.store.transition(id, "completed");
-        } else {
-          const speakers = await Promise.all(recordings.filter(track => track.name !== "call.ogg")
-            .map(async track => {
-              const result = await transcriber.transcribeTrack(track);
-              const offset = (track.startedAtMs ?? 0) / 1000;
-              return { ...result, segments: result.segments.map(segment => ({
-                ...segment, start: segment.start + offset, end: segment.end + offset,
-              })) };
-            }));
-          call = this.store.transition(id, "completed", transcriber.mergeSpeakerTranscripts(speakers));
+      if (!persisted && this.mediaDir) await persistAudio(this.mediaDir, id, recordings);
+      call = this.store.transaction(() => {
+        if (!persisted) {
+          this.store.saveTracks(id, recordings.map(({ name, speaker, audio, startedAtMs = 0 }) =>
+            ({ name, speaker, size: audio.size, startedAtMs })));
         }
+        return this.store.checkpoint(id, stage === "transcribed" ? stage : "audio_persisted");
+      });
+      this.publish(call);
+      try {
+        if (stage !== "transcribed") {
+          const transcript = transcriber ? await transcribe(transcriber, recordings) : undefined;
+          call = this.store.checkpoint(id, "transcribed", transcript);
+        }
+        await onCallCompleted?.({ call: { ...call, state: "completed", recordingStatus: "completed" }, recordings });
       } catch (error) {
-        this.publish(this.store.transition(id, "failed"));
+        if (!retryable) this.publish(this.store.failCapture(id));
         throw error;
       }
-      this.publish(call);
-      await onCallCompleted?.({ call, recordings });
-      if (retryable) this.store.recordEvent("recording-complete", id, id);
-      return call;
+      return this.publish(this.store.transaction(() => {
+        if (retryable) this.store.recordEvent("recording-complete", id, id);
+        return this.store.checkpoint(id, "ingested");
+      }));
     });
   }
+}
+
+async function transcribe(transcriber: CallTranscriber, recordings: Recording[]) {
+  const speakers = await Promise.all(recordings.filter(track => track.name !== "call.ogg")
+    .map(async track => {
+      const result = await transcriber.transcribeTrack(track);
+      const offset = (track.startedAtMs ?? 0) / 1000;
+      return { ...result, segments: result.segments.map(segment => ({
+        ...segment, start: segment.start + offset, end: segment.end + offset,
+      })) };
+    }));
+  return transcriber.mergeSpeakerTranscripts(speakers);
 }

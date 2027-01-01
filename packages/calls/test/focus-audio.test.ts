@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtemp, rename, rm, symlink } from "node:fs/promises";
+import { mkdtemp, readFile, rename, rm, symlink } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -182,4 +182,19 @@ test("custom membership checks fail closed and unlinked grants isolate MatrixRTC
   const first = decode((await focus.issue(input)).jwt).video.room;
   assert.equal(first, decode((await focus.issue({ ...input, slot_id: "m.call#room" })).jwt).video.room);
   assert.notEqual(first, decode((await focus.issue({ ...input, slot_id: "m.call#other" })).jwt).video.room);
+});
+
+test("delivery resumes across a crash between audio rename and the database checkpoint", async t => {
+  const { service, mediaDir } = await setup(t);
+  const { id } = (await service.handleEvent(ring))!;
+  await service.join(id, "speaker", true);
+  const { db } = service.store;
+  db.exec("CREATE TRIGGER interrupt BEFORE INSERT ON call_tracks BEGIN SELECT RAISE(ABORT, 'interrupted'); END");
+  await assert.rejects(service.deliverRecording(id, form()), /interrupted/);
+  db.exec("DROP TRIGGER interrupt");
+  const changed = form();
+  changed.set("call.ogg", new Blob(["OggSfake.ogg"]));
+  await assert.rejects(service.deliverRecording(id, changed), { status: 409 });
+  assert.equal((await service.deliverRecording(id, form())).state, "completed");
+  assert.equal(await readFile(join(mediaDir, id, "call.ogg"), "utf8"), "OggScall.ogg");
 });

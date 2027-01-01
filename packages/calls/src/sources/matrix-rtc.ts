@@ -19,8 +19,10 @@ export class MatrixRtcCallSource implements CallSourceAdapter {
     let callId = content.call_id;
     switch (type) {
       case "org.matrix.msc4075.rtc.notification":
-        if (content.notification_type !== "ring") return null;
-        action = "ring";
+        if (content.notification_type === "ring") action = "ring";
+        else if (["cancel", "cancelled", "canceled", "hangup"].includes(String(content.notification_type))) {
+          action = "hangup";
+        } else return null;
         break;
       case "m.call.invite":
         action = "ring";

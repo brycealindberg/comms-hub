@@ -13,13 +13,18 @@ export interface Call {
   externalId: string;
   direction: "incoming" | "outgoing";
   contact: string;
+  matrixCallId?: string | null;
   state: CallState;
+  recordingStatus?: "starting" | "recording" | "processing" | "failed" | "completed" | null;
+  recordingUpdatedAt?: number | null;
+  recordingStage?: "requested" | "audio_persisted" | "transcribed" | "ingested" | null;
   createdAt: number;
   endedAt: number | null;
   transcript: Transcript | null;
   audioUrl?: string;
 }
 export interface CallEvent {
+  matrixCallId?: string;
   eventId: string;
   sourceId: string;
   externalId: string;
@@ -61,6 +66,7 @@ export interface CallTrack {
   name: TrackName;
   speaker: string | null;
   size: number;
+  startedAtMs: number;
 }
 export interface Recording {
   name: TrackName;
@@ -69,6 +75,7 @@ export interface Recording {
   startedAtMs?: number;
 }
 export interface CallRecorder {
+  readonly reportsStatus?: boolean;
   startRecording(call: Call, consent: ConsentMode): Promise<void>;
   stopRecording(call: Call): Promise<void>;
   parseRecordingIngest(form: FormData, call: Call): Promise<Recording[]>;

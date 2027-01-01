@@ -1,6 +1,7 @@
 package recorder
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/base64"
@@ -31,6 +32,7 @@ type Config struct {
 	WorkDir   string
 	Grace     time.Duration
 	KeepFiles bool
+	draining  <-chan struct{}
 }
 
 var validID = regexp.MustCompile(`^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,127}$`)
@@ -77,6 +79,8 @@ type job struct {
 }
 
 type Service struct {
+	config  Config
+	drain   chan struct{}
 	mu      sync.Mutex
 	jobs    map[string]*job
 	closing bool
@@ -85,7 +89,9 @@ type Service struct {
 }
 
 func New(config Config) *Service {
-	return &Service{jobs: make(map[string]*job), run: config.Record}
+	drain := make(chan struct{})
+	config.draining = drain
+	return &Service{jobs: make(map[string]*job), run: config.Record, config: config, drain: drain}
 }
 
 func (s *Service) Handler(key string) http.Handler {
@@ -131,14 +137,22 @@ func (s *Service) start(w http.ResponseWriter, r *http.Request) {
 		respond(w, 200, j.state)
 		return
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	s.launch(context.Background(), req, s.run)
+	respond(w, 202, "accepted")
+}
+
+func (s *Service) launch(parent context.Context, req Request, run func(context.Context, Request) error) {
+	ctx, cancel := context.WithCancel(parent)
 	j := &job{cancel: cancel, state: "accepted"}
 	s.jobs[req.CallID] = j
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		defer cancel()
-		err := s.run(ctx, req)
+		err := run(ctx, req)
+		if err != nil {
+			reportStatus(req, "failed")
+		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		j.state = "completed"
@@ -154,7 +168,39 @@ func (s *Service) start(w http.ResponseWriter, r *http.Request) {
 			delete(s.jobs, id)
 		})
 	}()
-	respond(w, 202, j.state)
+}
+
+func reportStatus(r Request, status string) {
+	endpoint, err := url.Parse(r.CallbackURL)
+	if err != nil || !strings.HasSuffix(endpoint.Path, "/recording-complete") {
+		return
+	}
+	endpoint.Path = strings.TrimSuffix(endpoint.Path, "/recording-complete") + "/recording-status"
+	body, _ := json.Marshal(map[string]string{"status": status})
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(250 * time.Millisecond << (attempt - 1))
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), bytes.NewReader(body))
+		if err != nil {
+			cancel()
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+r.CallbackToken)
+		resp, err := client.Do(req)
+		if err == nil {
+			resp.Body.Close()
+			cancel()
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				return
+			}
+		} else {
+			cancel()
+		}
+	}
+	log.Printf("recording status callback failed: %s", status)
 }
 
 func (s *Service) stop(w http.ResponseWriter, r *http.Request) {
@@ -176,6 +222,9 @@ func (s *Service) stop(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) Shutdown() {
 	s.mu.Lock()
+	if !s.closing {
+		close(s.drain)
+	}
 	s.closing = true
 	for _, j := range s.jobs {
 		if j.cancel != nil {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -50,13 +52,31 @@ func safe(s string) string {
 }
 
 type capture struct {
-	dir     string
-	started time.Time
-	mu      sync.Mutex
-	closed  bool
-	wg      sync.WaitGroup
-	tracks  []Track
-	err     error
+	request   Request
+	manifest  *manifest
+	confirmed sync.Once
+	abort     context.CancelFunc
+	dir       string
+	started   time.Time
+	mu        sync.Mutex
+	closed    bool
+	wg        sync.WaitGroup
+	tracks    []Track
+	err       error
+}
+
+func (c *capture) confirm() {
+	c.confirmed.Do(func() {
+		c.wg.Add(1)
+		go func() { defer c.wg.Done(); reportStatus(c.request, "recording") }()
+	})
+}
+
+func (c *capture) checkpoint(track Track) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.manifest.Tracks = append(c.manifest.Tracks, track)
+	return c.manifest.save(c.dir)
 }
 
 func (c *capture) subscribe(t *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublication, p *lksdk.RemoteParticipant, labels map[string]string) {
@@ -77,6 +97,7 @@ func (c *capture) subscribe(t *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublica
 		defer c.mu.Unlock()
 		if err != nil {
 			c.err = errors.Join(c.err, err)
+			c.abort()
 		}
 		if track.PacketCount > 0 {
 			c.tracks = append(c.tracks, track)
@@ -106,6 +127,12 @@ func (c *capture) open(track *Track, channels uint16) (*oggwriter.OggWriter, err
 	}
 }
 
+func trackEnded(err error) bool {
+	var networkError net.Error
+	return errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) ||
+		(errors.As(err, &networkError) && networkError.Timeout())
+}
+
 func (c *capture) read(t *webrtc.TrackRemote, track *Track) (err error) {
 	codec := t.Codec()
 	if !strings.EqualFold(codec.MimeType, webrtc.MimeTypeOpus) || codec.ClockRate != 48000 {
@@ -128,7 +155,10 @@ func (c *capture) read(t *webrtc.TrackRemote, track *Track) (err error) {
 	for {
 		pkt, _, e := t.ReadRTP()
 		if e != nil {
-			return nil
+			if trackEnded(e) {
+				return nil
+			}
+			return e
 		}
 		if !usable(pkt, last, track.PacketCount) {
 			continue
@@ -148,6 +178,12 @@ func (c *capture) read(t *webrtc.TrackRemote, track *Track) (err error) {
 		track.PacketCount++
 		track.EndedAtMS = offset
 		track.DurationMS = offset - track.StartedAtMS
+		if track.PacketCount == 1 {
+			if err := c.checkpoint(*track); err != nil {
+				return err
+			}
+			c.confirm()
+		}
 	}
 }
 
@@ -157,6 +193,9 @@ func usable(p *rtp.Packet, last uint32, count int64) bool {
 }
 
 func (c *capture) join(ctx context.Context, r Request, grace time.Duration) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	c.abort = cancel
 	changed := make(chan struct{}, 1)
 	notify := func() {
 		select {

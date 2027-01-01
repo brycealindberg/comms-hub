@@ -32,6 +32,7 @@ function recorderClient(config: CallsConfig, media: LiveKitMediaEngine, send: ty
     if (!response.ok) throw new Error("Recorder HTTP " + response.status);
   }
   return {
+    reportsStatus: true,
     async startRecording({ id }, notice) {
       const token = media.mintParticipantToken({
         room: id, identity: "recorder-" + id, hidden: true, recorder: true,
@@ -128,9 +129,22 @@ export function createCallsIntegration(hub: CommsHub, send: typeof fetch = fetch
     };
     const timer = retention ? setInterval(expire, 3600000).unref() : undefined;
     if (timer) expire();
+    let sweep: Promise<void> | undefined;
+    const reconcile = () => {
+      if (sweep) return;
+      const now = Date.now();
+      sweep = service.expireRinging(now - (config.ringingTimeoutMs ?? 90000))
+        .then(() => service.reconcileStaleRecordings(now - (config.recordingStartTimeoutMs ?? 90000),
+          now - (config.recordingProcessingTimeoutMs ?? 3600000)))
+        .catch(() => console.error("comms-hub: could not reconcile calls"))
+        .finally(() => { sweep = undefined; });
+    };
+    const watchdog = setInterval(reconcile, 15000).unref();
+    reconcile();
     return { service, focus, async close() {
       clearInterval(timer);
-      await cleanup;
+      clearInterval(watchdog);
+      await Promise.all([cleanup, sweep]);
       store.db.close();
     } };
   } catch (error) {
