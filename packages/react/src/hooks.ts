@@ -84,9 +84,31 @@ export function useHubHealth() {
 export function useThreads(query: ListThreadsQuery = {}) {
   const store = useStore();
   const key = JSON.stringify(query);
-  const list = useSnapshot(store).lists[key];
+  const { lists, listRevision, connectionState } = useSnapshot(store);
+  const list = lists[key];
   const load = useCallback(() => store.loadThreads(JSON.parse(key)), [store, key]);
   const { loading, error, refresh } = useLoad(load);
+  const [pagination, setPagination] = useState<{ key: string; busy: boolean; error?: Error }>();
+  const current = pagination?.key === key ? pagination : undefined;
+  const loadMore = useCallback(async () => {
+    if (!list?.nextCursor || loading || current?.busy) return;
+    setPagination({ key, busy: true });
+    try {
+      await store.loadMoreThreads(list.query);
+      setPagination({ key, busy: false });
+    } catch (error) {
+      setPagination({ key, busy: false, error: error instanceof Error ? error : new Error(String(error)) });
+    }
+  }, [store, key, list, loading, current]);
+  const revision = useRef(listRevision);
+  useEffect(() => {
+    if (revision.current === listRevision || current?.busy || connectionState === "catching_up") return;
+    const timer = setTimeout(() => {
+      revision.current = listRevision;
+      void refresh();
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [listRevision, current?.busy, connectionState, refresh]);
   const threads = list?.threads ?? [];
   const clients = list?.clients ?? [];
   const organize = useCallback(
@@ -100,11 +122,23 @@ export function useThreads(query: ListThreadsQuery = {}) {
   return {
     threads,
     clients,
-    needsYou: filterNeedsYou(threads),
+    needsYou: query.needsYou ? threads : filterNeedsYou(threads),
     clientGroups: groupThreadsByClient(threads, clients),
-    unreadSummary: computeUnreadSummary(threads),
+    unreadSummary: {
+      ...computeUnreadSummary(threads),
+      totalUnread: list?.totalUnread ?? 0,
+      totalNeedsReply: list?.totalNeedsReply ?? 0,
+    },
+    totalUnread: list?.totalUnread ?? 0,
+    totalNeedsReply: list?.totalNeedsReply ?? 0,
+    totalNeedsYou: list?.totalNeedsYou,
+    noiseCount: list?.noiseCount,
+    nextCursor: list?.nextCursor ?? null,
+    loadMore,
+    loadingMore: current?.busy ?? false,
     loading,
-    error,
+    error: error ?? current?.error ?? null,
+    retry: current?.error ? loadMore : refresh,
     refresh,
     updateThread: store.updateThread,
     markRead: store.markRead,
@@ -144,6 +178,7 @@ export function useThreadMessages(threadId: string | null, opts: { limit?: numbe
     return threadId;
   };
   return {
+    thread: snapshot.threadsById[id] ?? null,
     messages: snapshot.messagesByThread[id] ?? [],
     pendingOutbox: snapshot.pendingOutboxByThread[id] ?? [],
     truncated: page?.truncated ?? false,

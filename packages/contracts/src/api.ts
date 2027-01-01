@@ -41,6 +41,7 @@ export interface ThreadMessagesResponse {
   readonly thread: CommsThread;
   readonly messages: readonly CommsMessage[];
   readonly pendingOutbox: readonly OutboxRecord[];
+  readonly deliveryFailures?: readonly OutboxRecord[];
   readonly complete: boolean;
   readonly truncated: boolean;
   readonly more: string | null;
@@ -260,6 +261,8 @@ export type CommsHubEvent =
       readonly seq: number;
       readonly ts: number;
       readonly kind: "hello";
+      readonly generationId?: string;
+      readonly replayFloor?: number;
       readonly version: string;
     }
   | {

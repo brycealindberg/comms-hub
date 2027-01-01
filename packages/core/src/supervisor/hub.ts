@@ -1801,6 +1801,12 @@ export class CommsHub {
       });
     }
 
+    const reviewedHead = draft.verdict.findings.find(f => f.stage === "race_guard")?.details?.latestMessageId;
+    const currentHead = verdict.findings.find(f => f.stage === "race_guard")?.details?.latestMessageId;
+    if (req.confirmations?.raceOk && reviewedHead && reviewedHead !== currentHead) {
+      throw new HubError(409, "stale_preview", "Another message arrived. Review the conversation again.");
+    }
+
     const targetHost = this.resolveTargetHost(draft.channel);
     this.assertReplyMode(thread.channel, replyMode, excludeRecipients);
     this.store.listNewChat(thread.id, now);

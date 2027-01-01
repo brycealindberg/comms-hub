@@ -5,12 +5,14 @@ import {
   BellOffIcon,
   ClockIcon,
   InboxIcon,
+  Rows3Icon,
+  Rows2Icon,
   RefreshCwIcon,
   SearchIcon,
   SparklesIcon,
   UsersIcon,
 } from "lucide-react";
-import { useCallback, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -39,6 +41,11 @@ export interface ThreadListProps {
   showNoise: boolean;
   onToggleShowNoise?: () => void;
   loading?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
+  error?: Error | null;
+  onRetry?: () => void;
+  globalNavigation?: boolean;
   organizing?: boolean;
   onOrganize?: () => Promise<void> | void;
   onSyncNow?: () => Promise<void> | void;
@@ -67,6 +74,7 @@ function ThreadRow({
   thread,
   health,
   active,
+  compact,
   showNoise,
   now,
   ownName,
@@ -76,6 +84,7 @@ function ThreadRow({
   thread: CommsThread;
   health: AdapterHealth | undefined;
   active: boolean;
+  compact: boolean;
   showNoise: boolean;
   now: number;
   ownName: string;
@@ -109,6 +118,7 @@ function ThreadRow({
         data-thread-id={thread.id}
         className={cn(
           "flex min-h-[68px] w-full min-w-0 items-start gap-3 rounded-lg px-3 py-2.5 text-left transition-colors outline-none hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50",
+          compact && "min-h-12 gap-2 py-1.5",
           active && "bg-accent text-accent-foreground hover:bg-accent",
         )}
       >
@@ -136,7 +146,7 @@ function ThreadRow({
             </span>
           </div>
           <p className="min-w-0 truncate text-xs text-muted-foreground">{preview || "No messages yet"}</p>
-          {decisionReason && (
+          {!compact && decisionReason && (
             <p className="min-w-0 truncate text-[11px] text-muted-foreground/85" title={decisionReason}>
               {decisionReason}
             </p>
@@ -186,6 +196,11 @@ export function ThreadList({
   showNoise,
   onToggleShowNoise,
   loading = false,
+  loadingMore,
+  onLoadMore,
+  error,
+  onRetry,
+  globalNavigation,
   organizing = false,
   onOrganize,
   onSyncNow,
@@ -198,6 +213,7 @@ export function ThreadList({
   renderBadges,
   className,
 }: ThreadListProps) {
+  const [compact, setCompact] = useState(false);
   const [filter, setFilter] = useState("");
   const listRef = useRef<HTMLUListElement>(null);
   const healthMap = useMemo(() => healthByChannel(channels), [channels]);
@@ -245,7 +261,22 @@ export function ThreadList({
     [visible, selectedThreadId, onSelectThread],
   );
 
-  const onKeyDown = (event: KeyboardEvent<HTMLUListElement>) => {
+  useEffect(() => {
+    if (!globalNavigation) return;
+    function navigate(event: KeyboardEvent) {
+      if (event.key !== "j" && event.key !== "k") return;
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.metaKey || event.ctrlKey ||
+          document.querySelector('[role="dialog"], [role="menu"], [data-popup-open]') ||
+          (event.target instanceof HTMLElement && (event.target.isContentEditable ||
+            event.target.closest('input, textarea, select, [role="textbox"], [role="combobox"]')))) return;
+      event.preventDefault();
+      move(event.key === "j" ? 1 : -1);
+    }
+    window.addEventListener("keydown", navigate);
+    return () => window.removeEventListener("keydown", navigate);
+  }, [globalNavigation, move]);
+
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLUListElement>) => {
     if (event.metaKey || event.ctrlKey || event.altKey) return;
     if (event.key === "j" || event.key === "ArrowDown") {
       event.preventDefault();
@@ -275,6 +306,16 @@ export function ThreadList({
           <h2 className="min-w-0 truncate text-base font-semibold tracking-tight">{title}</h2>
           <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{visible.length}</span>
           <div className="ml-auto flex shrink-0 items-center gap-1">
+            <Button
+              variant="ghost"
+              size="icon"
+              aria-label="Compact thread list"
+              title={compact ? "Use comfortable spacing" : "Use compact spacing"}
+              aria-pressed={compact}
+              onClick={() => setCompact(!compact)}
+            >
+              {compact ? <Rows2Icon /> : <Rows3Icon />}
+            </Button>
             {onToggleShowNoise && (
               <Button
                 variant={showNoise ? "secondary" : "ghost"}
@@ -293,6 +334,7 @@ export function ThreadList({
                 size="sm"
                 className="h-8"
                 onClick={() => void onOrganize()}
+                aria-label={organizing ? "Organizing" : "Organize"}
                 disabled={organizing}
               >
                 <SparklesIcon className={cn(organizing && "animate-pulse")} />
@@ -367,6 +409,12 @@ export function ThreadList({
       </header>
 
       <div className="min-h-0 flex-1 overflow-y-auto">
+        {error && (
+          <div role="alert" className="p-3 text-sm [overflow-wrap:anywhere]">
+            {error.message}
+            <Button variant="outline" onClick={onRetry}>Retry</Button>
+          </div>
+        )}
         {loading && threads.length === 0 ? (
           <div className="flex flex-col gap-1 p-2" aria-busy="true" aria-label="Loading threads">
             {Array.from({ length: 7 }, (_, i) => (
@@ -379,7 +427,7 @@ export function ThreadList({
               </div>
             ))}
           </div>
-        ) : visible.length === 0 ? (
+        ) : visible.length === 0 ? !error && !onLoadMore && (
           <Empty className="h-full">
             <EmptyHeader>
               <EmptyMedia variant="icon">
@@ -396,7 +444,7 @@ export function ThreadList({
             ref={listRef}
             role="listbox"
             aria-label={title}
-            aria-activedescendant={selectedThreadId ? `thread-${selectedThreadId}` : undefined}
+            aria-activedescendant={visible.some(t => t.id === selectedThreadId) ? `thread-${selectedThreadId}` : undefined}
             tabIndex={0}
             onKeyDown={onKeyDown}
             className="flex flex-col gap-0.5 p-2 outline-none focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:ring-inset"
@@ -406,6 +454,7 @@ export function ThreadList({
                 key={thread.id}
                 thread={thread}
                 health={healthMap.get(thread.channel)}
+                compact={compact}
                 active={thread.id === selectedThreadId}
                 showNoise={showNoise}
                 now={now}
@@ -415,6 +464,13 @@ export function ThreadList({
               />
             ))}
           </ul>
+        )}
+        {onLoadMore && (
+          <div className="p-2">
+            <Button className="w-full" variant="outline" disabled={loadingMore || loading} onClick={onLoadMore}>
+              {loadingMore ? "Loading…" : "Load more"}
+            </Button>
+          </div>
         )}
       </div>
     </section>

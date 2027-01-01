@@ -68,8 +68,11 @@ export function ConversationView(props: ConversationViewProps) {
     return (
       <Empty className={className}>
         <MessagesSquare />
-        <EmptyTitle>Select a conversation</EmptyTitle>
-        <EmptyDescription>Choose a thread to read its messages.</EmptyDescription>
+        <EmptyTitle>{props.error ? "Could not open conversation" : props.loading ? "Loading conversation…" : "Select a conversation"}</EmptyTitle>
+        {props.error ? <p role="alert">{props.error.message}</p> : !props.loading && (
+          <EmptyDescription>Choose a thread to read its messages.</EmptyDescription>
+        )}
+        {props.onBack && <Button variant="outline" onClick={props.onBack}>Back to threads</Button>}
       </Empty>
     );
   return <Timeline key={thread.id} {...props} thread={thread} />;
@@ -163,6 +166,7 @@ function Timeline({
   }
   return (
     <section
+      data-conversation
       aria-label="Conversation"
       className={cn(
         "flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background",
@@ -192,6 +196,7 @@ function Timeline({
                 const isSelected = thread.decision?.action === choice.action;
                 return (
                   <Button
+                    data-done={choice.action === "fyi_keep" ? "" : undefined}
                     key={choice.action}
                     type="button"
                     size="sm"
@@ -211,6 +216,7 @@ function Timeline({
       )}
       <div className="relative min-h-0 flex-1">
         <div
+          data-timeline
           ref={pane}
           className="flex h-full flex-col gap-3 overflow-y-auto overscroll-contain p-3 [overflow-anchor:none] sm:p-5 [&>*]:shrink-0"
           onScroll={(e) => {
@@ -306,28 +312,34 @@ function Timeline({
       {!!pendingOutbox.length && (
         <div
           aria-live="polite"
-          className="flex max-h-28 flex-col gap-1 overflow-y-auto border-t border-border bg-muted p-2"
+          className="flex max-h-40 shrink-0 flex-col gap-1 overflow-y-auto border-t border-border bg-muted p-2"
         >
-          {pendingOutbox.map((o) => (
-            <div key={o.draftId} className="flex min-w-0 items-center gap-2 text-xs">
-              <Badge
-                variant={
-                  o.state === "sent"
-                    ? "success"
-                    : o.state === "uncertain"
-                      ? "warning"
-                      : o.state === "failed_before_send" || o.state === "denied"
-                        ? "danger"
-                        : "outline"
-                }
-              >
-                {states[o.state]}
-              </Badge>
-              <span className="truncate" title={o.error || o.text}>
-                {o.error || o.text}
-              </span>
-            </div>
-          ))}
+          {pendingOutbox.map((o) =>
+            o.state === "failed_before_send" || o.state === "denied" || o.state === "uncertain" ? (
+              <div key={o.draftId} role="alert" className="rounded-lg bg-status-danger px-3 py-1 text-sm text-status-danger-foreground [overflow-wrap:anywhere]">
+                <strong>{o.state === "uncertain" ? "Delivery uncertain. Check the channel before resending." : "Message not sent."}</strong>
+                <span> · {new Date(o.updatedAt).toLocaleString()}</span>
+                {o.error && <p>{o.error}</p>}
+                <details>
+                  <summary className="cursor-pointer py-2">Inspect delivery</summary>
+                  <p>{states[o.state]}</p>
+                  {o.subject && <p>{o.subject}</p>}
+                  <p className="whitespace-pre-wrap">{o.text}</p>
+                  {o.attachmentIds?.map(id => <a className="block underline" key={id} href={attachmentUrl(id)}>Attachment · {id}</a>)}
+                  <p className="text-xs">Draft · {o.draftId}</p>
+                </details>
+              </div>
+            ) : (
+              <div key={o.draftId} className="flex min-w-0 items-center gap-2 text-xs">
+                <Badge variant={o.state === "sent" ? "success" : "outline"}>
+                  {states[o.state]}
+                </Badge>
+                <span className="truncate" title={o.error || o.text}>
+                  {o.error || o.text}
+                </span>
+              </div>
+            )
+          )}
         </div>
       )}
       {composerSlot}

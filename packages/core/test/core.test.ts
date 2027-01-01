@@ -1491,3 +1491,29 @@ test("full sync starts enabled cloud adapters together and skips webhook channel
   assert.deepEqual(started.sort(), ["slack", "whatsapp"]);
   await done;
 });
+
+test("race approval only covers the head shown by prepare and failed queued sends remain inspectable", async t => {
+  const hub = createMemoryHub({ config: { channels: { imessage: { enabled: true, allowSends: true } } } });
+  t.after(() => hub.stop());
+  const receive = (id: number) => hub.ingestInboundEvent(makeInboundMsg({
+    channel: "imessage", msgExternalId: "incoming-" + id, ts: Date.now() + id * 1000,
+  }));
+  const threadId = receive(1).thread!.id;
+  const sinceMessageId = hub.getThreadMessages(threadId).messages[0]!.id;
+  const prepare = () => hub.prepareMessage({ threadId, sinceMessageId, text: "On my way" });
+  const send = ({ draftId, textHash }: Awaited<ReturnType<typeof prepare>>) =>
+    hub.sendMessage({ draftId, textHash, clientRequestId: randomUUID(), confirmations: { raceOk: true } });
+  receive(2);
+  const draft = await prepare();
+  assert.ok(draft.verdict.requiredConfirmations.includes("raceOk"));
+  receive(3);
+  await assert.rejects(send(draft), { code: "stale_preview" });
+  const { outbox } = await send(await prepare());
+  assert.equal(outbox.state, "queued");
+  hub.pullEdgeOutbox({ edgeId: "mac-edge" });
+  hub.ackEdgeOutbox({ edgeId: "mac-edge", draftId: outbox.draftId, outcome: "failed_before_send", error: "Offline" });
+  const page = hub.getThreadMessages(threadId);
+  assert.equal(page.deliveryFailures?.[0]?.draftId, outbox.draftId);
+  assert.equal(page.deliveryFailures?.[0]?.error, "Offline");
+  assert.ok(!page.pendingOutbox.some(o => o.draftId === outbox.draftId));
+});

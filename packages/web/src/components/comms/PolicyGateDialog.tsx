@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type {
+  CommsMessage,
   GateApprovals,
   PrepareMessageResponse,
   PrepareMessageRequest,
@@ -18,7 +19,14 @@ type Preview = PrepareMessageResponse &
       PrepareMessageRequest,
       "text" | "subject" | "cc" | "replyMode" | "attachmentIds" | "replyToId"
     >
-  > & { audioUrl?: string; attachmentNames?: string[]; targetTitle?: string };
+  > & {
+    audioUrl?: string;
+    attachmentNames?: string[];
+    targetTitle?: string;
+    targetId?: string;
+    participants?: readonly string[];
+    newerMessages?: readonly CommsMessage[];
+  };
 interface Props {
   prepared: Preview | null;
   sending: boolean;
@@ -160,8 +168,9 @@ function Review({
       >
         <DialogTitle>Review message</DialogTitle>
         <DialogDescription>
-          Check the locked draft before sending {p.targetTitle && <>to {p.targetTitle} </>}via{" "}
-          {p.channel}.
+          To <strong className="text-foreground">{p.targetTitle || p.threadId}</strong> via {p.channel}
+          {p.targetId && p.targetId !== p.targetTitle && <span className="block">{p.targetId}</span>}
+          {!!p.participants?.length && <span className="block">Participants · {p.participants.join(", ")}</span>}
         </DialogDescription>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <Badge
@@ -209,16 +218,28 @@ function Review({
               Attachments · {p.attachmentIds.length} {p.attachmentNames?.join(", ")}
             </span>
           )}
-          <code className="font-mono text-xs">SHA-256 · {p.textHash.slice(0, 20)}…</code>
-          {p.kind === "voice" && (
-            <>
-              <audio controls className="w-full min-w-0" src={audio} />
-              <code className="font-mono text-xs">
-                Audio SHA-256 · {p.audioSha256?.slice(0, 20)}…
-              </code>
-            </>
-          )}
+          {p.kind === "voice" && <audio controls className="w-full min-w-0" src={audio} />}
         </div>
+        <details className="text-xs text-muted-foreground">
+          <summary className="cursor-pointer py-2">Technical details</summary>
+          <div className="flex flex-col gap-1 font-mono">
+            <code>Draft · {p.draftId}</code>
+            <code>SHA-256 · {p.textHash}</code>
+            {p.audioSha256 && <code>Audio SHA-256 · {p.audioSha256}</code>}
+          </div>
+        </details>
+        {!!p.newerMessages?.length && (
+          <Alert variant="warning">
+            <AlertTitle>New since you started drafting</AlertTitle>
+            <AlertDescription>
+              {p.newerMessages.map(m => (
+                <p key={m.id} className="whitespace-pre-wrap">
+                  <strong>{m.sender}</strong> · {m.deleted ? "Message deleted" : m.text || "Attachment"}
+                </p>
+              ))}
+            </AlertDescription>
+          </Alert>
+        )}
         {blocked && (
           <Alert variant="destructive">
             <AlertDescription>

@@ -490,3 +490,122 @@ test("a needsYou list keeps one row per biller as repeats arrive", async () => {
   store.applyEvent({ kind: "thread.updated", thread: alert("b", 20, false), seq: 3, ts: 4 });
   assert.deepEqual(ids(), []);
 });
+
+test("server queue keeps counts and cursor across overlapping pages and stream patches", async () => {
+  const calls: (string | undefined)[] = [];
+  const query = { needsYou: true, limit: 2 };
+  const store = new CommsHubStore(fake({
+    listThreads: async (q) => {
+      assert.equal(q?.needsYou, true);
+      calls.push(q.cursor);
+      return {
+        threads: (q.cursor ? ["b", "c"] : ["a", "b"]).map(id => ({ ...thread, id })),
+        clients: [], totalUnread: 407, totalNeedsReply: 275, totalNeedsYou: 212, noiseCount: 45,
+        nextCursor: q.cursor ? null : "page2",
+      };
+    },
+  }));
+  await store.loadThreads(query);
+  const list = () => store.getSnapshot().lists[JSON.stringify(query)]!;
+  assert.equal(list().nextCursor, "page2");
+  await store.loadMoreThreads(query);
+  assert.deepEqual(calls, [undefined, "page2"]);
+  assert.deepEqual(list().threads.map(t => t.id), ["a", "b", "c"]);
+  assert.equal(list().nextCursor, null);
+  assert.deepEqual([list().totalUnread, list().totalNeedsReply, list().totalNeedsYou, list().noiseCount],
+    [407, 275, 212, 45]);
+  store.applyEvent({ kind: "thread.updated", seq: 1, ts: 1, thread: { ...thread, id: "c" } });
+  assert.equal(list().threads.length, 3);
+  await store.refreshAll();
+  assert.deepEqual(calls, [undefined, "page2", undefined, "page2"]);
+});
+
+test("hello reconciles a restarted broker and replay gap before announcing live", async () => {
+  let reads = 0;
+  let finish!: () => void;
+  const store = new CommsHubStore(fake({
+    getThreadMessages: async () => {
+      if (++reads > 1) await new Promise<void>(resolve => { finish = resolve; });
+      return { ...page, messages: [{ ...message, text: String(reads) }] };
+    },
+  }));
+  await store.loadMessages("t");
+  const hello = (generationId: string, seq: number, replayFloor: number) =>
+    store.applyEvent({ kind: "hello", version: "1", ts: 1, seq, generationId, replayFloor });
+  hello("a", 1, 1);
+  store.applyEvent({ ...created, seq: 24 });
+  hello("b", 1, 1);
+  assert.equal(store.getSnapshot().connectionState, "catching_up");
+  store.applyEvent({ ...created, seq: 2 });
+  assert.equal(store.getSnapshot().connectionState, "catching_up");
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(store.getSnapshot().lastSeq, 2);
+  assert.equal(store.getSnapshot().connectionState, "connected");
+  assert.deepEqual(store.getSnapshot().messagesByThread.t?.map(m => m.text), ["2", "First"]);
+  hello("b", 5, 3);
+  assert.equal(reads, 2);
+  hello("b", 6, 4);
+  assert.equal(store.getSnapshot().connectionState, "catching_up");
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(store.getSnapshot().connectionState, "connected");
+  assert.equal(store.getSnapshot().lastSeq, 6);
+  assert.equal(store.getSnapshot().messagesByThread.t?.[0]?.text, "3");
+});
+
+test("direct message fetch resolves off-page thread and preserves failed delivery on refresh", async () => {
+  const store = new CommsHubStore(fake({ listThreads: async () => ({
+    threads: [], clients: [], nextCursor: null, totalUnread: 1, totalNeedsReply: 1,
+  }) }));
+  await store.loadThreads();
+  await store.loadMessages("t");
+  assert.equal(store.getSnapshot().threadsById.t?.title, "Room");
+  assert.deepEqual(store.getSnapshot().threads, []);
+  store.applyEvent({ kind: "outbox.updated", ts: 1, seq: 1, outbox });
+  const failed = { ...outbox, state: "failed_before_send", error: "Transport offline" } as const;
+  store.applyEvent({ kind: "outbox.updated", ts: 2, seq: 2, outbox: failed });
+  await store.loadMessages("t");
+  assert.deepEqual(store.getSnapshot().pendingOutboxByThread.t, [failed]);
+});
+
+test("the reviewed message marker is bound to the exact draft used by send", async () => {
+  const calls: string[] = [];
+  const composer = new ComposerController(fake({
+    prepareMessage: async input => {
+      assert.equal(input.sinceMessageId, "reviewed");
+      calls.push(input.threadId);
+      return { ...draft, verdict: { ...draft.verdict, requiredConfirmations: ["raceOk"] } };
+    },
+    sendMessage: async req => {
+      assert.equal(req.confirmations?.raceOk, true);
+      assert.equal(req.textHash, draft.textHash);
+      calls.push(req.draftId);
+      return { outbox, deduplicated: false };
+    },
+  }), thread.id);
+  await composer.prepare({ text: "Reply", sinceMessageId: "reviewed" });
+  await assert.rejects(composer.send(), /raceOk/);
+  await composer.send({ confirmations: { raceOk: true } });
+  assert.deepEqual(calls, [thread.id, draft.draftId]);
+});
+
+test("failed gap reconciliation stays syncing through heartbeats and retries REST", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let attempts = 0;
+  const store = new CommsHubStore(fake({
+    listProfiles: async () => {
+      if (++attempts === 1) throw new Error("Offline");
+      return { profiles: [] };
+    },
+  }));
+  store.applyEvent({ kind: "hello", version: "1", ts: 1, seq: 5, generationId: "a", replayFloor: 4 });
+  await new Promise(resolve => setImmediate(resolve));
+  store.applyEvent({ kind: "heartbeat", ts: 2, seq: 5 });
+  assert.equal(store.getSnapshot().connectionState, "catching_up");
+  t.mock.timers.tick(3000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(attempts, 2);
+  assert.equal(store.getSnapshot().connectionState, "connected");
+  store.disconnect();
+});

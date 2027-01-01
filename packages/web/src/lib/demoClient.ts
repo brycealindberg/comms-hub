@@ -1,5 +1,6 @@
 import {
   CommsHubApiError,
+  filterNeedsYou,
   type AdapterCapabilities,
   type AdapterHealth,
   type ApproveContractorDraftRequest,
@@ -1115,7 +1116,9 @@ export class DemoCommsHubClient implements CommsHubClientLike {
     checkAbort(signal);
     const now = Date.now();
     const all = [...this.threads.values()];
-    const filtered = all
+    const actionable = filterNeedsYou(all, now).filter(t =>
+      !t.noiseKind && t.needsReply && (!t.decision || t.decision.action.startsWith("needs_bryce")));
+    const filtered = (query.needsYou ? actionable : all)
       .filter((t) => !query.channel || t.channel === query.channel)
       .filter((t) => !query.clientId || t.clientId === query.clientId)
       .filter((t) => !query.needsReply || t.needsReply)
@@ -1132,6 +1135,7 @@ export class DemoCommsHubClient implements CommsHubClientLike {
       nextCursor,
       clients: CLIENTS,
       totalUnread: all.reduce((n, t) => n + (t.noiseKind ? 0 : t.unreadCount), 0),
+      totalNeedsYou: actionable.length,
       totalNeedsReply: all.filter((t) => t.needsReply).length,
       noiseCount: all.filter((t) => t.noiseKind).length,
     };
