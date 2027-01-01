@@ -17,7 +17,7 @@ import {
   type InboundEvent,
   type OutgoingFiles,
 } from "@comms-hub/contracts";
-import { createHealthSnapshot } from "@comms-hub/adapter-sdk";
+import { RoomCheckpoints, createHealthSnapshot } from "@comms-hub/adapter-sdk";
 import { emojiToSlackName, slackNameToEmoji } from "./emojiNames.ts";
 
 /** The bridge leaves out messages that are only a picture unless a reader asks for them. */
@@ -378,6 +378,7 @@ export class SlackAdapter implements ChannelAdapter {
   private readonly fetchImpl: FetchLike;
   private readonly idempotencyCache = new Map<string, CachedSendEntry>();
   private readonly knownUsers = new Map<string, string>();
+  private failedRooms = 0;
   private lastSyncAt: number | null = null;
   private lastError: string | null = null;
 
@@ -565,10 +566,9 @@ export class SlackAdapter implements ChannelAdapter {
         rawStatus !== "error" &&
         rawStatus !== "offline" &&
         rawStatus !== "degraded";
-      const status =
-        rawStatus === "degraded" ? "degraded" : healthy ? "connected" : "degraded";
+      const status = healthy && !this.failedRooms ? "connected" : "degraded";
       this.lastError = healthy
-        ? null
+        ? (this.failedRooms ? `${this.failedRooms} Slack channel reads failed` : null)
         : parseErrorText(data, `slack bridge status: ${data?.status ?? "unhealthy"}`);
 
       return createHealthSnapshot(this.manifest, {
@@ -633,15 +633,16 @@ export class SlackAdapter implements ChannelAdapter {
   }
 
   async *syncSince(cursor: string | null): AsyncIterable<InboundEvent> {
-    const parsedCursor = cursor !== null ? Number(cursor) : 0;
-    const sinceMs = Number.isFinite(parsedCursor) && parsedCursor > 0 ? parsedCursor : 0;
-    const sinceSeconds = sinceMs > 0 ? String(sinceMs / 1000) : null;
+    const checkpoints = new RoomCheckpoints(cursor);
+    let pending: InboundEvent | undefined;
+    let failedRooms = 0;
 
     const channels = await this.listChannels();
-    let maxCursorMs = sinceMs;
 
     for (const ch of channels) {
       if (!ch || !ch.id || !ch.workspace) continue;
+      const room = formatSlackThreadId(ch.workspace, ch.id, null);
+      const sinceMs = checkpoints.since(room);
       const lastActivityMs = parseSlackTsMs(ch.last_activity);
       if (sinceMs > 0 && lastActivityMs > 0 && lastActivityMs <= sinceMs) {
         continue;
@@ -651,8 +652,8 @@ export class SlackAdapter implements ChannelAdapter {
         workspace: ch.workspace,
         limit: String(this.defaultMessageLimit),
       });
-      if (sinceSeconds) {
-        params.set("since", sinceSeconds);
+      if (sinceMs > 0) {
+        params.set("since", String((sinceMs - 1) / 1000));
       }
 
       const res = await this.fetchImpl(
@@ -662,7 +663,10 @@ export class SlackAdapter implements ChannelAdapter {
           headers: this.authHeaders(),
         },
       );
-      if (!res.ok) continue;
+      if (!res.ok) {
+        failedRooms++;
+        continue;
+      }
 
       const payload = (await res.json()) as SlackBridgeMessagesEnvelope | SlackBridgeMessage[];
       const rawMessages = Array.isArray(payload) ? payload : (payload.messages ?? []);
@@ -706,11 +710,10 @@ export class SlackAdapter implements ChannelAdapter {
           isThreadReply ? rawMsg.thread_ts : null,
         );
         const mapped = this.mapMessage(rawMsg, ch.workspace, ch.id, threadExternalId);
-        if (mapped.ts > maxCursorMs) {
-          maxCursorMs = mapped.ts;
-        }
+        checkpoints.advance(room, mapped.ts);
+        if (pending) yield pending;
         const { id: _id, threadId: _threadId, ...messageBody } = mapped;
-        yield {
+        pending = {
           kind: "message.upserted",
           channel: "slack",
           accountId: ch.workspace,
@@ -725,11 +728,12 @@ export class SlackAdapter implements ChannelAdapter {
             unreadCount: typeof ch.unread_count === "number" ? ch.unread_count : undefined,
           },
           message: messageBody,
-          cursor: maxCursorMs > 0 ? String(maxCursorMs) : cursor,
         };
       }
     }
 
+    if (pending) yield { ...pending, cursor: checkpoints.serialize() };
+    this.failedRooms = failedRooms;
     this.lastSyncAt = Date.now();
     this.lastError = null;
   }

@@ -356,6 +356,8 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_thread_ts ON messages(thread_id, ts ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_slack_owner ON messages(account_id, ts DESC, sender_id)
+  WHERE channel = 'slack' AND is_from_me = 1;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
   message_id UNINDEXED,
@@ -649,6 +651,9 @@ const DATED_SQL = "(m.channel <> 'imessage' OR json_extract(m.extra_json, '$.dat
 
 const mailLabelSql = (labels: string, message = "m") => `(${message}.channel = 'gmail' AND EXISTS (
   SELECT 1 FROM json_each(${message}.extra_json, '$.labelIds') label WHERE UPPER(label.value) IN (${labels})))`;
+const DRAFT_MAIL_SQL = mailLabelSql("'DRAFT'");
+const LATEST_DELIVERED_SQL = `SELECT m.id FROM messages m
+  WHERE m.thread_id = t.id AND NOT ${DRAFT_MAIL_SQL} ORDER BY m.ts DESC, m.id DESC LIMIT 1`;
 const HIDDEN_MAIL_SQL = mailLabelSql("'DRAFT', 'TRASH', 'SPAM'");
 
 /**
@@ -1038,7 +1043,7 @@ export class SqliteStore {
        WHERE t.channel IN ('gmail', 'email')
          AND (t.alert_key IS NOT NULL OR d.signals_json LIKE '%"billing_alert"%' OR t.labels_json LIKE '%"Billing Alert"%')
          AND t.alert_checked_id IS NOT (
-           SELECT ? || m.id FROM messages m WHERE m.thread_id = t.id AND m.is_from_me = 0 AND m.deleted = 0
+           SELECT ? || m.id FROM messages m WHERE m.thread_id = t.id AND m.is_from_me = 0 AND m.deleted = 0 AND NOT ${DRAFT_MAIL_SQL}
            ORDER BY m.ts DESC, m.id DESC LIMIT 1)`,
     ).all(`${BILLING_RULE_VERSION}:`) as SqlRow[];
     for (const row of rows) this.refreshAlertGroup(String(row.id));
@@ -1056,7 +1061,7 @@ export class SqliteStore {
     if (!row || (row.channel !== "gmail" && row.channel !== "email")) return false;
     const latest = this.db
       .prepare(
-        `SELECT * FROM messages WHERE thread_id = ? AND is_from_me = 0 AND deleted = 0
+        `SELECT * FROM messages m WHERE thread_id = ? AND is_from_me = 0 AND deleted = 0 AND NOT ${DRAFT_MAIL_SQL}
          ORDER BY ts DESC, id DESC LIMIT 1`,
       )
       .get(threadId) as SqlRow | undefined;
@@ -2206,12 +2211,17 @@ export class SqliteStore {
   refreshMessageExtras(thread: CommsThread, messages: readonly CommsMessage[]): void {
     this.noteMailReport(thread.accountId, thread.externalId);
     this.withTransaction(() => {
+      let draftChanged = false;
       for (const { externalId, extra } of messages) {
         const row = this.findExternalMessage(thread.channel, thread.accountId, externalId);
         if (!row || !extra) continue;
+        const previous = this.getMessageById(String(row.id))!.extra;
+        if (Array.isArray(extra.labelIds) && extra.labelIds.includes("DRAFT") !==
+            (Array.isArray(previous?.labelIds) && previous.labelIds.includes("DRAFT"))) draftChanged = true;
         this.db.prepare("UPDATE messages SET extra_json = ? WHERE id = ?")
-          .run(JSON.stringify({ ...this.getMessageById(String(row.id))!.extra, ...extra }), String(row.id));
+          .run(JSON.stringify({ ...previous, ...extra }), String(row.id));
       }
+      if (draftChanged) this.refreshMailSummary(thread.id);
     });
   }
 
@@ -2239,6 +2249,8 @@ export class SqliteStore {
       }
 
       if (ev.kind === "message.upserted") {
+        const labels = ev.message.extra?.labelIds;
+        const draft = ev.channel === "gmail" && Array.isArray(labels) && labels.includes("DRAFT");
         const keptApart = this.joinReportedChat(ev);
         if (keptApart) {
           const participantHandles = ev.thread.participantHandles?.filter((handle) => !isSameAddress(handle, keptApart));
@@ -2303,7 +2315,7 @@ export class SqliteStore {
         } else {
           threadId = String(existingThread.id);
         }
-        if (existingThread && !homeThread) {
+        if (existingThread && !homeThread && !draft) {
           const mergedParticipants = Array.from(
             new Set([
               ...safeJsonParse<string[]>(existingThread.participant_handles_json, []),
@@ -2485,8 +2497,8 @@ export class SqliteStore {
         }
 
         this.refreshThreadSummary(threadId, {
-          incrementUnread: Boolean(existingThread && created && !ev.message.isFromMe),
-          explicitUnreadCount: homeThread ? undefined : ev.thread.unreadCount,
+          incrementUnread: Boolean(existingThread && created && !draft && !ev.message.isFromMe),
+          explicitUnreadCount: homeThread || draft ? undefined : ev.thread.unreadCount,
         });
 
         const thread = this.getThread(threadId);
@@ -2503,6 +2515,10 @@ export class SqliteStore {
       if (ev.kind === "message.labels") {
         const row = this.findExternalMessage(ev.channel, ev.accountId, ev.externalMessageId);
         const message = row && this.changeMessageLabels(String(row.id), ev.added, ev.removed);
+        if (message && ev.channel === "gmail" && (ev.added?.includes("DRAFT") || ev.removed?.includes("DRAFT"))) {
+          this.refreshMailSummary(message.threadId);
+          return { kind: "updated", thread: this.getThread(message.threadId), message };
+        }
         return message ? { kind: "labels", thread: this.getThread(message.threadId), message } : { kind: "noop", thread: null };
       }
 
@@ -2635,6 +2651,24 @@ export class SqliteStore {
       .run(messageId, info.lastInsertRowid);
   }
 
+  private refreshMailSummary(threadId: string): void {
+    const unread = this.db.prepare(`SELECT count(*) AS n FROM messages m
+      WHERE m.thread_id = ? AND m.deleted = 0 AND NOT ${DRAFT_MAIL_SQL} AND ${mailLabelSql("'UNREAD'")}`).get(threadId);
+    this.refreshThreadSummary(threadId, { explicitUnreadCount: Number(unread?.n) });
+  }
+
+  /** Rebuild summaries left pointing to an unsent reply by earlier versions. */
+  repairDraftSummaries(): Set<string> {
+    const stale = this.db.prepare(`SELECT t.id FROM threads t
+      JOIN messages m ON m.id = (SELECT id FROM messages WHERE thread_id = t.id ORDER BY ts DESC, id DESC LIMIT 1)
+      WHERE t.channel = 'gmail' AND t.last_message_at = m.ts AND ${DRAFT_MAIL_SQL}`).all();
+    const ids = new Set(stale.map(row => String(row.id)));
+    if (ids.size) this.withTransaction(() => {
+      for (const id of ids) this.refreshMailSummary(id);
+    });
+    return ids;
+  }
+
   private refreshThreadSummary(
     threadId: string,
     opts: { incrementUnread?: boolean; explicitUnreadCount?: number },
@@ -2642,13 +2676,17 @@ export class SqliteStore {
     const latest = this.db
       .prepare(
         `SELECT ts, text, sender, sender_id, subject, extra_json, is_from_me, deleted
-         FROM messages
-         WHERE thread_id = ?
+         FROM messages m
+         WHERE thread_id = ? AND NOT ${DRAFT_MAIL_SQL}
          ORDER BY ts DESC, id DESC
          LIMIT 1`,
       )
       .get(threadId) as SqlRow | undefined;
-    if (!latest) return;
+    if (!latest) {
+      this.db.prepare(`UPDATE threads SET last_message_at = 0, last_message_preview = '', last_message_sender = '',
+        last_message_from_me = 0, needs_reply = 0, unread_count = 0 WHERE id = ? AND channel = 'gmail'`).run(threadId);
+      return;
+    }
 
     const current = this.db
       .prepare(`SELECT id, unread_count, channel, account_id, client_id, title, source_title, is_group, external_id,
@@ -2939,8 +2977,7 @@ export class SqliteStore {
     const threads = this.db.prepare(`
       SELECT t.id, channel, external_id, title, source_title, is_group, participant_handles_json,
              last_message_sender, source_last_message_sender, last_message_from_me,
-             (SELECT sender_id FROM messages WHERE thread_id = t.id
-              ORDER BY ts DESC, id DESC LIMIT 1) AS sender_id
+             (SELECT sender_id FROM messages WHERE id = (${LATEST_DELIVERED_SQL})) AS sender_id
       FROM threads t WHERE is_group = 0 OR title LIKE '%,%'
     `).all();
     let changed = 0;
@@ -2960,10 +2997,8 @@ export class SqliteStore {
       const rows = this.db
         .prepare(
           `SELECT t.*,
-                  (SELECT sender_id FROM messages WHERE thread_id = t.id ORDER BY ts DESC, id DESC LIMIT 1) AS latest_sender_id,
-                  (SELECT subject FROM messages WHERE thread_id = t.id ORDER BY ts DESC, id DESC LIMIT 1) AS latest_subject,
-                  (SELECT extra_json FROM messages WHERE thread_id = t.id ORDER BY ts DESC, id DESC LIMIT 1) AS latest_extra_json
-           FROM threads t`,
+                  m.sender_id AS latest_sender_id, m.subject AS latest_subject, m.extra_json AS latest_extra_json
+           FROM threads t LEFT JOIN messages m ON m.id = (${LATEST_DELIVERED_SQL})`,
         )
         .all() as SqlRow[];
 
@@ -3046,7 +3081,7 @@ export class SqliteStore {
         const prevNoiseKind = row.noise_kind ? String(row.noise_kind) : null;
         const prevLabelsJson = String(row.labels_json ?? "[]");
         const nextLabelsJson = JSON.stringify(nextLabels);
-        const nextNeedsReply = fromMe || nextNoiseKind !== null ? 0 : 1;
+        const nextNeedsReply = fromMe || nextNoiseKind !== null || (row.channel === "gmail" && !row.last_message_at) ? 0 : 1;
 
         if (nextClientId !== prevClientId) clientsUpdated++;
         if (resolved.title !== String(row.title)) titlesUpdated++;
@@ -4658,8 +4693,21 @@ export class SqliteStore {
       );
   }
 
+  private digestWindow?: { key: string; after: number; rows: SqlRow[] };
+  private ownerCache?: { revision: string; owners: Map<string, string> };
+
+  private digestRevision(): string {
+    const row = this.db.prepare("SELECT total_changes() AS local, data_version AS external FROM pragma_data_version").get()!;
+    return `${row.local}:${row.external}`;
+  }
+
   digestRows(channels: string[], after: number) {
     if (!channels.length) return [];
+    const key = this.digestRevision() + JSON.stringify(channels);
+    const cached = this.digestWindow;
+    if (!this.txOpen && cached?.key === key && cached.after <= after) {
+      return cached.after === after ? cached.rows : cached.rows.filter(row => Number(row.last_message_at) > after);
+    }
     const rows = this.db.prepare(`
       SELECT t.id, t.channel, t.account_id, t.external_id, t.title, t.is_group, t.client_id,
              t.last_message_at, t.last_message_sender, t.last_message_from_me, t.needs_reply,
@@ -4673,12 +4721,12 @@ export class SqliteStore {
              json_extract(m.extra_json, '$.mentionNames') AS mention_names
         FROM threads t
         JOIN clients c ON c.id = t.client_id
-        JOIN messages m ON m.id = (
-          SELECT id FROM messages WHERE thread_id = t.id ORDER BY ts DESC, id DESC LIMIT 1
-        )
+        JOIN messages m ON m.id = (${LATEST_DELIVERED_SQL})
+        LEFT JOIN thread_decisions d ON d.thread_id = t.id
        WHERE t.last_message_at > ? AND t.channel IN (${channels.map(() => "?").join(",")})
-       ORDER BY t.last_message_at DESC, t.id DESC
+       ORDER BY COALESCE(d.priority, 2), t.last_message_at DESC, t.id DESC
     `).all(after, ...channels) as SqlRow[];
+    this.digestWindow = !this.txOpen && rows.length <= 10000 ? { key, after, rows } : undefined;
     return rows;
   }
 
@@ -4690,13 +4738,17 @@ export class SqliteStore {
   }
 
   slackOwners(): Map<string, string> {
+    const revision = this.digestRevision();
+    if (!this.txOpen && this.ownerCache?.revision === revision) return new Map(this.ownerCache.owners);
     const rows = this.db.prepare(`
-      SELECT t.account_id, m.sender_id, max(m.ts)
-      FROM threads t JOIN messages m ON m.thread_id = t.id
-      WHERE t.channel = 'slack' AND m.is_from_me = 1 AND m.sender_id LIKE 'U%'
-      GROUP BY t.account_id
+      SELECT account_id, sender_id, max(ts)
+      FROM messages
+      WHERE channel = 'slack' AND is_from_me = 1 AND sender_id LIKE 'U%'
+      GROUP BY account_id
     `).all();
-    return new Map(rows.map(row => [String(row.account_id), String(row.sender_id)]));
+    const owners = new Map(rows.map(row => [String(row.account_id), String(row.sender_id)]));
+    if (!this.txOpen) this.ownerCache = { revision, owners };
+    return new Map(owners);
   }
 
   listChannelHealth(): AdapterHealth[] {
@@ -4784,8 +4836,8 @@ export class SqliteStore {
     const bounded = Math.max(1, Math.min(50, Math.floor(limit)));
     const rows = this.db
       .prepare(
-        `SELECT * FROM messages
-         WHERE thread_id = ? AND deleted = 0
+        `SELECT * FROM messages m
+         WHERE thread_id = ? AND deleted = 0 AND NOT ${DRAFT_MAIL_SQL}
          ORDER BY ts DESC, id DESC
          LIMIT ?`,
       )
@@ -4796,8 +4848,8 @@ export class SqliteStore {
   getLatestMessageIdForThread(threadId: string): string | null {
     const row = this.db
       .prepare(
-        `SELECT id FROM messages
-         WHERE thread_id = ? AND deleted = 0
+        `SELECT id FROM messages m
+         WHERE thread_id = ? AND deleted = 0 AND NOT ${DRAFT_MAIL_SQL}
          ORDER BY ts DESC, id DESC
          LIMIT 1`,
       )

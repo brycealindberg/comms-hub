@@ -310,6 +310,7 @@ export class CommsHub {
       fetchImpl: opts.fetchImpl,
       nowFn: this.nowFn,
     });
+    this.retriageOvertaken(this.store.repairDraftSummaries());
     this.syncTimeoutMs = opts.syncTimeoutMs ?? SYNC_NOW_TIMEOUT_MS;
     this.webhooks = new WebhookDispatcher({
       store: this.store,
@@ -1261,7 +1262,7 @@ export class CommsHub {
       const upsert: InboundThreadUpsert = {
         externalId: externalThreadId, accountId, title: found.title, isGroup: found.isGroup,
         participantHandles: found.participantHandles ?? [],
-        unreadCount: messages.filter(({ extra }) => Array.isArray(extra?.labelIds) && extra.labelIds.includes("UNREAD")).length,
+        unreadCount: messages.filter(({ extra }) => Array.isArray(extra?.labelIds) && !extra.labelIds.includes("DRAFT") && extra.labelIds.includes("UNREAD")).length,
       };
       // Not left to the next sync, because one that starts again after a gap does not list every conversation.
       for (const message of messages.filter(isNew)) {
@@ -1279,6 +1280,7 @@ export class CommsHub {
     gone: readonly { readonly externalId: string }[],
   ): void {
     const { channel, accountId } = thread;
+    const before = this.store.getLatestMessageIdForThread(thread.id);
     const results = this.store.inTransaction(() => {
       this.store.refreshMessageExtras(thread, messages);
       const added = messages.filter(({ externalId }) => !known.has(externalId)).map((message) =>
@@ -1289,7 +1291,7 @@ export class CommsHub {
       this.store.setMailCurrent(thread.id);
       return [...added, ...removed];
     });
-    if (results.length === 0) return;
+    if (results.length === 0 && before === this.store.getLatestMessageIdForThread(thread.id)) return;
     this.retriageOvertaken(new Set([thread.id]));
     for (const { kind, message } of results) {
       if (kind === "deleted" && message) this.broker.publish({ kind: "message.updated", threadId: thread.id, message });
