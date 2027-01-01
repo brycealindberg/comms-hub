@@ -123,13 +123,10 @@ export class TelegramAdapter extends FeedAdapter {
       const after = reaction.new_reaction.map(key);
       const chatStr = String(reaction.chat.id);
       const suffix = ":" + reaction.message_id;
-      const exact = this.recent.get(chatStr + suffix);
-      const matches = exact
-        ? [exact]
-        : [...this.recent.values()].filter(e =>
-            e.message.externalId.endsWith(suffix) &&
-            parseTelegramThreadId(e.thread.externalId)?.chatId === chatStr
-          );
+      const matches = [...this.recent.values()].filter(e =>
+        e.message.externalId.endsWith(suffix) &&
+        parseTelegramThreadId(e.thread.externalId)?.chatId === chatStr
+      );
       if (matches.length > 1) return [];
       const matched = matches[0];
       const threadExternalId = matched?.thread.externalId ?? chatStr;

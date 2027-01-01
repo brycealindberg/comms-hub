@@ -149,6 +149,30 @@ test("Bot API isolates external message IDs across distinct business connections
     },
   });
   assert.deepEqual(ambiguous, []);
+
+  await adapter.handleWebhook({
+    channel: "telegram",
+    headers: {},
+    body: {
+      update_id: 4,
+      message: { message_id: 5, date: 1700000003, chat: { id: 42, type: "private" }, from: { id: 1, first_name: "Ana" }, text: "Plain chat message" },
+    },
+  });
+  const mixedAmbiguous = await adapter.handleWebhook({
+    channel: "telegram",
+    headers: {},
+    body: {
+      update_id: 5,
+      message_reaction: {
+        chat: { id: 42, type: "private" },
+        message_id: 5,
+        user: { id: 1, first_name: "Ana" },
+        old_reaction: [],
+        new_reaction: [{ emoji: "🔥" }],
+      },
+    },
+  });
+  assert.deepEqual(mixedAmbiguous, []);
 });
 
 test("Bot API downloads audio with the configured byte limit", async () => {
