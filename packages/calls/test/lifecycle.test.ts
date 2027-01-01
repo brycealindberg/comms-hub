@@ -318,3 +318,33 @@ test("silent service defaults never require confirmation", t => {
   const service = setup(t, { consent: { mode: "off" }, requireNoticeConfirmation: true });
   assert.equal(service.getSettings().requireConsentConfirmation, false);
 });
+
+test("updating confirmation settings republishes ringing calls in both directions", async t => {
+  const service = setup(t, {
+    consent: { mode: "announcement", overrides: { carol: "off" } },
+    requireNoticeConfirmation: true,
+  });
+  const events: Array<{ id: string; contact: string; requireConsentConfirmation?: boolean }> = [];
+  service.subscribe(call => events.push({
+    id: call.id, contact: call.contact, requireConsentConfirmation: call.requireConsentConfirmation,
+  }));
+  const alice = await service.handleEvent(ring);
+  const carol = await service.handleEvent({ ...ring, eventId: "e-carol", externalId: "c-carol", contact: "carol" });
+  assert.ok(alice && carol);
+  assert.equal(alice.requireConsentConfirmation, true);
+  assert.equal(carol.requireConsentConfirmation, false);
+
+  events.length = 0;
+  service.updateSettings({ consentMode: "beep", requireConsentConfirmation: false });
+  assert.deepEqual(Object.fromEntries(events.map(e => [e.contact, e.requireConsentConfirmation])), {
+    alice: false,
+    carol: false,
+  });
+
+  events.length = 0;
+  service.updateSettings({ consentMode: "announcement", requireConsentConfirmation: true });
+  assert.deepEqual(Object.fromEntries(events.map(e => [e.contact, e.requireConsentConfirmation])), {
+    alice: true,
+    carol: false,
+  });
+});

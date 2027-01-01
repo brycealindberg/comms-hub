@@ -108,7 +108,12 @@ export class CallsService {
   }
 
   updateSettings(patch: Partial<CallSettings>): CallSettings {
-    return this.store.saveSettings(patch, this.defaultSettings());
+    const settings = this.store.saveSettings(patch, this.defaultSettings());
+    for (const id of this.store.ringingBefore(Number.MAX_SAFE_INTEGER)) {
+      const call = this.store.getCall(id);
+      if (call && call.state === "ringing" && call.endedAt === null) this.publish(call);
+    }
+    return settings;
   }
 
   async getSetupStatus(): Promise<CallSetupStatus> {
