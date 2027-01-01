@@ -1,3 +1,4 @@
+import type { ClaimThreadRequest, ListClaimsQuery, ReleaseThreadClaimRequest, ThreadClaim } from "./queue.ts";
 import type {
   ReactMessageRequest, ReactMessageResponse, EditMessageRequest, EditMessageResponse,
   DeleteMessageResponse, SyncNowRequest, SyncNowResponse,
@@ -210,6 +211,7 @@ export class CommsHubClient {
         clientId: query.clientId,
         needsReply: query.needsReply,
         needsYou: query.needsYou,
+        decisionAction: query.decisionAction,
         unreadOnly: query.unreadOnly,
         includeSnoozed: query.includeSnoozed,
         excludeNoise: query.excludeNoise,
@@ -218,6 +220,22 @@ export class CommsHubClient {
       },
       signal,
     });
+  }
+
+  claimThread(
+    threadId: string, req: ClaimThreadRequest, signal?: AbortSignal,
+  ): Promise<{ readonly claim: ThreadClaim }> {
+    return this.requestJson("POST", `/threads/${encodeURIComponent(threadId)}/claim`, { body: req, signal });
+  }
+
+  releaseThreadClaim(
+    threadId: string, req: ReleaseThreadClaimRequest = {}, signal?: AbortSignal,
+  ): Promise<{ readonly released: boolean }> {
+    return this.requestJson("DELETE", `/threads/${encodeURIComponent(threadId)}/claim`, { body: req, signal });
+  }
+
+  listClaims(query: ListClaimsQuery = {}, signal?: AbortSignal): Promise<{ readonly claims: readonly ThreadClaim[] }> {
+    return this.requestJson("GET", "/claims", { query: { ...query }, signal });
   }
 
   getThreadMessages(

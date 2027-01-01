@@ -1,7 +1,9 @@
 import { readFile } from "node:fs/promises";
 import { basename } from "node:path";
 import {
+  CLAIM_ASSIGNEE_TYPES, DEFAULT_CLAIM_TTL_MS, MAX_CLAIM_TTL_MS,
   DECISION_ACTIONS,
+  normalizeDecisionAction,
   THREAD_ACTIONS,
   WEBHOOK_EVENT_TYPES,
   WEBHOOK_FILTER_SCHEMA,
@@ -101,6 +103,7 @@ const BASE_TOOLS: readonly McpToolDefinition[] = [
       properties: {
         channel: { type: "string", description: "Filter by channel id (e.g. whatsapp, slack, gmail, imessage, upwork)." },
         clientId: { type: "string", description: "Filter by routed client id." },
+        decisionAction: { type: "string", enum: DECISION_ACTIONS },
         needsReply: { type: "boolean", description: "Only return threads currently needing a reply." },
         unreadOnly: { type: "boolean", description: "Only return threads with unread messages." },
         includeSnoozed: { type: "boolean", description: "Include snoozed threads." },
@@ -286,6 +289,35 @@ const TRIAGE_ACTIONS = ["snooze", "mute_sender", "mark_handled"] as const;
 
 const PARITY_TOOLS: readonly McpToolDefinition[] = [
   {
+    name: "comms_claim_thread",
+    description: "Claim a thread or renew your lease. Only a human taking over may set force.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["threadId", "assignee", "assigneeType"],
+      properties: {
+        threadId: { type: "string", minLength: 1 }, assignee: { type: "string", minLength: 1 },
+        assigneeType: { type: "string", enum: CLAIM_ASSIGNEE_TYPES },
+        ttlMs: { type: "integer", minimum: 1, maximum: MAX_CLAIM_TTL_MS, default: DEFAULT_CLAIM_TTL_MS },
+        note: { type: "string" }, issueRef: { type: "string" }, force: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "comms_release_claim",
+    description: "Release a thread claim. Provide its assignee or explicitly force release.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["threadId"],
+      properties: { threadId: { type: "string", minLength: 1 }, assignee: { type: "string" }, force: { type: "boolean" } },
+    },
+  },
+  {
+    name: "comms_list_claims",
+    description: "List current thread claims. Set activeOnly to false to include expired claims.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: { activeOnly: { type: "boolean", default: true }, assignee: { type: "string" }, threadId: { type: "string" } },
+    },
+  },
+  {
     name: "comms_batch_triage",
     description: "Sign and apply up to 50 triage actions. Use the receipt messageId as receiptId and a stable cardId. " +
       "mute_sender mutes the latest inbound sender. Check each result for errors. Never sends messages.",
@@ -452,6 +484,7 @@ export type McpHubBackend = Pick<CommsHubClient,
   | "performThreadAction" | "prepareMessage" | "sendMessage" | "markRead" | "digest" | "syncNow"
   | "reactMessage" | "editMessage" | "deleteMessage" | "submitDecisionFeedback" | "recomputeDecisions"
   | "signActions" | "executeActionBatch"
+  | "claimThread" | "releaseThreadClaim" | "listClaims"
   | "listReceipts" | "listWebhookDeliveries"
   | "uploadAttachment" | "downloadAttachment"
   | "getDecisionStats" | "listWebhooks" | "createWebhook" | "deleteWebhook" | "testWebhook" | "getOpenApi">;
@@ -953,8 +986,29 @@ class HubToolSet implements McpToolSet {
           return toolOk(health);
         }
 
+        case "comms_claim_thread": {
+          const assigneeType = CLAIM_ASSIGNEE_TYPES.find(type => type === args.assigneeType);
+          if (!assigneeType) throw new ToolArgError("Invalid assigneeType");
+          return toolOk(await this.client.claimThread(asNonEmptyString(args.threadId, "threadId"), {
+            assignee: asNonEmptyString(args.assignee, "assignee"), assigneeType,
+            ttlMs: asOptionalPositiveInt(args.ttlMs, "ttlMs"), note: asOptionalString(args.note, "note"),
+            issueRef: asOptionalString(args.issueRef, "issueRef"), force: asOptionalBoolean(args.force, "force"),
+          }, signal));
+        }
+        case "comms_release_claim":
+          return toolOk(await this.client.releaseThreadClaim(asNonEmptyString(args.threadId, "threadId"), {
+            assignee: asOptionalString(args.assignee, "assignee"), force: asOptionalBoolean(args.force, "force"),
+          }, signal));
+        case "comms_list_claims":
+          return toolOk(await this.client.listClaims({
+            activeOnly: asOptionalBoolean(args.activeOnly, "activeOnly"), assignee: asOptionalString(args.assignee, "assignee"),
+            threadId: asOptionalString(args.threadId, "threadId"),
+          }, signal));
         case "comms_list_threads": {
+          const decisionAction = normalizeDecisionAction(args.decisionAction);
+          if (args.decisionAction !== undefined && !decisionAction) throw new ToolArgError("Invalid decisionAction");
           const query: ListThreadsQuery = {
+            decisionAction,
             channel: asOptionalString(args.channel, "channel"),
             clientId: asOptionalString(args.clientId, "clientId"),
             needsReply: asOptionalBoolean(args.needsReply, "needsReply"),
@@ -1103,7 +1157,7 @@ class HubToolSet implements McpToolSet {
         case "comms_delete_message":
           return toolOk(await this.client.deleteMessage(asNonEmptyString(args.messageId, "messageId"), signal));
         case "comms_decision_feedback": {
-          const actualAction = DECISION_ACTIONS.find((a) => a === args.actualAction);
+          const actualAction = normalizeDecisionAction(args.actualAction);
           if (!actualAction) {
             throw new ToolArgError(`"actualAction" must be one of: ${DECISION_ACTIONS.join(", ")}`);
           }

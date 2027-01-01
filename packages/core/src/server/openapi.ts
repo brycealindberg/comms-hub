@@ -1,8 +1,10 @@
 import {
   WEBHOOK_FILTER_SCHEMA, WEBHOOK_PAYLOAD_MODE_SCHEMA,
   CARD_ACTIONS,
+  CLAIM_ASSIGNEE_TYPES, DEFAULT_CLAIM_TTL_MS, MAX_CLAIM_TTL_MS,
   CONTACT_ROLES,
   DECISION_ACTIONS,
+  DECISION_OWNERS,
   NOISE_KINDS,
   THREAD_ACTIONS,
   WEBHOOK_EVENT_TYPES,
@@ -93,11 +95,21 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     reactions: list(obj({ key: str, "emoji?": str, sender: str, "senderId?": nullable("string"), "ts?": epochMs })),
     attachments: list(ref("Attachment")), truncated: bool, "more?": nullable("string"), "extra?": anyObject,
   }),
+  ThreadClaim: obj({
+    threadId: str, assignee: str, assigneeType: oneOf(CLAIM_ASSIGNEE_TYPES),
+    claimedAt: epochMs, expiresAt: epochMs, note: nullable("string"), issueRef: nullable("string"),
+  }),
+  ClaimThreadRequest: obj({
+    assignee: { ...str, minLength: 1 }, assigneeType: oneOf(CLAIM_ASSIGNEE_TYPES),
+    "ttlMs?": { ...int, minimum: 1, maximum: MAX_CLAIM_TTL_MS, default: DEFAULT_CLAIM_TTL_MS },
+    "note?": str, "issueRef?": str, "force?": { ...bool, description: "Only a human can take over an active claim." },
+  }),
+  ReleaseThreadClaimRequest: obj({ "assignee?": str, "force?": bool }),
   ThreadDecision: obj({
     threadId: str, evaluatedMessageId: str, policyVersion: str,
     tier: oneOf(["deterministic", "fast_model", "deep_model"]), action: oneOf(DECISION_ACTIONS),
     priority: { type: "integer", minimum: 0, maximum: 3 }, confidence: num,
-    owner: oneOf(["bryce", "agent", "team", "other", "none"]), reason: str, signals: list(str),
+    owner: oneOf(DECISION_OWNERS), reason: str, signals: list(str),
     "suggestedReplyIntent?": nullable("string"), "followUpAt?": nullable("integer"),
     "modelId?": nullable("string"), latencyMs: num, createdAt: epochMs, "updatedAt?": epochMs,
   }),
@@ -128,6 +140,7 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     totalUnread: int, totalNeedsReply: int, "totalNeedsYou?": int, "noiseCount?": int,
   }),
   OutboxRecord: obj({
+    "stale?": { const: true }, "staleWarning?": str,
     draftId: str, clientRequestId: nullable("string"), threadId: str, channel: str, targetHost: str,
     state: oneOf(["prepared", "queued", "dispatching", "sent", "uncertain", "failed_before_send", "denied"]),
     text: str, textHash: str, externalMessageId: nullable("string"), error: nullable("string"),
@@ -196,6 +209,7 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     "confirmations?": confirmations,
   }),
   ContractorDraft: obj({
+    "stale?": { const: true }, "staleWarning?": str,
     id: str, personId: str, personName: str, threadId: str, threadTitle: str, channel: str, text: str,
     files: {
       ...list(obj({ id: str, name: str, size: int })), description: "Files that go out with it. Open one with GET /api/attachments/{id}.",
@@ -479,9 +493,23 @@ const OPERATIONS: readonly Operation[] = [
       409: failure("The cursor is ahead of this hub."),
     },
   }],
+  ["get", "/api/claims", "listClaims", "Threads", "List thread claims", obj({ claims: list(ref("ThreadClaim")) }), {
+    params: [query("activeOnly", { ...bool, default: true }), query("assignee", str), query("threadId", str)],
+    responses: { 400: failure("Invalid filter."), 404: failure("Thread not found.") },
+  }],
+  ["post", "/api/threads/{threadId}/claim", "claimThread", "Threads", "Claim a thread or renew a lease",
+    obj({ claim: ref("ThreadClaim") }), {
+      body: body(ref("ClaimThreadRequest")), responses: { 409: failure("Thread already claimed.") },
+    }],
+  ["delete", "/api/threads/{threadId}/claim", "releaseThreadClaim", "Threads", "Release a thread claim",
+    obj({ released: bool }), {
+      description: "Supply the active assignee or force release. Fields in the JSON body override query parameters.",
+      body: body(ref("ReleaseThreadClaimRequest"), false), params: [query("assignee", str), query("force", bool)],
+      responses: { 409: failure("Assignee does not match the active claim.") },
+    }],
   ["get", "/api/threads", "listThreads", "Threads", "List inbox threads", ref("ThreadList"), {
     params: [
-      query("channel", str), query("clientId", str), query("needsReply", bool), query("needsYou", bool), query("unreadOnly", bool),
+      query("channel", str), query("clientId", str), query("needsReply", bool), query("needsYou", bool), query("decisionAction", oneOf(DECISION_ACTIONS)), query("unreadOnly", bool),
       query("includeSnoozed", bool), query("excludeNoise", bool), query("cursor", str), query("limit", int),
     ],
   }],

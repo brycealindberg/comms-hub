@@ -101,7 +101,7 @@ export class DecisionEngine {
         threadId: thread.id,
         messageId: existing.evaluatedMessageId,
         predictedAction: existing.action,
-        actualAction: "needs_bryce_today",
+        actualAction: "needs_owner_today",
         source: "implicit_reply",
         note: "Owner replied to thread previously predicted as non-reply",
         now: this.nowFn(),
@@ -249,8 +249,8 @@ export class DecisionEngine {
     });
 
     const reasonMap: Record<DecisionAction, string> = {
-      needs_bryce_now: "Marked Urgent (P0) by you",
-      needs_bryce_today: "Marked Needs You (P1) by you",
+      needs_owner_now: "Marked Urgent (P0) by you",
+      needs_owner_today: "Marked Needs You (P1) by you",
       delegate_or_agent: "Marked Delegatable (P2) by you",
       waiting_on_other: "Marked Waiting by you",
       defer_snooze: "Snoozed for later by you",
@@ -259,7 +259,7 @@ export class DecisionEngine {
     };
 
     const followUpAt =
-      req.actualAction === "defer_snooze"
+      feedback.actualAction === "defer_snooze"
         ? (req.snoozeUntil ?? now + 18 * 3_600_000)
         : existing?.followUpAt ?? null;
 
@@ -268,11 +268,11 @@ export class DecisionEngine {
       evaluatedMessageId: this.store.getLatestMessageIdForThread(threadId) ?? latestMessageId,
       policyVersion: this.policyVersion,
       tier: "deterministic",
-      action: req.actualAction,
-      priority: actionPriority(req.actualAction),
+      action: feedback.actualAction,
+      priority: actionPriority(feedback.actualAction),
       confidence: 1,
-      owner: actionOwner(req.actualAction),
-      reason: req.note?.trim() || reasonMap[req.actualAction],
+      owner: actionOwner(feedback.actualAction),
+      reason: req.note?.trim() || reasonMap[feedback.actualAction],
       signals: [...new Set([...(existing?.signals ?? []), "user_override"])],
       suggestedReplyIntent: existing?.suggestedReplyIntent ?? null,
       followUpAt,
@@ -287,22 +287,22 @@ export class DecisionEngine {
 
     let updatedThread = thread;
     if (req.applyToThread !== false) {
-      if (req.actualAction === "archive_noise") {
+      if (feedback.actualAction === "archive_noise") {
         updatedThread =
           this.store.updateThreadState(threadId, { noiseKind: "muted_rule", unreadCount: 0 }) ??
           thread;
-      } else if (req.actualAction === "defer_snooze") {
+      } else if (feedback.actualAction === "defer_snooze") {
         updatedThread =
           this.store.updateThreadState(threadId, { snoozedUntil: followUpAt }) ?? thread;
-      } else if (req.actualAction === "fyi_keep") {
+      } else if (feedback.actualAction === "fyi_keep") {
         updatedThread =
           this.store.updateThreadState(threadId, { unreadCount: 0, snoozedUntil: null }) ?? thread;
         this.store.setThreadNeedsReply(threadId, false);
         updatedThread = this.store.getThread(threadId) ?? updatedThread;
       } else if (
-        req.actualAction === "needs_bryce_now" ||
-        req.actualAction === "needs_bryce_today" ||
-        req.actualAction === "delegate_or_agent"
+        feedback.actualAction === "needs_owner_now" ||
+        feedback.actualAction === "needs_owner_today" ||
+        feedback.actualAction === "delegate_or_agent"
       ) {
         updatedThread =
           this.store.updateThreadState(threadId, { noiseKind: null, snoozedUntil: null }) ?? thread;

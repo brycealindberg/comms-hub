@@ -63,6 +63,7 @@ import type {
 import { assertAdapterCapabilities } from "@comms-hub/adapter-sdk";
 import { ADAPTER_TRANSPORTS, isReservedEdgeId, type ChannelConfig, type ClientConfig, type CommsHubConfig } from "../config.ts";
 import { HubError } from "../errors.ts";
+import { QueueService } from "../queue/service.ts";
 import { ActionService } from "../actions/service.ts";
 import { resolveActionSecret } from "../actions/descriptor.ts";
 import { EventBroker } from "../events/broker.ts";
@@ -207,6 +208,7 @@ function toAttachment(rec: StoredAttachmentRecord): CommsAttachment {
 export class CommsHub {
   readonly config: CommsHubConfig;
   readonly store: SqliteStore;
+  readonly queue: QueueService;
   readonly broker: EventBroker;
   readonly actions: ActionService;
   readonly media: MediaStore;
@@ -251,6 +253,7 @@ export class CommsHub {
       if (edgeId) this.edgeIdByChannel.set(channel, edgeId);
     }
     this.store = opts.store ?? new SqliteStore(opts.config.server.dbPath);
+    this.queue = new QueueService(this.store, this.nowFn);
     const derivedSelfHandles: string[] = [...(opts.config.selfHandles ?? [])];
     const gmailAccounts = opts.config.channels.gmail?.accounts;
     if (Array.isArray(gmailAccounts)) {
@@ -869,7 +872,11 @@ export class CommsHub {
     if (!res) {
       throw new HubError(404, "thread_not_found", `Thread "${threadId}" not found`);
     }
-    return res;
+    return {
+      ...res,
+      pendingOutbox: res.pendingOutbox.map(draft =>
+        draft.state === "prepared" ? { ...draft, ...this.queue.draftFreshness(draft) } : draft),
+    };
   }
 
   updateThreadState(threadId: string, patch: UpdateThreadStateRequest): CommsThread {

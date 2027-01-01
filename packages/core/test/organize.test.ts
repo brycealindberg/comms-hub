@@ -639,22 +639,22 @@ test("needsYou keeps only chats triage gave to the owner, and drops untriaged hi
     if (!action) return thread!.id;
     hub.store.upsertThreadDecision({
       threadId: thread!.id, evaluatedMessageId: "m", policyVersion: "v1", tier: "fast_model", action,
-      priority: 1, confidence: 1, owner: "bryce", reason: "", signals: [], latencyMs: 0, createdAt: triagedAt,
+      priority: 1, confidence: 1, owner: "owner", reason: "", signals: [], latencyMs: 0, createdAt: triagedAt,
     });
     return thread!.id;
   };
-  add("now", "needs_bryce_now");
-  add("today-but-old", "needs_bryce_today", 60);
+  add("now", "needs_owner_now");
+  add("today-but-old", "needs_owner_today", 60);
   add("untriaged-new", null);
   add("untriaged-history", null, 60);
   add("fyi", "fyi_keep");
   add("agent", "delegate_or_agent");
-  hub.store.updateThreadState(add("muted", "needs_bryce_now"), { muted: true });
-  hub.store.updateThreadState(add("snoozed", "needs_bryce_now"), { snoozedUntil: now + 60_000 });
+  hub.store.updateThreadState(add("muted", "needs_owner_now"), { muted: true });
+  hub.store.updateThreadState(add("snoozed", "needs_owner_now"), { snoozedUntil: now + 60_000 });
   hub.store.updateThreadState(add("snooze-over", "defer_snooze", 1, now - 9), { snoozedUntil: now - 1 });
   hub.store.updateThreadState(add("deferred-after-snooze", "defer_snooze"), { snoozedUntil: now - 1 });
   add("deferred-by-triage", "defer_snooze");
-  add("answered", "needs_bryce_now");
+  add("answered", "needs_owner_now");
   hub.store.ingestEvent(inbound("imessage", "answered", { isFromMe: true, text: "Done", ts: now }));
 
   const page = await invokeServer(handler, "GET", "/api/threads?needsYou=true&limit=1");

@@ -1,4 +1,4 @@
-import { newestOfAlertGroups } from "@comms-hub/contracts";
+import { newestOfAlertGroups, normalizeDecisionAction } from "@comms-hub/contracts";
 import type {
   AttachmentUploadRequest,
   ChannelId,
@@ -87,11 +87,12 @@ function patchList(list: List, t: CommsThread) {
   const include =
     (!q.channel || q.channel === t.channel) &&
     (!q.clientId || q.clientId === t.clientId) &&
+    (!q.decisionAction || normalizeDecisionAction(q.decisionAction) === normalizeDecisionAction(t.decision?.action)) &&
     (!q.needsReply || (t.needsReply && !t.muted && !t.noiseKind)) &&
     (!q.needsYou ||
       (t.needsReply && !t.muted && !t.noiseKind &&
         (t.decision
-          ? t.decision.action.startsWith("needs_bryce") || (t.decision.action === "defer_snooze" &&
+          ? normalizeDecisionAction(t.decision.action)?.startsWith("needs_owner") || (t.decision.action === "defer_snooze" &&
               (t.snoozedUntil ?? 0) > (t.decision.updatedAt ?? t.decision.createdAt))
           : threads.some((v) => v.id === t.id)))) &&
     (!q.unreadOnly || t.unreadCount > 0) &&

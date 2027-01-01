@@ -9,6 +9,7 @@ import type {
   ContactIdentity,
   ContactRole,
   DecisionAction,
+  DecisionActionInput,
   NoiseKind,
   ThreadDecision,
 } from "./msgschema.ts";
@@ -17,6 +18,7 @@ import type { OutboxRecord, StyleFinding } from "./policy.ts";
 export interface ListThreadsQuery {
   readonly channel?: ChannelId;
   readonly clientId?: string;
+  readonly decisionAction?: DecisionActionInput;
   readonly needsReply?: boolean;
   /** Only chats triage says the owner must act on, a subset of `needsReply`. */
   readonly needsYou?: boolean;
@@ -318,7 +320,7 @@ export type CommsHubEvent =
     };
 
 export interface DecisionFeedbackRequest {
-  readonly actualAction: DecisionAction;
+  readonly actualAction: DecisionActionInput;
   readonly note?: string | null;
   readonly source?: string;
   readonly snoozeUntil?: number | null;
