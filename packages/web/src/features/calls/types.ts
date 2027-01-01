@@ -31,6 +31,7 @@ export interface CallRecord {
   direction: "incoming" | "outgoing";
   contact: string;
   state: CallState;
+  autoRecord?: boolean;
   requireConsentConfirmation?: boolean;
   recordingStatus?: "starting" | "recording" | "processing" | "failed" | "completed" | null;
   createdAt: number;

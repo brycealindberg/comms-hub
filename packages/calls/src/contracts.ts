@@ -44,6 +44,7 @@ export interface Call {
   contact: string;
   matrixCallId?: string | null;
   state: CallState;
+  autoRecord?: boolean;
   requireConsentConfirmation?: boolean;
   recordingStatus?: "starting" | "recording" | "processing" | "failed" | "completed" | null;
   recordingUpdatedAt?: number | null;

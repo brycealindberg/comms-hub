@@ -257,7 +257,11 @@ export class CallsService {
   }
 
   withConfirmation<T extends Call>(call: T, settings = this.getSettings()) {
-    return { ...call, requireConsentConfirmation: this.requiresConfirmation(call, settings) };
+    return {
+      ...call,
+      autoRecord: Boolean(this.options.recorder && settings.autoRecord),
+      requireConsentConfirmation: this.requiresConfirmation(call, settings),
+    };
   }
 
   private async startRecording(call: Call, notice: ConsentMode) {

@@ -50,6 +50,7 @@ export function IncomingCallBanner({
   }, [incoming, answer, decline, declining, canConnect]);
 
   if (!incoming) return null;
+  const willAutoRecord = incoming.autoRecord ?? Boolean(settings?.autoRecord);
   const willConfirm = incoming.requireConsentConfirmation ?? (settings ? needsConfirmation(settings) : false);
   return (
     <aside
@@ -61,7 +62,7 @@ export function IncomingCallBanner({
         <div className="min-w-0 flex-1">
           <p className="text-xs text-muted-foreground">Incoming call</p>
           <p className="truncate font-semibold">{incoming.contact}</p>
-          {settings?.autoRecord && (
+          {willAutoRecord && (
             <p className="text-sm">
               {willConfirm
                 ? "You’ll confirm before recording."

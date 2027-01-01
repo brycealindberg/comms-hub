@@ -99,7 +99,11 @@ export function createDemoCallsApiClient(): DemoCallsApiClient {
     return call;
   }
   function snapshot(call: CallRecord) {
-    return { ...structuredClone(call), requireConsentConfirmation: needsConfirmation(settings) };
+    return {
+      ...structuredClone(call),
+      autoRecord: settings.autoRecord,
+      requireConsentConfirmation: needsConfirmation(settings),
+    };
   }
   function notify(type: CallRingEvent["type"], call: CallRecord) {
     for (const listener of listeners) listener({ type, call: snapshot(call) });
@@ -117,6 +121,10 @@ export function createDemoCallsApiClient(): DemoCallsApiClient {
     },
     async updateSettings(patch) {
       settings = { ...settings, ...patch };
+      if (settings.consentMode === "off") settings.requireConsentConfirmation = false;
+      for (const call of calls) {
+        if (call.state === "ringing" && call.endedAt === null) notify("updated", call);
+      }
       return { ...settings };
     },
     async runSelfTest() {

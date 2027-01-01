@@ -701,7 +701,10 @@ test("rendered setup and recording controls", async (t) => {
   });
 
   await t.test("setup and incoming calls agree on all notice and confirmation combinations", () => {
-    const controller = { incoming: { ...client.simulateRing(), requireConsentConfirmation: undefined }, canConnect: true };
+    const controller = {
+      incoming: { ...client.simulateRing(), autoRecord: undefined, requireConsentConfirmation: undefined },
+      canConnect: true,
+    };
     for (const [consentMode, requireConsentConfirmation, preset, confirm] of [
       ["beep", false, "beep", false],
       ["beep", true, null, true],
@@ -831,7 +834,39 @@ test("rendered setup and recording controls", async (t) => {
     assert.match(dock(false, "recording"), /Gentle beep notice enabled/);
     assert.doesNotMatch(dock(false, "recording"), /Gentle beep played/);
     assert.doesNotMatch(dock(false, "recording", "off"), /Gentle beep/);
+    assert.match(dock(true, "recording"), /Recording/);
     assert.doesNotMatch(dock(true, "recording"), /Recording automatically|Confirm consent/);
     assert.doesNotMatch(dock(false, "failed"), /Confirm consent|Recording automatically|Gentle beep/);
+  });
+
+  await t.test("incoming banner follows live per-call autoRecord and demo updates republish ringing calls", async () => {
+    const freshDemo = createDemoCallsApiClient();
+    const updates: Array<{ type: string; autoRecord?: boolean; requireConsentConfirmation?: boolean }> = [];
+    const unsubscribe = freshDemo.subscribeCallEvents(({ type, call }) => {
+      updates.push({ type, autoRecord: call.autoRecord, requireConsentConfirmation: call.requireConsentConfirmation });
+    });
+    const ringing = freshDemo.simulateRing();
+    assert.equal(ringing.autoRecord, true);
+    assert.equal(ringing.requireConsentConfirmation, false);
+    updates.length = 0;
+    await freshDemo.updateSettings({ autoRecord: false, consentMode: "announcement", requireConsentConfirmation: true });
+    assert.deepEqual(updates, [{ type: "updated", autoRecord: false, requireConsentConfirmation: true }]);
+    updates.length = 0;
+    await freshDemo.updateSettings({ autoRecord: true, consentMode: "announcement", requireConsentConfirmation: true });
+    assert.deepEqual(updates, [{ type: "updated", autoRecord: true, requireConsentConfirmation: true }]);
+    unsubscribe();
+
+    const staleOff = { autoRecord: false, consentMode: "beep" as const, requireConsentConfirmation: false, retentionDays: 0 };
+    const staleOn = { autoRecord: true, consentMode: "beep" as const, requireConsentConfirmation: false, retentionDays: 0 };
+    const liveOnBanner = renderToStaticMarkup(createElement(IncomingCallBanner, {
+      controller: { incoming: { ...ringing, autoRecord: true, requireConsentConfirmation: false }, canConnect: true } as unknown as CallController,
+      settings: staleOff,
+    }));
+    assert.match(liveOnBanner, /Recording starts when you answer/);
+    const liveOffBanner = renderToStaticMarkup(createElement(IncomingCallBanner, {
+      controller: { incoming: { ...ringing, autoRecord: false, requireConsentConfirmation: false }, canConnect: true } as unknown as CallController,
+      settings: staleOn,
+    }));
+    assert.doesNotMatch(liveOffBanner, /Recording starts when you answer|You’ll confirm before recording/);
   });
 });

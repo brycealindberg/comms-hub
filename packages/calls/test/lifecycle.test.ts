@@ -323,28 +323,36 @@ test("updating confirmation settings republishes ringing calls in both direction
   const service = setup(t, {
     consent: { mode: "announcement", overrides: { carol: "off" } },
     requireNoticeConfirmation: true,
+    recorder: {
+      async startRecording() {},
+      async stopRecording() {},
+      parseRecordingIngest: parseNativeRecording,
+    },
   });
-  const events: Array<{ id: string; contact: string; requireConsentConfirmation?: boolean }> = [];
+  const events: Array<{ id: string; contact: string; autoRecord?: boolean; requireConsentConfirmation?: boolean }> = [];
   service.subscribe(call => events.push({
-    id: call.id, contact: call.contact, requireConsentConfirmation: call.requireConsentConfirmation,
+    id: call.id, contact: call.contact, autoRecord: call.autoRecord,
+    requireConsentConfirmation: call.requireConsentConfirmation,
   }));
   const alice = await service.handleEvent(ring);
   const carol = await service.handleEvent({ ...ring, eventId: "e-carol", externalId: "c-carol", contact: "carol" });
   assert.ok(alice && carol);
+  assert.equal(alice.autoRecord, true);
   assert.equal(alice.requireConsentConfirmation, true);
+  assert.equal(carol.autoRecord, true);
   assert.equal(carol.requireConsentConfirmation, false);
 
   events.length = 0;
-  service.updateSettings({ consentMode: "beep", requireConsentConfirmation: false });
-  assert.deepEqual(Object.fromEntries(events.map(e => [e.contact, e.requireConsentConfirmation])), {
-    alice: false,
-    carol: false,
+  service.updateSettings({ autoRecord: false, consentMode: "beep", requireConsentConfirmation: false });
+  assert.deepEqual(Object.fromEntries(events.map(e => [e.contact, [e.autoRecord, e.requireConsentConfirmation]])), {
+    alice: [false, false],
+    carol: [false, false],
   });
 
   events.length = 0;
-  service.updateSettings({ consentMode: "announcement", requireConsentConfirmation: true });
-  assert.deepEqual(Object.fromEntries(events.map(e => [e.contact, e.requireConsentConfirmation])), {
-    alice: true,
-    carol: false,
+  service.updateSettings({ autoRecord: true, consentMode: "announcement", requireConsentConfirmation: true });
+  assert.deepEqual(Object.fromEntries(events.map(e => [e.contact, [e.autoRecord, e.requireConsentConfirmation]])), {
+    alice: [true, true],
+    carol: [true, false],
   });
 });
