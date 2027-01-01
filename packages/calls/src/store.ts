@@ -70,6 +70,15 @@ export class CallsStore {
           INSERT INTO calls_migrations VALUES (3);
         `);
       }
+      if (!this.db.prepare("SELECT 1 FROM calls_migrations WHERE version=4").get()) {
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS ignored_call_events (
+            source TEXT NOT NULL, eventId TEXT NOT NULL,
+            PRIMARY KEY(source, eventId)
+          ) STRICT;
+          INSERT INTO calls_migrations VALUES (4);
+        `);
+      }
     });
   }
 
@@ -134,6 +143,16 @@ export class CallsStore {
   recordEvent(source: string, eventId: string, callId: string): boolean {
     return this.db.prepare("INSERT INTO call_events VALUES (?,?,?) ON CONFLICT DO NOTHING")
       .run(source, eventId, callId).changes === 1;
+  }
+
+  isEventIgnored(source: string, eventId: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM ignored_call_events WHERE source=? AND eventId=?")
+      .get(source, eventId));
+  }
+
+  recordIgnoredEvent(source: string, eventId: string): boolean {
+    return this.db.prepare("INSERT INTO ignored_call_events VALUES (?,?) ON CONFLICT DO NOTHING")
+      .run(source, eventId).changes === 1;
   }
 
   transition(id: string, next: CallState, transcript?: Transcript): Call {

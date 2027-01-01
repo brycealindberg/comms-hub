@@ -239,6 +239,31 @@ test("overlapping Matrix rings cancel independently and ambiguous cancellation i
   assert.equal(service.store.listCalls().length, 2);
 });
 
+test("replaying an ignored ambiguous Matrix cancellation does not end a surviving active call", async t => {
+  const requests: string[] = [];
+  const service = new CallsService({
+    store: new CallsStore(), media: livekit(requests), sources: [new MatrixRtcCallSource()],
+  });
+  t.after(() => service.store.db.close());
+  const active = (await service.handleMatrixEvent(matrixEvent("one", notification, "first")))!;
+  await service.join(active.id, "speaker");
+  const ringing = (await service.handleMatrixEvent(matrixEvent("two", notification, "second")))!;
+  const ambiguous = {
+    event_id: "ambiguous-member-leave", type: "m.call.member",
+    room_id: input.room, sender: "@a:example.test", content: { memberships: [] },
+  };
+  await service.handleMatrixEvent(ambiguous);
+  await service.handleMatrixEvent(matrixEvent("end-second", "m.call.hangup", "second"));
+  assert.equal(service.store.requireCall(active.id).state, "active");
+  assert.equal(service.store.requireCall(ringing.id).state, "missed");
+  // Simulate sync checkpoint failure replaying the identical batch against the surviving open call.
+  await service.handleMatrixEvent(ambiguous);
+  await service.handleMatrixEvent(matrixEvent("end-second", "m.call.hangup", "second"));
+  assert.equal(service.store.requireCall(active.id).state, "active");
+  assert.equal(service.store.requireCall(active.id).endedAt, null);
+  assert.deepEqual(requests.map(url => url.split("/").pop()), ["CreateRoom"]);
+});
+
 test("focus and sync use one call for a custom MatrixRTC slot", async t => {
   const { request, service } = await setup(t);
   const slot = "m.call#custom";

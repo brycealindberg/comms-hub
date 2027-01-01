@@ -99,8 +99,12 @@ export class CallsService {
     const source = "source:" + sourceId;
     const seen = this.store.eventCall(source, eventId);
     if (seen) return seen;
+    if (this.store.isEventIgnored(source, eventId)) return;
     const open = this.store.openCalls(sourceId, externalId);
-    if (!event.matrixCallId && open.length > 1) return;
+    if (!event.matrixCallId && open.length > 1) {
+      this.store.recordIgnoredEvent(source, eventId);
+      return;
+    }
     const existing = event.matrixCallId
       ? open.find(call => call.matrixCallId === event.matrixCallId)
         ?? (type === "ring" ? open.find(call => !call.matrixCallId) : undefined)
@@ -120,8 +124,13 @@ export class CallsService {
     if (!existing || (sourceId === "matrix-rtc" && existing.contact !== contact)) return;
     return this.serialize(existing.id, async () => {
       const call = this.store.requireCall(existing.id);
-      if (call.endedAt !== null || this.store.eventCall(source, eventId)) return call;
-      if (sourceId === "matrix-rtc" && !event.matrixCallId && this.store.findOpen(sourceId, externalId)?.id !== call.id) return;
+      if (call.endedAt !== null || this.store.eventCall(source, eventId) || this.store.isEventIgnored(source, eventId)) {
+        return call;
+      }
+      if (sourceId === "matrix-rtc" && !event.matrixCallId && this.store.findOpen(sourceId, externalId)?.id !== call.id) {
+        this.store.recordIgnoredEvent(source, eventId);
+        return;
+      }
       if (type === "answer") {
         const updated = this.store.transaction(() => {
           this.store.recordEvent(source, eventId, call.id);
