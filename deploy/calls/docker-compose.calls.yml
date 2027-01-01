@@ -1,0 +1,212 @@
+name: comms-calls
+
+x-service: &service
+  restart: unless-stopped
+  profiles: [calls]
+x-health: &health
+  interval: 20s
+  timeout: 5s
+  retries: 5
+  start_period: 15s
+
+services:
+  comms-hub:
+    <<: *service
+    networks: [default, speech, matrix]
+    build:
+      context: ../..
+      dockerfile: deploy/calls/Hub.Dockerfile
+      target: hub
+    mem_limit: 1g
+    environment:
+      CALLS_DOMAIN: ${CALLS_DOMAIN}
+      MATRIX_SERVICE_TOKEN: ${MATRIX_SERVICE_TOKEN:-}
+      COMMS_HUB_CONFIG: /etc/hub.json
+      COMMS_HUB_TOKEN: ${COMMS_HUB_TOKEN}
+      COMMS_HUB_WEBHOOK_SECRET: ${COMMS_HUB_WEBHOOK_SECRET}
+      COMMS_CALLS_AUTO_RECORD: ${COMMS_CALLS_AUTO_RECORD:-false}
+      COMMS_CALLS_CONSENT: ${COMMS_CALLS_CONSENT}
+      COMMS_CALLS_CALLBACK_BASE_URL: http://comms-hub:4740
+      COMMS_CALLS_RECORDER_URL: http://call-recorder:8091
+      RECORDER_API_KEY: ${RECORDER_API_KEY}
+      COMMS_CALLS_WHISPER_URL: http://whisper:8000/v1/transcribe
+      LIVEKIT_URL: ws://livekit:7880
+      LIVEKIT_PUBLIC_URL: wss://${CALLS_DOMAIN}/livekit/sfu
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET}
+    volumes:
+      - ./hub.json:/etc/hub.json:ro
+      - hub-data:/data
+    healthcheck:
+      <<: *health
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4740/api/health', {headers: {Authorization: 'Bearer ' + process.env.COMMS_HUB_TOKEN}}).then(r => process.exit(r.ok ? 0 : 1))"]
+
+  web-phone:
+    <<: *service
+    build:
+      context: ../..
+      dockerfile: deploy/calls/Hub.Dockerfile
+      target: phone
+    mem_limit: 192m
+    environment:
+      COMMS_DASHBOARD_HOST: 0.0.0.0
+      COMMS_HUB_URL: http://comms-hub:4740
+      COMMS_HUB_TOKEN: ${COMMS_HUB_TOKEN}
+    healthcheck:
+      <<: *health
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4741/"]
+
+  redis:
+    <<: *service
+    networks: [bus]
+    image: redis:7-alpine
+    mem_limit: 128m
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      <<: *health
+      test: ["CMD", "redis-cli", "ping"]
+
+  livekit:
+    <<: *service
+    networks: [default, bus]
+    image: livekit/livekit-server:v1.14.0
+    mem_limit: 512m
+    command: ["--config", "/etc/livekit.yaml"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./.runtime/livekit.yaml:/etc/livekit.yaml:ro
+    ports:
+      - "${CALLS_BIND_IP:?Run bootstrap.sh first}:7881:7881/tcp"
+      - "${CALLS_BIND_IP:?Run bootstrap.sh first}:7882:7882/udp"
+      - "${CALLS_BIND_IP:?Run bootstrap.sh first}:3478:3478/udp"
+    healthcheck:
+      <<: *health
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:7880/"]
+
+  call-recorder:
+    <<: *service
+    build: ../../packages/call-recorder
+    mem_limit: 256m
+    stop_grace_period: 10m
+    environment:
+      RECORDER_LISTEN_ADDR: ":8091"
+      EMPTY_ROOM_GRACE_MS: "30000"
+      RECORDER_API_KEY: ${RECORDER_API_KEY}
+      RECORDER_WORK_DIR: /recordings
+    volumes:
+      - recordings:/recordings
+    healthcheck:
+      <<: *health
+      test: ["CMD-SHELL", 'wget -qO- --header="Authorization: Bearer $$RECORDER_API_KEY" http://127.0.0.1:8091/health']
+
+  whisper:
+    <<: *service
+    networks: [speech]
+    build:
+      context: ./whisper
+      args:
+        WHISPER_MODEL: ${WHISPER_MODEL}
+    mem_limit: 2g
+    cpus: 2
+    healthcheck:
+      <<: *health
+      start_period: 60s
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+
+  continuwuity:
+    <<: *service
+    networks: [matrix]
+    profiles: [whatsapp]
+    build:
+      context: ./probes
+      args:
+        UPSTREAM: forgejo.ellis.link/continuwuation/continuwuity@sha256:85e6ebbd27532cc71c7be3cd41357fb13c03ddf8cffce348eda396caf45e2fc2
+    mem_limit: 768m
+    command: ["/sbin/conduwuit", "-c", "/etc/continuwuity.toml"]
+    volumes:
+      - ./.runtime/continuwuity.toml:/etc/continuwuity.toml:ro
+      - matrix-data:/var/lib/continuwuity
+    healthcheck:
+      <<: *health
+      test: ["CMD", "/bin/busybox", "wget", "-qO-", "http://127.0.0.1:8008/_matrix/client/versions"]
+
+  mautrix-whatsapp:
+    <<: *service
+    networks: [matrix]
+    profiles: [whatsapp]
+    image: ${MAUTRIX_WHATSAPP_IMAGE}
+    mem_limit: 512m
+    depends_on:
+      continuwuity:
+        condition: service_healthy
+    volumes:
+      - ./.runtime/whatsapp:/data
+      - ./.runtime/mautrix-whatsapp.yaml:/etc/whatsapp-overlay.yaml:ro
+    healthcheck:
+      <<: *health
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:29318/_matrix/mau/live"]
+
+  livekit-sip:
+    <<: *service
+    networks: [default, bus]
+    profiles: [sip]
+    build:
+      context: ./probes
+      args:
+        UPSTREAM: livekit/sip:latest
+    mem_limit: 384m
+    volumes:
+      - ./.runtime/sip-config.yaml:/sip/config.yaml:ro
+    ports:
+      - "${CALLS_BIND_IP:?Run bootstrap.sh first}:5060:5060/udp"
+      - "${CALLS_BIND_IP:?Run bootstrap.sh first}:5060:5060/tcp"
+      - "${CALLS_BIND_IP:?Run bootstrap.sh first}:10000-10100:10000-10100/udp"
+    healthcheck:
+      <<: *health
+      test: ["CMD", "/bin/busybox", "wget", "-qO-", "http://127.0.0.1:8080/"]
+
+  caddy:
+    <<: *service
+    networks: [default, matrix]
+    profiles: [public-tls]
+    image: caddy:2-alpine
+    mem_limit: 128m
+    environment:
+      WEB_PHONE_PASSWORD: ${WEB_PHONE_PASSWORD}
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        test -n "$$WEB_PHONE_PASSWORD" && test "$$WEB_PHONE_PASSWORD" != REPLACE_ME || exit 1
+        PHONE_HASH=$$(printf '%s\n' "$$WEB_PHONE_PASSWORD" | caddy hash-password)
+        export PHONE_HASH
+        unset WEB_PHONE_PASSWORD
+        exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+    ports:
+      - "${CALLS_HTTP_BIND:-127.0.0.1:8080}:80"
+      - "${CALLS_HTTPS_BIND:-127.0.0.1:8443}:443"
+    volumes:
+      - ./.runtime/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    healthcheck:
+      <<: *health
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:2019/config/apps/http/servers/"]
+
+networks:
+  bus:
+    internal: true
+  speech:
+    internal: true
+  matrix: {}
+
+volumes:
+  hub-data:
+  redis-data:
+  recordings:
+  matrix-data:
+  caddy-data:
+  caddy-config:

@@ -4362,6 +4362,12 @@ export class SqliteStore {
     return attachmentIds.map((id) => this.getAttachment(id)?.sha256 ?? id);
   }
 
+  findCallMix(externalId: string, path: string) {
+    const row = this.db.prepare("SELECT id FROM attachments WHERE external_id = ? AND storage_path = ?")
+      .get(externalId, path);
+    return row && this.getAttachment(String(row.id));
+  }
+
   getAttachment(id: string): StoredAttachmentRecord | null {
     const row = this.db
       .prepare("SELECT * FROM attachments WHERE id = ?")

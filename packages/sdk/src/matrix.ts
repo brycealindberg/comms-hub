@@ -42,6 +42,8 @@ export interface MatrixOptions {
   startChats?: boolean;
 }
 
+const rtcEvents = new Set(["org.matrix.msc4075.rtc.notification", "m.call.hangup",
+  "org.matrix.msc3401.call.member", "m.call.member"]);
 const REQUEST_TIMEOUT_MS = 30_000;
 const MEDIA_TIMEOUT_MS = 120_000;
 const MAX_MEDIA_BYTES = 100 * 1024 * 1024;
@@ -72,6 +74,7 @@ function toPattern(raw: RegExp | string | undefined): RegExp | null {
 }
 
 interface Content {
+  notification_type?: string;
   name?: string;
   displayname?: string;
   membership?: string;
@@ -249,6 +252,7 @@ function matrixHttps(url: string, address: string, init: HttpInit): Promise<Resp
 }
 
 export class MatrixAdapter implements ChannelAdapter {
+  onRtcNotification?: (event: MatrixEvent & { room_id: string }) => Promise<void>;
   readonly manifest: AdapterManifest;
   protected readonly options: MatrixOptions;
   protected readonly now: () => number;
@@ -756,7 +760,8 @@ export class MatrixAdapter implements ChannelAdapter {
       timeout: String(wait), set_presence: "offline",
       filter: JSON.stringify({ presence: { not_types: ["*"] }, account_data: { not_types: ["*"] }, room: {
         account_data: { not_types: ["*"] },
-        state: { types: ["m.room.name", "m.room.member", "m.bridge", "uk.half-shot.bridge", "io.element.functional_members"] },
+        state: { types: ["m.room.name", "m.room.member", "m.bridge", "uk.half-shot.bridge", "io.element.functional_members",
+          ...(this.onRtcNotification ? rtcEvents : [])] },
         timeline: { limit: 20 }, ephemeral: { types: [] },
       } }),
     });
@@ -796,6 +801,13 @@ export class MatrixAdapter implements ChannelAdapter {
       if (latest) lastEvents.set(id, latest.event_id);
       for (const event of events) {
         if (event.sender === this.options.bot) this.observe(event);
+      }
+      if (this.onRtcNotification) {
+        for (const event of [...delta.state?.events ?? [], ...events]) {
+          if (!rtcEvents.has(event.type) || this.isSelf(event.sender)) continue;
+          if (event.content.notification_type === "ring" && this.now() - event.origin_server_ts >= 60000) continue;
+          await this.onRtcNotification({ ...event, room_id: id });
+        }
       }
       if (fresh && !delta.timeline?.limited && !events.some(e => isMessage(e) && e.sender !== this.options.bot)) {
         missing.push({ id, room, events });

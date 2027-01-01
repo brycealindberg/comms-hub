@@ -9,6 +9,7 @@
     "node": ">=22.18"
   },
   "scripts": {
+    "test": "node --test test/*.test.ts src/features/calls/calls-ui.test.ts",
     "dev": "vite",
     "build": "tsc -p tsconfig.json --noEmit && vite build",
     "build:contractor": "vite build --config vite.contractor.config.ts",
@@ -19,6 +20,7 @@
     "@base-ui/react": "^1.10.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
+    "livekit-client": "^2.26.3",
     "lucide-react": "^1.94.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

@@ -1,3 +1,4 @@
+import { createCallsIntegration } from "../calls/integration.ts";
 import { ATTACHMENT_FAILURES, MAX_MESSAGE_FILES, THREAD_ACTIONS, getChannelMeta } from "@comms-hub/contracts";
 import { createVoiceProviders, resolveVoiceId, type TtsProvider, type SttProvider } from "@comms-hub/voice";
 import { DraftRewriter, loadProfiles, type VoiceProfile } from "@comms-hub/style";
@@ -60,7 +61,7 @@ import type {
   ThreadMessagesResponse,
   UpdateThreadStateRequest,
 } from "@comms-hub/contracts";
-import { assertAdapterCapabilities } from "@comms-hub/adapter-sdk";
+import { MatrixAdapter, assertAdapterCapabilities } from "@comms-hub/adapter-sdk";
 import { ADAPTER_TRANSPORTS, isReservedEdgeId, type ChannelConfig, type ClientConfig, type CommsHubConfig } from "../config.ts";
 import { HubError } from "../errors.ts";
 import { QueueService } from "../queue/service.ts";
@@ -215,6 +216,7 @@ export class CommsHub {
   readonly broker: EventBroker;
   readonly actions: ActionService;
   readonly media: MediaStore;
+  readonly calls: ReturnType<typeof createCallsIntegration>;
   readonly gate: PolicyGate;
   readonly decisions: DecisionEngine;
   readonly webhooks: WebhookDispatcher;
@@ -332,11 +334,19 @@ export class CommsHub {
       nowFn: this.nowFn,
       ...opts.webhooks,
     });
+    this.calls = createCallsIntegration(this, opts.fetchImpl);
   }
 
   registerAdapter(adapter: ChannelAdapter): void {
     const channel = adapter.manifest.id;
     this.adapters.set(channel, adapter);
+    const calls = this.calls;
+    if (calls && adapter instanceof MatrixAdapter) {
+      adapter.onRtcNotification = async event => {
+        try { await calls.service.handleMatrixEvent(event); }
+        catch { console.error("comms-hub: could not process MatrixRTC notification"); }
+      };
+    }
     const chCfg = this.config.channels[channel];
     const previous = this.store.listChannelHealth().find(h => h.channel === channel);
     const pushOnly = Boolean(chCfg?.enabled) && chCfg?.mode === "webhook";
@@ -470,6 +480,12 @@ export class CommsHub {
       clearTimeout(timer);
     }
     this.pollTimers.clear();
+    if (this.calls) {
+      for (const adapter of this.adapters.values()) {
+        if (adapter instanceof MatrixAdapter) adapter.onRtcNotification = undefined;
+      }
+      await this.calls.close();
+    }
     this.macFiles.close();
     await this.transcriptions?.close();
     await this.decisions.drain();
@@ -759,7 +775,8 @@ export class CommsHub {
     if (ev.kind === "message.delivered") return this.confirmDelivery(ev);
     if (this.transcriptions && ev.kind === "message.upserted" && !ev.message.isFromMe && !ev.message.deleted) {
       const attachments = ev.message.attachments.map(a => {
-        if (a.transcript || !a.mime?.startsWith("audio/")) return a;
+        if (a.transcript || !a.mime?.startsWith("audio/") ||
+            (ev.channel === "calls" && a.externalId?.startsWith("livekit:"))) return a;
         const cached = this.store.getAttachment(a.id);
         return cached?.transcript || cached?.transcriptStatus === "unavailable"
           ? { ...a, transcript: cached.transcript, transcriptStatus: cached.transcriptStatus }
@@ -862,6 +879,7 @@ export class CommsHub {
       now,
       dbMode: "sqlite",
       features: {
+        ...(this.calls && { callsEnabled: true }),
         ttsEnabled: Boolean(this.tts), sttEnabled: Boolean(this.stt), rewriterEnabled: this.rewriter.enabled,
         voicePresets: (this.config.voice?.presets ?? []).map(({ id, label, supportsExpressive }) =>
           ({ id, label, supportsExpressive })),

@@ -1,3 +1,4 @@
+import { createCallsRouter } from "@comms-hub/calls";
 import { queueRoute } from "./queueRoutes.ts";
 import { timingSafeEqual } from "node:crypto";
 import {
@@ -311,6 +312,19 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
     return false;
   };
 
+  const callsRouter = hub.calls && createCallsRouter(hub.calls.service, async req => {
+    const path = req.url?.split("?")[0] ?? "";
+    if (/^\/api\/calls\/[^/]+\/(recording-complete|recording-status|recordings)$/.test(path)) {
+      const expected = hub.config.calls?.recorderApiKey;
+      const token = extractBearerToken(req);
+      return expected && token && safeTokenEqual(token, expected)
+        ? { identity: "recorder", scopes: ["calls:ingest"] } : null;
+    }
+    if (!await authorizeStandard(req)) return null;
+    if (req.method === "POST" && !extractBearerToken(req)) requireJson(req);
+    return { identity: "operator", scopes: ["calls:read", "calls:join", "calls:dial", "calls:devices"] };
+  }, hub.calls.focus);
+
   const authorizeEdge = (req: IncomingMessage): boolean => {
     const { auth, server } = hub.config;
     if (!auth.edgeToken) {
@@ -463,6 +477,21 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
     // A Cloudflare Access login travels in a cookie, so another site must not be able to change anything with it.
     if (method !== "GET" && method !== "HEAD" && isFromAnotherSite(req.headers)) {
       throw new HubError(403, "cross_origin", "Another site cannot change anything in the hub");
+    }
+
+    if (/^\/(api\/calls|livekit\/jwt)(?:\/|$)/.test(path)) {
+      if (!callsRouter) return sendJson(res, 404, { ok: false, error: "calls_disabled" });
+      if (path.startsWith("/api/calls/matrix-rtc/") && !await authorizeStandard(req)) {
+        return sendJson(res, 401, { code: "unauthorized" });
+      }
+      if (!await callsRouter(req, res)) return sendJson(res, 404, { code: "not_found" });
+      if (path === "/api/calls/events" && !res.writableEnded && !res.destroyed) {
+        const cleanup = () => { if (!res.writableEnded) res.end(); };
+        activeSseCleanups.add(cleanup);
+        res.once("close", () => activeSseCleanups.delete(cleanup));
+        if (closing) cleanup();
+      }
+      return;
     }
 
     if (await handleAuthAndCatalogRoutes({

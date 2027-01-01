@@ -1,0 +1,122 @@
+export type CallScope = "calls:read" | "calls:join" | "calls:dial" | "calls:devices" | "calls:ingest";
+export type ConsentMode = "off" | "beep" | "announcement";
+export interface ConsentPolicy {
+  mode: ConsentMode;
+  overrides?: Readonly<Record<string, ConsentMode>>;
+}
+
+export type CallState = "ringing" | "active" | "recording" | "transcribing"
+  | "completed" | "missed" | "declined" | "failed";
+export interface Call {
+  id: string;
+  sourceId: string;
+  externalId: string;
+  direction: "incoming" | "outgoing";
+  contact: string;
+  matrixCallId?: string | null;
+  state: CallState;
+  recordingStatus?: "starting" | "recording" | "processing" | "failed" | "completed" | null;
+  recordingUpdatedAt?: number | null;
+  recordingStage?: "requested" | "audio_persisted" | "transcribed" | "ingested" | null;
+  createdAt: number;
+  endedAt: number | null;
+  transcript: Transcript | null;
+  audioUrl?: string;
+}
+export interface CallEvent {
+  matrixCallId?: string;
+  eventId: string;
+  sourceId: string;
+  externalId: string;
+  contact: string;
+  type: "ring" | "answer" | "hangup" | "decline" | "fail";
+}
+export interface CallSourceAdapter {
+  readonly id: string;
+  readonly kind: "matrix-rtc" | "livekit-sip" | "webrtc-room" | "webhook" | "plugin";
+  normalize(input: unknown): CallEvent | null;
+  dial?(contact: string, room: string): Promise<string>;
+  hangup?(externalId: string): Promise<void>;
+}
+
+export interface ParticipantGrant {
+  room: string;
+  identity: string;
+  canPublish?: boolean;
+  canSubscribe?: boolean;
+  canPublishData?: boolean;
+  hidden?: boolean;
+  recorder?: boolean;
+}
+export interface MediaEvent {
+  id: string;
+  event: string;
+  room?: { name: string };
+}
+export interface CallMediaEngine {
+  createRoom(room: string): Promise<void>;
+  mintParticipantToken(grant: ParticipantGrant): string | Promise<string>;
+  endRoom(room: string): Promise<void>;
+  verifyWebhook(body: Uint8Array, authorization: string): MediaEvent;
+}
+
+export type TrackName = "remote.ogg" | "local.ogg" | "call.ogg" | `track-${number}.ogg`;
+export interface CallTrack {
+  audioUrl?: string;
+  name: TrackName;
+  speaker: string | null;
+  size: number;
+  startedAtMs: number;
+}
+export interface Recording {
+  name: TrackName;
+  speaker: string | null;
+  audio: Blob;
+  startedAtMs?: number;
+}
+export interface CallRecorder {
+  readonly reportsStatus?: boolean;
+  startRecording(call: Call, consent: ConsentMode): Promise<void>;
+  stopRecording(call: Call): Promise<void>;
+  parseRecordingIngest(form: FormData, call: Call): Promise<Recording[]>;
+}
+export interface Segment {
+  start: number;
+  end: number;
+  text: string;
+}
+export interface SpeakerTranscript {
+  speaker: string;
+  segments: Segment[];
+}
+export interface Transcript {
+  text: string;
+  turns: (Segment & { speaker: string })[];
+}
+export interface CallTranscriber {
+  transcribeTrack(track: Recording): Promise<SpeakerTranscript>;
+  mergeSpeakerTranscripts(tracks: SpeakerTranscript[]): Transcript;
+}
+
+export type NotifierKind = "sse-web" | "apns-voip" | "webhook" | "ntfy";
+export interface CallDevice {
+  id: string;
+  kind: NotifierKind;
+  token: string;
+}
+export interface CallNotifier {
+  readonly kind: NotifierKind;
+  notifyIncomingCall(call: Call): Promise<void>;
+  notifyCallEnded(call: Call): Promise<void>;
+}
+export interface CompletedCall {
+  call: Call;
+  recordings: Recording[];
+}
+export class CallError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}

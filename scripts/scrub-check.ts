@@ -67,6 +67,12 @@ export function scanLine(line: string, names: ReadonlySet<string> = privateNames
   return findings;
 }
 
+const goVersionTime = /^(\s*\S+\/\S+\s+v\d+\.\d+\.\d+-(?:[\w.-]+\.)?)20\d\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:[01]\d|2[0-3])[0-5]\d[0-5]\d(?=-[a-f0-9]{12}\b)/;
+
+export function scanFileLine(path: string, line: string): string[] {
+  return scanLine(/(?:^|\/)go\.(?:mod|sum)$/.test(path) ? line.replace(goVersionTime, "$1timestamp") : line);
+}
+
 if (import.meta.main) {
   const paths = execFileSync("git", ["ls-files", "-z"], { encoding: "utf8" }).split("\0").filter(Boolean);
   if (!paths.length) throw new Error("No tracked files to check");
@@ -79,7 +85,7 @@ if (import.meta.main) {
     }
     const text = lstatSync(path).isSymbolicLink() ? readlinkSync(path) : readFileSync(path, "utf8");
     for (const [index, line] of text.split("\n").entries()) {
-      for (const kind of scanLine(line)) {
+      for (const kind of scanFileLine(path, line)) {
         console.error("%s:%d: %s", unsafePath ? "[redacted]" : path, index + 1, kind);
         failures++;
       }

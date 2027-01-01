@@ -82,6 +82,25 @@ export class MediaStore {
       : undefined);
   }
 
+  /** Register the durable mix in place, so playback and the inbox share one retention policy. */
+  async registerCallMix(path: string, audio: Blob, externalId: string, transcript: string | null) {
+    const hash = createHash("sha256");
+    for await (const chunk of audio.stream()) hash.update(chunk);
+    const sha256 = hash.digest("hex");
+    const mixId = "att_" + createHash("sha256").update(externalId).digest("hex");
+    const existing = this.store.getAttachment(mixId) ?? this.store.findCallMix(externalId, path);
+    const id = existing?.id ?? mixId;
+    const attachment = {
+      id, name: "call.ogg", mime: "audio/ogg", size: audio.size, externalId,
+      transcript, transcriptStatus: transcript ? "ok" : "off", url: `/api/attachments/${encodeURIComponent(id)}`,
+    } satisfies CommsAttachment;
+    if (existing?.sha256 === sha256 && existing.storagePath === path && existing.externalId === externalId &&
+        existing.transcript === transcript && existing.transcriptStatus === attachment.transcriptStatus) return attachment;
+    return this.store.saveAttachment({
+      ...attachment, storagePath: path, sha256, messageId: existing?.messageId ?? null, createdAt: Date.now(),
+    });
+  }
+
   async saveAttachment(input: SaveAttachmentInput): Promise<CommsAttachment> {
     if (input.bytes.byteLength === 0) {
       throw new HubError(400, "empty_attachment", "Attachment payload cannot be empty");

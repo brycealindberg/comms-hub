@@ -1,0 +1,12 @@
+api_key: "${LIVEKIT_API_KEY}"
+api_secret: "${LIVEKIT_API_SECRET}"
+ws_url: ws://livekit:7880
+redis:
+  address: redis:6379
+health_port: 8080
+sip_port: 5060
+rtp_port: 10000-10100
+use_external_ip: false
+nat_1_to_1_ip: "${CALLS_NODE_IP}"
+media_nat_1_to_1_ip: "${CALLS_NODE_IP}"
+allow_private_destinations: ${SIP_ALLOW_PRIVATE}

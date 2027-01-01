@@ -12,6 +12,7 @@
     "packages/sdk",
     "packages/voice",
     "packages/style",
+    "packages/calls",
     "packages/core",
     "packages/adapters/*",
     "packages/edge-mac",

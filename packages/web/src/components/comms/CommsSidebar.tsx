@@ -6,6 +6,7 @@ import {
   MoonIcon,
   NewspaperIcon,
   PencilLineIcon,
+  PhoneIcon,
   RadioTowerIcon,
   RefreshCwIcon,
   SearchIcon,
@@ -25,7 +26,7 @@ import { cn } from "@/lib/utils";
 
 import { formatChannelLabel, formatChannelShort, getStatusTone, toneDotClass } from "./channelMeta";
 
-export type NavView = "needs-you" | "drafts" | "people" | "all" | "clients" | "noise" | "digest" | "channels";
+export type NavView = "needs-you" | "drafts" | "people" | "all" | "calls" | "clients" | "noise" | "digest" | "channels";
 
 export type SidebarConnectionState =
   | "connecting"
@@ -45,6 +46,7 @@ export interface CommsSidebarProps {
   draftCount?: number | null;
   /** Leaves "People & access" out unless the hub has contractor access. */
   showPeople?: boolean;
+  showCalls?: boolean;
   totalUnread?: number;
   noiseCount?: number;
   /** `NavItem`s to show instead of the owner's views. */
@@ -153,6 +155,7 @@ export function CommsSidebar({
   needsYouCount = 0,
   draftCount = null,
   showPeople = false,
+  showCalls = false,
   totalUnread = 0,
   noiseCount = 0,
   nav,
@@ -280,6 +283,14 @@ export function CommsSidebar({
                 active={isView("all")}
                 onClick={() => onSelectView("all")}
               />
+              {showCalls && (
+                <NavItem
+                  icon={<PhoneIcon />}
+                  label="Calls"
+                  active={isView("calls")}
+                  onClick={() => onSelectView("calls")}
+                />
+              )}
               <NavItem
                 icon={<BriefcaseIcon />}
                 label="Clients"

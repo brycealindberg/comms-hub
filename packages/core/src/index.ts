@@ -6,6 +6,7 @@ export {
   loadConfig,
   validateConfig,
   type AuthConfig,
+  type CallsConfig,
   type ChannelConfig,
   type ClassificationConfig,
   type ClientConfig,
