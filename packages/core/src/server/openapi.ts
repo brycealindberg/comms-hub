@@ -1,5 +1,6 @@
 import {
   WEBHOOK_FILTER_SCHEMA, WEBHOOK_PAYLOAD_MODE_SCHEMA,
+  CARD_ACTIONS,
   CONTACT_ROLES,
   DECISION_ACTIONS,
   NOISE_KINDS,
@@ -45,7 +46,39 @@ const confirmations = obj({
   "newChatTo?": str,
 });
 
+const actionTarget = { action: oneOf(CARD_ACTIONS), receiptId: str };
+const actionResult = {
+  ...actionTarget, ok: { const: true }, threadId: nullable("string"), idempotent: bool,
+  "snoozedUntil?": epochMs, "mutedHandle?": str, "undoDescriptor?": str,
+};
+
 const SCHEMAS: Readonly<Record<string, Schema>> = {
+  SignActionsRequest: obj({
+    cardId: str, "ttlSeconds?": { ...int, minimum: 1, maximum: 2592000, default: 86400 },
+    items: { ...list(obj({ ...actionTarget, "threadId?": nullable("string") })), minItems: 1, maxItems: 100 },
+  }),
+  SignActionsResponse: obj({
+    ok: { const: true }, descriptors: list(obj({
+      ...actionTarget, threadId: nullable("string"), cardId: str, actionId: str, descriptor: str,
+      expiresAt: { ...int, description: "Epoch seconds." },
+    })),
+  }),
+  ExecuteActionRequest: {
+    ...obj({
+      action: oneOf(["skip", "mark_handled", "mute_sender", "unmute_sender", "snooze"]), descriptor: str,
+      "cardId?": str, "idempotencyKey?": { ...str, pattern: "^[A-Za-z0-9._:-]{1,200}$" },
+      "snoozeUntil?": { oneOf: [epochMs, { ...str, format: "date-time" }], description: "Within the next 366 days." },
+    }),
+    if: { properties: { action: { const: "snooze" } } }, then: { required: ["snoozeUntil"] },
+  },
+  ExecuteActionResponse: obj(actionResult),
+  ExecuteActionBatchRequest: obj({ items: { ...list(ref("ExecuteActionRequest")), minItems: 1, maxItems: 50 } }),
+  ExecuteActionBatchResponse: obj({
+    ok: { const: true }, results: list({ oneOf: [
+      obj({ index: int, ...actionResult }),
+      obj({ index: int, ok: { const: false }, status: int, code: str, message: str }),
+    ] }),
+  }),
   Error: obj({ code: str, message: str, "details?": anyObject }),
   Attachment: obj({
     id: str, "externalId?": nullable("string"), "name?": nullable("string"), "mime?": nullable("string"),
@@ -396,6 +429,27 @@ const MCP: OperationOptions = {
 };
 
 const OPERATIONS: readonly Operation[] = [
+  ["get", "/healthz", "getLiveness", "System", "Process liveness", ok, { security: [] }],
+  ["post", "/api/actions/sign", "signActions", "Actions", "Sign card actions", ref("SignActionsResponse"), {
+    body: body(ref("SignActionsRequest")),
+    description: "Bind each receipt to a card and optional thread. Signing never authorizes an outbound send.",
+    responses: { 404: failure("Thread not found."), 503: failure("Signing key unavailable.") },
+  }],
+  ["post", "/api/actions", "executeAction", "Actions", "Execute one signed action", ref("ExecuteActionResponse"), {
+    body: body(ref("ExecuteActionRequest")),
+    description: "Only skip can omit a thread. Sending requires message preparation and a separate send request.",
+    responses: {
+      403: failure("Forbidden action or descriptor mismatch."), 404: failure("Thread not found."),
+      409: failure("Replay or idempotency conflict."), 422: failure("Action cannot be applied."),
+      503: failure("Signing key unavailable."),
+    },
+  }],
+  ["post", "/api/actions/batch", "executeActionBatch", "Actions", "Execute signed actions in order",
+    ref("ExecuteActionBatchResponse"), {
+      body: body(ref("ExecuteActionBatchRequest")),
+      description: "Each item commits independently. Inspect results by index for individual errors. Sends are forbidden.",
+      responses: { 503: failure("Signing key unavailable.") },
+    }],
   ["get", "/api/health", "getHealth", "System", "Hub and channel health", ref("Health")],
   ["get", "/api/openapi.json", "getOpenApi", "System", "This document", anyObject],
   ["get", "/api/events", "streamEvents", "Events", "Live event stream (Server-Sent Events)", null, {
@@ -677,7 +731,7 @@ function buildPaths(): OpenApiDocument["paths"] {
       responses: {
         ...(response && { [options.status ?? 200]: { description: "Success", content: json(response) } }),
         ...(options.body && { 400: failure("Invalid request.") }),
-        401: failure("Missing or invalid credentials."),
+        ...(options.security?.length !== 0 && { 401: failure("Missing or invalid credentials.") }),
         ...(pathParams.length > 0 && { 404: failure("Not found.") }),
         ...options.responses,
       },

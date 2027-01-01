@@ -282,7 +282,29 @@ const WEBHOOK_CREATE_PROPERTIES = {
   enabled: { type: "boolean" }, description: { type: "string" },
 };
 
+const TRIAGE_ACTIONS = ["snooze", "mute_sender", "mark_handled"] as const;
+
 const PARITY_TOOLS: readonly McpToolDefinition[] = [
+  {
+    name: "comms_batch_triage",
+    description: "Sign and apply up to 50 triage actions. Use the receipt messageId as receiptId and a stable cardId. " +
+      "mute_sender mutes the latest inbound sender. Check each result for errors. Never sends messages.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["cardId", "items"],
+      properties: {
+        cardId: { type: "string", minLength: 1 },
+        items: { type: "array", minItems: 1, maxItems: 50, items: {
+          type: "object", additionalProperties: false, required: ["action", "receiptId", "threadId"],
+          properties: {
+            action: { type: "string", enum: TRIAGE_ACTIONS },
+            receiptId: { type: "string", minLength: 1 }, threadId: { type: "string", minLength: 1 },
+            idempotencyKey: { type: "string", pattern: "^[A-Za-z0-9._:-]{1,200}$" },
+            snoozeUntil: { type: "integer", description: "Required for snooze, in epoch milliseconds." },
+          },
+        } },
+      },
+    },
+  },
   {
     name: "comms_digest",
     description:
@@ -429,6 +451,7 @@ export type McpHubBackend = Pick<CommsHubClient,
   | "health" | "listThreads" | "getThreadMessages" | "search" | "listProfiles" | "rewriteMessage"
   | "performThreadAction" | "prepareMessage" | "sendMessage" | "markRead" | "digest" | "syncNow"
   | "reactMessage" | "editMessage" | "deleteMessage" | "submitDecisionFeedback" | "recomputeDecisions"
+  | "signActions" | "executeActionBatch"
   | "listReceipts" | "listWebhookDeliveries"
   | "uploadAttachment" | "downloadAttachment"
   | "getDecisionStats" | "listWebhooks" | "createWebhook" | "deleteWebhook" | "testWebhook" | "getOpenApi">;
@@ -550,6 +573,42 @@ function requireKnownKeys(args: Record<string, unknown>, allowed: readonly strin
   for (const key of Object.keys(args)) {
     if (!allowed.includes(key)) throw new ToolArgError(`Unexpected argument "${key}"`);
   }
+}
+
+async function batchTriage(client: McpHubBackend, args: Record<string, unknown>, signal?: AbortSignal) {
+  requireKnownKeys(args, ["cardId", "items"]);
+  const cardId = asNonEmptyString(args.cardId, "cardId");
+  if (!Array.isArray(args.items) || !args.items.length || args.items.length > 50) {
+    throw new ToolArgError("Provide 1 to 50 triage items");
+  }
+  const items = args.items.map(item => {
+    if (!isRecord(item)) throw new ToolArgError("Expected a triage item");
+    requireKnownKeys(item, ["action", "receiptId", "threadId", "snoozeUntil", "idempotencyKey"]);
+    const action = TRIAGE_ACTIONS.find(a => a === item.action);
+    if (!action) throw new ToolArgError(`Expected one of ${TRIAGE_ACTIONS.join(", ")}`);
+    const snoozeUntil = asOptionalPositiveInt(item.snoozeUntil, "snoozeUntil");
+    if ((action === "snooze") !== (snoozeUntil !== undefined)) {
+      throw new ToolArgError("snoozeUntil is required only for snooze");
+    }
+    const idempotencyKey = asOptionalString(item.idempotencyKey, "idempotencyKey");
+    if (idempotencyKey !== undefined && !/^[A-Za-z0-9._:-]{1,200}$/.test(idempotencyKey)) {
+      throw new ToolArgError("Invalid idempotencyKey");
+    }
+    const threadId = asNonEmptyString(item.threadId, "threadId");
+    const receiptId = asNonEmptyString(item.receiptId, "receiptId");
+    return { target: { action, threadId, receiptId }, snoozeUntil, idempotencyKey };
+  });
+  const signed = await client.signActions({ cardId, items: items.map(item => item.target) }, signal);
+  return client.executeActionBatch({
+    items: items.map(({ target, snoozeUntil, idempotencyKey }, index) => {
+      const signedItem = signed.descriptors[index];
+      if (!signedItem?.descriptor || signedItem.action !== target.action || signedItem.threadId !== target.threadId ||
+          signedItem.receiptId !== target.receiptId || signedItem.cardId !== cardId) {
+        throw new ToolArgError("Hub returned a mismatched triage descriptor");
+      }
+      return { action: target.action, descriptor: signedItem.descriptor, cardId, snoozeUntil, idempotencyKey };
+    }),
+  }, signal);
 }
 
 function pageLimit(value: unknown): number | undefined {
@@ -1003,6 +1062,8 @@ class HubToolSet implements McpToolSet {
           return toolOk(res);
         }
 
+        case "comms_batch_triage":
+          return toolOk(await batchTriage(this.client, args, signal));
         case "comms_digest":
           if (args.mode === "receipts") {
             requireKnownKeys(args, ["mode", "after", "channel", "limit"]);

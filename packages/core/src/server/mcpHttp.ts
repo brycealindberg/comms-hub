@@ -43,6 +43,8 @@ function createHubBackend(hub: CommsHub): McpHubBackend {
       return file;
     },
     markRead: async (threadId) => ({ thread: await hub.markThreadRead(threadId) }),
+    signActions: async (req) => hub.actions.sign(req),
+    executeActionBatch: async (req) => hub.actions.executeBatch(req),
     digest: async (query) => hub.digest(query),
     listReceipts: async (query) => hub.store.listReceipts(query),
     syncNow: (req) => hub.syncNow(req),

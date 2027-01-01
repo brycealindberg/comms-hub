@@ -374,6 +374,11 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const path = url.pathname;
 
+    if (method === "GET" && path === "/healthz") {
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
     if (path.startsWith("/api/edge/")) {
       if (!authorizeEdge(req)) {
         sendJson(res, 401, { code: "unauthorized", message: "Valid edge token required" });

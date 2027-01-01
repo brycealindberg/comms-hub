@@ -27,6 +27,47 @@ COMMS_HUB_CONFIG=comms.config.json npm run start
 
 Verify a change with `npm run lint && npm run typecheck && npm test`. CI also type-checks and builds the web app.
 
+### Docker Compose
+
+From a fresh checkout with Node 22.18+ and Docker Compose 2.24+:
+
+```bash
+npm ci
+npm run cli -- init --yes
+docker compose up --build
+```
+
+Open [the inbox](http://127.0.0.1:4741). The Hub listens on `127.0.0.1:4740` for REST and `/mcp`. Only `GET /healthz` provides public liveness. Detailed health requires authentication. The dashboard injects the bearer token server-side, so **keep the dashboard port private**. Anyone with access to it can use the owner's API.
+
+`init` prompts for an optional name in a terminal. Use `--owner "Sam"` or `--yes` for unattended setup. It refuses to overwrite either file. Both files are private (0600), and every channel starts disabled. Edit `comms.config.json` and add channel credentials to `.env`, then recreate the Hub with `docker compose up -d --force-recreate hub`. Keep one writer per channel.
+
+The named volume `hub-data` holds SQLite and media under `/data`. Container defaults override local file settings via `COMMS_HUB_HOST`, `COMMS_HUB_PORT`, `COMMS_HUB_DB_PATH` and `COMMS_HUB_MEDIA_DIR`. Keep the container host reachable from the dashboard and the storage paths under `/data`.
+
+### Terminal and agent commands
+
+```bash
+node --env-file=.env packages/cli/src/main.ts doctor
+docker compose exec hub node packages/cli/src/main.ts digest --hours 8 --channels slack,gmail --json
+```
+
+With `COMMS_HUB_TOKEN` exported, use `npm run --silent cli -- <command>`. Try `recent` for threads with previews, `find "invoice"` for full-text search, or `receipts` to checkpoint arrivals. Pass the returned cursor to `receipts --since N` after processing each page. Start at 0 to read all retained receipts.
+
+`upload <threadId> <filePath>` checks the thread and stages a reusable attachment. It sends nothing. Use the returned ID with `prepare <threadId> --attachments <id>`, review the draft, and use the standard hash-checked send command. Run `--help` for reactions, edits, deletion and decision feedback.
+
+### Import CommsKit full reads
+
+`@comms-hub/contracts` exports `fromMsgschemaV1`, `toMsgschemaV1` and `importKitArchive`. Pass an iterable of JSONL lines for one account. The importer accepts messages, single-chat and multi-room full reads, and full reads stored as JSON in a row's `body`. It yields Hub events without opening files or making requests.
+
+```ts
+import { importKitArchive } from "@comms-hub/contracts";
+
+for (const event of importKitArchive(jsonl.split("\n"), "workspace-id")) {
+  hub.ingestInboundEvent(event);
+}
+```
+
+Use a separate offline Hub for historical imports to avoid triggering live notifications. Attachment metadata is preserved without copying file contents. A missing timestamp maps to zero. Conversion errors identify the source line and stop iteration.
+
 ## Use only what you need
 
 Every channel is off until you enable it in `comms.config.json`, and sending stays off until `allowSends` is `true`. [docs/integrations.md](docs/integrations.md) covers channel selection, Google permissions, fast sync, MCP, REST and OpenAPI, webhooks, custom frontends and the Mac dashboard service (`ops/mac/install-dashboard.sh`).

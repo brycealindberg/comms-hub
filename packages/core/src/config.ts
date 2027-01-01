@@ -452,15 +452,16 @@ export function validateConfig(
   }
   const input = (raw ?? {}) as CommsHubConfigInput;
 
-  const port = asNonNegativeInt(input.server?.port, 4740, "server.port");
+  const portOverride = env.COMMS_HUB_PORT?.trim();
+  const port = asNonNegativeInt(portOverride ? Number(portOverride) : input.server?.port, 4740, "server.port");
   if (port > 65535) {
     throw new Error("Invalid config: server.port must be <= 65535");
   }
   const server: ServerConfig = {
-    host: input.server?.host ?? "127.0.0.1",
+    host: env.COMMS_HUB_HOST?.trim() || (input.server?.host ?? "127.0.0.1"),
     port,
-    dbPath: input.server?.dbPath ?? ":memory:",
-    mediaDir: input.server?.mediaDir ?? ":memory:",
+    dbPath: env.COMMS_HUB_DB_PATH?.trim() || (input.server?.dbPath ?? ":memory:"),
+    mediaDir: env.COMMS_HUB_MEDIA_DIR?.trim() || (input.server?.mediaDir ?? ":memory:"),
     insecureTestMode: Boolean(input.server?.insecureTestMode ?? false),
   };
 
