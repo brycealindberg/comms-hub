@@ -215,3 +215,20 @@ test("switching notices off clears confirmation and rejects explicit contradicti
   assert.deepEqual(await get(), silent);
   assert.equal((await (await patch({ consentMode: "beep" })).json()).requireConsentConfirmation, false);
 });
+
+test("join suffixes participant identity per clientId and rejects malformed clientId values", async t => {
+  const { request } = await serverFixture(t);
+  const dialRes = await request("/dial", "calls:dial", "POST", JSON.stringify({ sourceId: "plugin", contact: "room-a" }));
+  assert.equal(dialRes.status, 201);
+  const { id } = await dialRes.json();
+
+  const first = await (await request(`/${id}/join`, "calls:join", "POST", JSON.stringify({ clientId: "tab-1" }))).json();
+  const second = await (await request(`/${id}/join`, "calls:join", "POST", JSON.stringify({ clientId: "tab-2" }))).json();
+  const bare = await (await request(`/${id}/join`, "calls:join", "POST", JSON.stringify({}))).json();
+  assert.equal(first.identity, "bob:tab-1");
+  assert.equal(second.identity, "bob:tab-2");
+  assert.equal(bare.identity, "bob");
+
+  const bad = await request(`/${id}/join`, "calls:join", "POST", JSON.stringify({ clientId: "bad/id with space" }));
+  assert.equal(bad.status, 400);
+});

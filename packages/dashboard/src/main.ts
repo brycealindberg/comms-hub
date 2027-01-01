@@ -9,6 +9,7 @@ interface CliArgs {
   readonly hubToken: string | null;
   readonly publicDir?: string;
   readonly spaFallback: boolean;
+  readonly livekitPublicUrl: string | null;
 }
 
 function parseArgs(argv: readonly string[], env: NodeJS.ProcessEnv): CliArgs {
@@ -25,6 +26,8 @@ function parseArgs(argv: readonly string[], env: NodeJS.ProcessEnv): CliArgs {
     ? resolve(env.COMMS_DASHBOARD_PUBLIC_DIR.trim())
     : undefined;
   let spaFallback = env.COMMS_DASHBOARD_SPA?.trim() === "true";
+  let livekitPublicUrl: string | null =
+    env.COMMS_LIVEKIT_PUBLIC_URL?.trim() || env.LIVEKIT_PUBLIC_URL?.trim() || null;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -46,6 +49,9 @@ function parseArgs(argv: readonly string[], env: NodeJS.ProcessEnv): CliArgs {
       i += 1;
     } else if (arg === "--spa") {
       spaFallback = true;
+    } else if (arg === "--livekit-url" && argv[i + 1]) {
+      livekitPublicUrl = argv[i + 1]!;
+      i += 1;
     } else if (arg === "--no-proxy") {
       proxyEnabled = false;
     } else if (arg === "--help" || arg === "-h") {
@@ -59,6 +65,7 @@ function parseArgs(argv: readonly string[], env: NodeJS.ProcessEnv): CliArgs {
           "  --hub-url <url>     Upstream comms-hub URL (default: COMMS_HUB_URL or http://127.0.0.1:4740)",
           "  --public-dir <path> Directory of built static assets (default: COMMS_DASHBOARD_PUBLIC_DIR or built-in UI)",
           "  --spa               Enable SPA fallback to index.html for extensionless routes",
+          "  --livekit-url <url> Public LiveKit WebSocket URL to allow in CSP connect-src",
           "  --no-proxy          Serve static dashboard assets only (disable /api/* proxy)",
           "",
           "Environment:",
@@ -66,6 +73,7 @@ function parseArgs(argv: readonly string[], env: NodeJS.ProcessEnv): CliArgs {
           "  COMMS_HUB_TOKEN            Bearer token injected server-side (never sent to browser)",
           "  COMMS_DASHBOARD_PUBLIC_DIR Directory of built static assets to serve",
           "  COMMS_DASHBOARD_SPA        Set to 'true' to enable SPA fallback",
+          "  COMMS_LIVEKIT_PUBLIC_URL   Public LiveKit WebSocket URL for CSP connect-src",
         ].join("\n") + "\n",
       );
       process.exit(0);
@@ -79,6 +87,7 @@ function parseArgs(argv: readonly string[], env: NodeJS.ProcessEnv): CliArgs {
     hubToken,
     ...(publicDir ? { publicDir } : {}),
     spaFallback,
+    livekitPublicUrl,
   };
 }
 
@@ -91,6 +100,7 @@ async function main(): Promise<void> {
     hubToken: args.hubToken,
     ...(args.publicDir ? { publicDir: args.publicDir } : {}),
     spaFallback: args.spaFallback,
+    livekitPublicUrl: args.livekitPublicUrl,
   });
 
   const info = await dashboard.listen(args.port, args.host);

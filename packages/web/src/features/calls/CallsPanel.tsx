@@ -124,6 +124,7 @@ export function CallsPanel({ client: supplied, rtc, background, channels = defau
     offline,
     refresh,
     dial,
+    join,
     retryHangup,
     syncRecordingSettings,
   } = controller;
@@ -349,6 +350,14 @@ export function CallsPanel({ client: supplied, rtc, background, channels = defau
                       ? "No recording for this call."
                       : "Call in progress."}
                 </p>
+              )}
+              {selected.endedAt === null && selected.state !== "ringing" && !busy && canConnect && (
+                <div>
+                  <Button className="min-h-11" onClick={() => void join(selected.id)}>
+                    <Phone />
+                    Join call
+                  </Button>
+                </div>
               )}
             </>
           ) : (

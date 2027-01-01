@@ -283,6 +283,7 @@ export function useCallController(client: CallsApiClient, rtc?: CallRtcAdapter) 
     canConnect: !!rtc && !ending,
     canSelectOutput: !!connection.current?.session?.setOutputDevice,
     dial: (sourceId: string, contact: string) => connect({ sourceId, contact }),
+    join: (id: string) => connect(id),
     answer: () => incoming && connect(incoming.id),
     decline,
     toggleMute: () => adjust(),
