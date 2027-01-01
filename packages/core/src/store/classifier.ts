@@ -4,6 +4,7 @@ import type {
   ContactRole,
   NoiseKind,
 } from "@comms-hub/contracts";
+import type { ClassificationConfig } from "../config.ts";
 
 export interface ThreadClassificationInput {
   readonly channel: ChannelId;
@@ -21,6 +22,8 @@ export interface ThreadClassificationInput {
   readonly contacts: readonly CommsContact[];
   readonly senderContact?: CommsContact | null;
   readonly multiClientAmbiguous?: boolean;
+  readonly classification?: ClassificationConfig;
+  readonly latestSenderId?: string | null;
   readonly mutedHandles?: ReadonlySet<string>;
 }
 
@@ -84,7 +87,7 @@ const RECEIPT_RE =
   /\b(your (?:on board )?receipt from|^receipt from\b|your \w+ (?:morning|afternoon|evening|night) trip with uber\b|payment (?:was )?successful|confirmed:\s*your payment|statement is now available|delivery status notification \(failure\)|^\[invoice\s)/i;
 
 const PROMO_DOMAIN_RE =
-  /@(?:(?:emails?|news|info\.ms|em|updates|mail)\.[a-z0-9.-]+|creator\.patreon\.com|substack\.com|s\d+\.csa\d+\.acemsa\d+\.com|gokollab\.com|insideapple\.apple\.com|email\.claude\.com|primevideo\.com|emails\.thanx\.com|lexisnexis\.com|chccbw\.org|imperiumlabsltd\.com|theimperiumagency\.com|updates\.savee\.com|emails\.paper\.design|em\.medvidi\.com|news\.uhccommunityplan\.com|news\.railway\.app|plainlyvideos\.com)$/i;
+  /@(?:(?:emails?|news|info\.ms|em|updates|mail)\.[a-z0-9.-]+|creator\.patreon\.com|substack\.com|s\d+\.csa\d+\.acemsa\d+\.com|insideapple\.apple\.com)$/i;
 
 const PROMO_SUBJECT_OR_PREVIEW_RE =
   /\b(unsubscribe|view in browser|manage (?:email )?preferences|promotional offer|limited time offer|\d+%\s*off|last day of free|holiday sale is live|christmas feast|new releases are ready|what.?s new in|getting started with|need help getting started|marketing alerts|frequency varies|reply stop|we are polling|check in online|you.?ve been tagged in a post|this week at|free workflow|preorders close)\b/i;
@@ -93,7 +96,7 @@ const NEWSLETTER_SENDER_RE =
   /(^|[._+<\s-])(newsletter|newsletters|digest|weekly|editorial|substack)(@|\b)/i;
 
 const AUTOMATED_SENDER_RE =
-  /(^|[._+<\s-])(no[-_]?reply|do[-_]?not[-_]?reply|donotreply|mailer[-_]?daemon|notifications?|alerts?|invoice\+statements|automated|bounce|campaign|marketing|promo|promotions|deals|updates|support@us\.ovhcloud\.com|info@wise\.com|info@chccbw\.org|help@theimperiumagency\.com|lawelcomekit@lexisnexis\.com|careteam@em\.medvidi\.com)(@|\b|$)/i;
+  /(^|[._+<\s-])(no[-_]?reply|do[-_]?not[-_]?reply|donotreply|mailer[-_]?daemon|notifications?|alerts?|invoice\+statements|automated|bounce|campaign|marketing|promo|promotions|deals|updates)(@|\b|$)/i;
 
 const SHORTCODE_RE = /^\d{3,6}$/;
 const RCS_BOT_RE = /@rbm\.goog$/i;
@@ -259,6 +262,10 @@ function detectNoiseKind(input: ThreadClassificationInput): {
 
   // Email / Gmail noise classification.
   if (input.channel === "gmail" || input.channel === "email") {
+    const rules = input.classification;
+    const addresses = [...handles, sender, input.latestSenderId ?? ""]
+      .map(value => /^(?:[^<>]*<)?([^\s<>@]+@[^\s<>@]+)>?$/.exec(value.trim())?.[1]?.toLowerCase())
+      .filter((value): value is string => Boolean(value));
     const labelIds = readStringArray(input.latestExtra?.labelIds).map((l) => l.toUpperCase());
     const listUnsubscribe = readHeader(input.latestExtra, "listUnsubscribe");
     const precedence = readHeader(input.latestExtra, "precedence").toLowerCase();
@@ -290,7 +297,8 @@ function detectNoiseKind(input: ThreadClassificationInput): {
       return { noiseKind: "newsletter", isBillingAlert: false, isActionableAlert: false };
     }
     if (
-      handles.some((h) => PROMO_DOMAIN_RE.test(h)) ||
+      addresses.some(address => PROMO_DOMAIN_RE.test(address)) ||
+      rules?.promoDomains?.some(domain => addresses.some(address => address.endsWith(`@${domain.toLowerCase()}`))) ||
       PROMO_SUBJECT_OR_PREVIEW_RE.test(combined)
     ) {
       return { noiseKind: "promo", isBillingAlert: false, isActionableAlert: false };
@@ -301,7 +309,8 @@ function detectNoiseKind(input: ThreadClassificationInput): {
     if (
       (autoSubmitted && autoSubmitted !== "no") ||
       handles.some((h) => AUTOMATED_SENDER_RE.test(h)) ||
-      AUTOMATED_SENDER_RE.test(sender)
+      AUTOMATED_SENDER_RE.test(sender) ||
+      rules?.automatedSenders?.some(address => addresses.includes(address.toLowerCase()))
     ) {
       return { noiseKind: "automated", isBillingAlert: false, isActionableAlert: false };
     }
@@ -314,6 +323,7 @@ export function classifyThread(input: ThreadClassificationInput): ThreadClassifi
   const { noiseKind, isBillingAlert, isActionableAlert } = detectNoiseKind(input);
   const primary = pickPrimaryContact(input);
   const labels: string[] = [];
+  const isPartner = input.classification?.partnerClientIds?.includes(input.clientId);
 
   // Role labels from matched contacts.
   const roles = new Set<ContactRole>();
@@ -333,7 +343,7 @@ export function classifyThread(input: ThreadClassificationInput): ThreadClassifi
       addUniqueLabel(labels, "Team");
     } else if (input.clientId === "personal") {
       addUniqueLabel(labels, "Personal");
-    } else if (input.clientId === "ryan_ramshaw") {
+    } else if (isPartner) {
       addUniqueLabel(labels, "Partner");
     } else if (!NON_CLIENT_IDS.has(input.clientId) && noiseKind === null) {
       addUniqueLabel(labels, "Client");
@@ -360,7 +370,7 @@ export function classifyThread(input: ThreadClassificationInput): ThreadClassifi
       contactRole = "staff";
     } else if (input.clientId === "personal") {
       contactRole = "personal";
-    } else if (input.clientId === "ryan_ramshaw") {
+    } else if (isPartner) {
       contactRole = "partner";
     }
   }

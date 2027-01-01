@@ -105,11 +105,11 @@ function createSampleRunner(): FakeImsgRunner {
     [
       {
         id: 104,
-        guid: "iMessage;-;+15551234567",
-        identifier: "(555) 123-4567",
+        guid: "iMessage;-;+15550100001",
+        identifier: "(555) 010-0001",
         service: "iMessage",
         is_group: false,
-        participants: ["(555) 123-4567"],
+        participants: ["(555) 010-0001"],
         last_message_at: "2026-12-19T08:05:00.000Z",
         unread_count: 1,
       },
@@ -119,7 +119,7 @@ function createSampleRunner(): FakeImsgRunner {
         {
           id: 5001,
           chat_id: 104,
-          sender: "(555) 123-4567",
+          sender: "(555) 010-0001",
           is_from_me: false,
           created_at: "2026-12-19T08:00:00.000Z",
           text: "Hey Alex, are we still on for 3pm?",
@@ -127,7 +127,7 @@ function createSampleRunner(): FakeImsgRunner {
         {
           id: 5002,
           chat_id: 104,
-          sender: "(555) 123-4567",
+          sender: "(555) 010-0001",
           is_from_me: true,
           created_at: "2026-12-19T08:05:00.000Z",
           text: "Yep, see you then!",
@@ -179,12 +179,12 @@ test("IMessageAdapter declares honest macOS SIP capability flags", () => {
 });
 
 test("E.164 phone and email normalization plus Apple Contacts resolver hook", async () => {
-  assert.equal(normalizeIMessageHandle("(555) 123-4567"), "+15551234567");
-  assert.equal(normalizeIMessageHandle("imessage:+61 412 345 678"), "+61412345678");
-  assert.equal(normalizeIMessageHandle("sms:555-222-3333"), "+15552223333");
-  assert.equal(normalizeIMessageHandle("Jane <Jane.Doe@Example.COM>"), "jane.doe@example.com");
+  assert.equal(normalizeIMessageHandle("(555) 010-0001"), "+15550100001");
+  assert.equal(normalizeIMessageHandle("imessage:+61 491 570 006"), "+61491570006");
+  assert.equal(normalizeIMessageHandle("sms:555-010-0002"), "+15550100002");
+  assert.equal(normalizeIMessageHandle("Jane <Jane.Doe@Example.TEST>"), "jane.doe@example.test");
 
-  const contacts = new Map<string, string>([["+15551234567", "Sarah Connor"]]);
+  const contacts = new Map<string, string>([["+15550100001", "Sarah Connor"]]);
   const adapter = new IMessageAdapter({
     runner: createSampleRunner(),
     resolveContact: (handle) => contacts.get(handle) ?? null,
@@ -199,9 +199,9 @@ test("E.164 phone and email normalization plus Apple Contacts resolver hook", as
   const inbound = events[0]!;
   assert.equal(inbound.kind, "message.upserted");
   assert.equal(inbound.thread.title, "Sarah Connor");
-  assert.deepEqual(inbound.thread.participantHandles, ["+15551234567"]);
+  assert.deepEqual(inbound.thread.participantHandles, ["+15550100001"]);
   assert.equal(inbound.message.sender, "Sarah Connor");
-  assert.equal(inbound.message.senderId, "+15551234567");
+  assert.equal(inbound.message.senderId, "+15550100001");
   assert.equal(inbound.message.isFromMe, false);
 
   const outbound = events[1]!;
@@ -232,10 +232,10 @@ test("handles NULL text / attributedBody fallback cleanly (plain, short streamty
     [
       {
         id: 201,
-        guid: "iMessage;-;+15559998888",
-        identifier: "+15559998888",
+        guid: "iMessage;-;+15550100005",
+        identifier: "+15550100005",
         is_group: false,
-        participants: ["+15559998888"],
+        participants: ["+15550100005"],
       },
     ],
     {
@@ -243,7 +243,7 @@ test("handles NULL text / attributedBody fallback cleanly (plain, short streamty
         {
           id: 9001,
           chat_id: 201,
-          sender: "+15559998888",
+          sender: "+15550100005",
           is_from_me: false,
           created_at: "2026-12-19T09:00:00.000Z",
           text: null,
@@ -252,7 +252,7 @@ test("handles NULL text / attributedBody fallback cleanly (plain, short streamty
         {
           id: 9002,
           chat_id: 201,
-          sender: "+15559998888",
+          sender: "+15550100005",
           is_from_me: false,
           created_at: "2026-12-19T09:01:00.000Z",
           text: "\ufffc",
@@ -261,7 +261,7 @@ test("handles NULL text / attributedBody fallback cleanly (plain, short streamty
         {
           id: 9003,
           chat_id: 201,
-          sender: "+15559998888",
+          sender: "+15550100005",
           is_from_me: false,
           created_at: "2026-12-19T09:02:00.000Z",
           text: null,
@@ -336,7 +336,7 @@ test("enforces allowSends kill switch, group-send refusal, and clientRequestId i
   const req: AdapterSendRequest = {
     clientRequestId: "44444444-4444-4444-8444-444444444444",
     accountId: "mac-local",
-    externalThreadId: "(555) 123-4567",
+    externalThreadId: "(555) 010-0001",
     text: "Hello direct",
     isGroup: false,
   };
@@ -346,7 +346,7 @@ test("enforces allowSends kill switch, group-send refusal, and clientRequestId i
   assert.equal(second.outcome, "sent");
   assert.equal(second.externalMessageId, first.externalMessageId);
   assert.equal(runner.sendCalls.length, 1);
-  assert.equal(runner.sendCalls[0]!.to, "+15551234567");
+  assert.equal(runner.sendCalls[0]!.to, "+15550100001");
 });
 
 test("CliImsgRunner passes safe execFile arg arrays with zero shell interpolation", async () => {
@@ -358,7 +358,7 @@ test("CliImsgRunner passes safe execFile arg arrays with zero shell interpolatio
       return { stdout: JSON.stringify({ sip: "enabled", advanced_features: false }) + "\n", stderr: "" };
     }
     if (args[0] === "chats") {
-      return { stdout: JSON.stringify({ id: 7, identifier: "+15550001111" }) + "\n", stderr: "" };
+      return { stdout: JSON.stringify({ id: 7, identifier: "+15550100007" }) + "\n", stderr: "" };
     }
     if (args[0] === "send") {
       return { stdout: JSON.stringify({ ok: true, message_id: "row-42" }) + "\n", stderr: "" };
@@ -408,22 +408,22 @@ test("syncSince skips getHistory for chats older than cursor minus skew buffer",
     [
       {
         id: 1,
-        guid: "iMessage;-;+15550000001",
-        identifier: "+15550000001",
+        guid: "iMessage;-;+15550100008",
+        identifier: "+15550100008",
         is_group: false,
         last_message_at: "2026-12-19T12:00:00.000Z",
       },
       {
         id: 2,
-        guid: "iMessage;-;+15550000002",
-        identifier: "+15550000002",
+        guid: "iMessage;-;+15550100009",
+        identifier: "+15550100009",
         is_group: false,
         last_message_at: "2026-12-20T06:00:30.000Z",
       },
       {
         id: 3,
-        guid: "iMessage;-;+15550000003",
-        identifier: "+15550000003",
+        guid: "iMessage;-;+15550100010",
+        identifier: "+15550100010",
         is_group: false,
       },
     ],
@@ -432,7 +432,7 @@ test("syncSince skips getHistory for chats older than cursor minus skew buffer",
         {
           id: 100,
           chat_id: 1,
-          sender: "+15550000001",
+          sender: "+15550100008",
           is_from_me: false,
           created_at: "2026-12-19T12:00:00.000Z",
           text: "Old message",
@@ -442,7 +442,7 @@ test("syncSince skips getHistory for chats older than cursor minus skew buffer",
         {
           id: 200,
           chat_id: 2,
-          sender: "+15550000002",
+          sender: "+15550100009",
           is_from_me: false,
           created_at: "2026-12-20T06:00:30.000Z",
           text: "New message",
@@ -480,7 +480,7 @@ function createMultiChatRunner(count: number): FakeImsgRunner {
   const history: Record<string, ImsgMessage[]> = {};
   for (let i = 0; i < count; i++) {
     const id = 200 + i;
-    const handle = `+1555300${String(i).padStart(4, "0")}`;
+    const handle = `+1555010${String(i).padStart(4, "0")}`;
     chats.push({
       id,
       guid: `iMessage;-;${handle}`,

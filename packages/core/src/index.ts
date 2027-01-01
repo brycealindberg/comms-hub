@@ -7,6 +7,7 @@ export {
   validateConfig,
   type AuthConfig,
   type ChannelConfig,
+  type ClassificationConfig,
   type ClientConfig,
   type CloudflareAccessConfig,
   type CommsHubConfig,

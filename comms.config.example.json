@@ -9,6 +9,11 @@
   ],
   "ownerNames": ["Alex"],
   "mentionHandles": ["alex"],
+  "classification": {
+    "promoDomains": ["offers.example"],
+    "automatedSenders": ["robot@service.test"],
+    "partnerClientIds": []
+  },
   "server": {
     "host": "127.0.0.1",
     "port": 4740,

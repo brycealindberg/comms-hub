@@ -63,7 +63,7 @@ import type {
 } from "@comms-hub/contracts";
 import { formatMessage, formatMessagePlainText, formatMessagePreview, stripInvisiblePreheaderNoise, truncatePreview } from "@comms-hub/contracts";
 import { normalizeEmail, normalizePhoneE164 } from "@comms-hub/adapter-sdk";
-import type { ClientConfig, ContractorPersonConfig } from "../config.ts";
+import type { ClassificationConfig, ClientConfig, ContractorPersonConfig } from "../config.ts";
 import { HubError } from "../errors.ts";
 import {
   AUTOMATED_BILLING_REASON, automatedBiller, BILLING_RULE_VERSION, isPersonContact, URGENT_BILLING_REASON,
@@ -917,6 +917,7 @@ export class SqliteStore {
   private contactIndex: Map<string, ContactMatch[]> | null = null;
   private explicitSelfHandles = new Set<string>();
   private ownAddresses: readonly string[] = [];
+  private classification?: ClassificationConfig;
   private mutedHandles = new Set<string>();
   private readonly reportedMismatches = new Set<string>();
   private configMutedHandles: string[] = [];
@@ -1113,6 +1114,10 @@ export class SqliteStore {
       )
       .get(String(row.alert_key), ts, ts, String(row.id)) as SqlRow;
     return { kind: "billing", key: String(row.alert_key), name: String(row.alert_name), count: Number(count) };
+  }
+
+  setClassification(rules: ClassificationConfig | undefined): void {
+    this.classification = rules;
   }
 
   setSelfHandles(handles: readonly string[]): void {
@@ -2845,6 +2850,8 @@ export class SqliteStore {
       contacts,
       senderContact,
       multiClientAmbiguous: input.multiClientAmbiguous,
+      classification: this.classification,
+      latestSenderId: input.latestSenderId,
       mutedHandles: this.mutedHandles,
     });
   }

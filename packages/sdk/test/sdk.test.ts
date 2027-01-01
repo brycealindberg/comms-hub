@@ -4,7 +4,7 @@ import { normalizeEmail, normalizePhoneE164, retryWithBackoff } from "../src/ind
 
 test("SDK normalizers handle phones and email headers cleanly", () => {
   assert.equal(normalizePhoneE164("(555) 234-5678"), "+15552345678");
-  assert.equal(normalizePhoneE164("+61 412 345 678"), "+61412345678");
+  assert.equal(normalizePhoneE164("+61 491 570 006"), "+61491570006");
   assert.equal(normalizeEmail("Alex <Alex@Example.com>"), "alex@example.com");
 });
 

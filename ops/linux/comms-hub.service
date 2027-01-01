@@ -1,5 +1,5 @@
 [Unit]
-Description=Comms Hub headless omnichannel backend (agent-box-01, port 4740)
+Description=Comms Hub headless omnichannel backend
 After=network-online.target tailscaled.service
 Wants=network-online.target
 

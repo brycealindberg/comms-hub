@@ -9,7 +9,7 @@ import {
 
 const person = {
   externalId: "card-1", displayName: "Casey Lee",
-  phones: ["+1 (555) 101-0101", "0412 345 678"], emails: ["Casey@example.test"],
+  phones: ["+1 (555) 101-0101", "0491 570 006"], emails: ["Casey@example.test"],
 };
 const batch: EdgeContactsSyncRequest = { edgeId: "mac-1", contacts: [person] };
 
@@ -34,11 +34,11 @@ function event(channel: string, handle: string, opts: {
 test("lookup keys handle local, international and WhatsApp formats without changing legacy normalization", () => {
   assert.deepEqual(phoneLookupKeys("+1 (555) 101-0101"), ["15551010101", "5551010101"]);
   assert.deepEqual(phoneLookupKeys("15551010101:2@s.whatsapp.net"), phoneLookupKeys("+15551010101"));
-  for (const handle of ["0412 345 678", "412345678", "+10412345678", "61412345678@lid"]) {
-    assert.ok(phoneLookupKeys(handle).includes("61412345678"));
+  for (const handle of ["0491 570 006", "491570006", "+10491570006", "61491570006@lid"]) {
+    assert.ok(phoneLookupKeys(handle).includes("61491570006"));
   }
-  assert.ok(phoneLookupKeys("+61412345678").includes("0412345678"));
-  assert.equal(normalizeHandleForMatch("0412345678", "imessage"), "+10412345678");
+  assert.ok(phoneLookupKeys("+61491570006").includes("0491570006"));
+  assert.equal(normalizeHandleForMatch("0491570006", "imessage"), "+10491570006");
   for (const title of ["Casey 5551010101", "Team 2025", "Casey <casey@example.test>"]) {
     assert.equal(isRawHandleTitle(title), false);
     assert.deepEqual(phoneLookupKeys(title), []);
@@ -52,12 +52,12 @@ test("sync backfills direct threads once and re-resolves renamed contacts withou
   const store = new SqliteStore(":memory:");
   t.after(() => store.close());
   const threads = [
-    event("imessage", "+61412345678", { externalId: "41", title: "41" }),
+    event("imessage", "+61491570006", { externalId: "41", title: "41" }),
     event("whatsapp", "15551010101@s.whatsapp.net"),
     event("calls", "(555) 101-0101"),
     event("gmail", "CASEY@EXAMPLE.TEST", { externalId: "mail-thread" }),
   ].map(e => store.ingestEvent(e).thread!);
-  const named = store.ingestEvent(event("imessage", "0412345678", {
+  const named = store.ingestEvent(event("imessage", "0491570006", {
     title: "Work line", sender: "Casey from work",
   })).thread!;
   const group = store.ingestEvent(event("whatsapp", "+15551010101", {
@@ -94,7 +94,7 @@ test("live ingest resolves direct titles, LID senders and emails while retaining
   t.after(() => store.close());
   store.syncEdgeContacts(batch);
   for (const [channel, handle] of [
-    ["imessage", "+10412345678"], ["calls", "+61412345678"], ["whatsapp", "15551010101@lid"],
+    ["imessage", "+10491570006"], ["calls", "+61491570006"], ["whatsapp", "15551010101@lid"],
     ["gmail", "casey@example.test"], ["imessage", "casey@example.test"],
   ] as const) {
     const result = store.ingestEvent(event(channel, handle));
