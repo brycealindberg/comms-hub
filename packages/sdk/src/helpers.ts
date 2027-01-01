@@ -100,3 +100,32 @@ export class InMemoryCursorStore {
     this.cursors.set(key, value);
   }
 }
+
+/** One checkpoint per conversation. A legacy numeric cursor is the starting point for unmigrated rooms. */
+export class RoomCheckpoints {
+  private readonly baseline: number;
+  private readonly rooms = new Map<string, number>();
+
+  constructor(cursor: string | null) {
+    const state = cursor ? JSON.parse(cursor) : 0;
+    this.baseline = typeof state === "number" ? state : state.baseline;
+    if (!Number.isFinite(this.baseline) || this.baseline < 0) throw new Error("Invalid room sync cursor");
+    if (typeof state === "number") return;
+    for (const [key, ts] of Object.entries(state.rooms)) {
+      if (typeof ts !== "number" || !Number.isFinite(ts) || ts < 0) throw new Error("Invalid room checkpoint");
+      this.rooms.set(key, ts);
+    }
+  }
+
+  since(room: string): number {
+    return this.rooms.get(room) ?? this.baseline;
+  }
+
+  advance(room: string, ts: number): void {
+    if (ts > this.since(room)) this.rooms.set(room, ts);
+  }
+
+  serialize(): string {
+    return JSON.stringify({ baseline: this.baseline, rooms: Object.fromEntries(this.rooms) });
+  }
+}

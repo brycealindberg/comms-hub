@@ -13,7 +13,7 @@ import {
   type HistoryOptions,
   type InboundEvent,
 } from "@comms-hub/contracts";
-import { createHealthSnapshot, MatrixAdapter, type MatrixOptions, normalizePhoneE164 } from "@comms-hub/adapter-sdk";
+import { RoomCheckpoints, createHealthSnapshot, MatrixAdapter, type MatrixOptions, normalizePhoneE164 } from "@comms-hub/adapter-sdk";
 
 export type FetchLike = (
   input: string | URL | Request,
@@ -397,6 +397,7 @@ export class WhatsAppAdapter implements ChannelAdapter {
   private readonly maxAudioBytes: number;
   private readonly fetchImpl: FetchLike;
   private readonly idempotencyCache = new Map<string, CachedSendEntry>();
+  private failedRooms = 0;
   private lastSyncAt: number | null = null;
   private lastError: string | null = null;
 
@@ -418,7 +419,7 @@ export class WhatsAppAdapter implements ChannelAdapter {
       hostAffinity: "cloud",
       version: "0.2.0",
       capabilities: {
-        reply: true,
+        reply: false,
         react: false,
         edit: false,
         delete: false,
@@ -568,9 +569,11 @@ export class WhatsAppAdapter implements ChannelAdapter {
       }
 
       const ok = data?.ok !== false;
-      this.lastError = ok ? null : parseErrorText(data, "wa-shim reported unhealthy");
+      this.lastError = ok
+        ? (this.failedRooms ? `${this.failedRooms} WhatsApp chat reads failed` : null)
+        : parseErrorText(data, "wa-shim reported unhealthy");
       return createHealthSnapshot(this.manifest, {
-        status: ok ? "connected" : "degraded",
+        status: ok && !this.failedRooms ? "connected" : "degraded",
         allowSends: this.allowSends,
         allowGroupSends: this.allowGroupSends,
         lastSyncAt: this.lastSyncAt,
@@ -595,8 +598,9 @@ export class WhatsAppAdapter implements ChannelAdapter {
   }
 
   async *syncSince(cursor: string | null): AsyncIterable<InboundEvent> {
-    const parsedCursor = cursor !== null ? Number(cursor) : 0;
-    const sinceMs = Number.isFinite(parsedCursor) && parsedCursor > 0 ? parsedCursor : 0;
+    const checkpoints = new RoomCheckpoints(cursor);
+    let pending: InboundEvent | undefined;
+    let failedRooms = 0;
 
     const chatsRes = await this.fetchImpl(
       `${this.shimBaseUrl}/chats?limit=${this.defaultChatLimit}`,
@@ -615,20 +619,18 @@ export class WhatsAppAdapter implements ChannelAdapter {
     const chatsRaw = (await chatsRes.json()) as unknown;
     const chats: WaShimChat[] = Array.isArray(chatsRaw) ? (chatsRaw as WaShimChat[]) : [];
     const contacts = await this.loadContactNames();
-    let maxCursorMs = sinceMs;
 
     for (const chat of chats) {
       if (!chat || typeof chat.jid !== "string" || !chat.jid.trim()) continue;
       const chatLastMs = toEpochMs(chat.lastTimestamp);
-      if (sinceMs > 0 && chatLastMs > 0 && chatLastMs <= sinceMs) {
-        continue;
-      }
 
       const rawId = chat.roomId && isMatrixRoomId(chat.roomId) ? chat.roomId.trim() : chat.jid;
       const threadExternalId = normalizeWhatsAppJid(rawId);
       if (!threadExternalId) continue;
 
       const fetchTarget = isMatrixRoomId(rawId) ? rawId : normalizeWhatsAppJid(chat.jid);
+      const sinceMs = checkpoints.since(fetchTarget);
+      if (chatLastMs > 0 && chatLastMs <= sinceMs) continue;
       const msgRes = await this.fetchImpl(
         `${this.shimBaseUrl}/chats/${encodeURIComponent(fetchTarget)}/messages?limit=${this.defaultMessageLimit}`,
         {
@@ -636,7 +638,10 @@ export class WhatsAppAdapter implements ChannelAdapter {
           headers: this.headers(),
         },
       );
-      if (!msgRes.ok) continue;
+      if (!msgRes.ok) {
+        failedRooms++;
+        continue;
+      }
 
       const payload = (await msgRes.json()) as WaShimMessagesResponse | WaShimMessage[];
       const rawMessages = Array.isArray(payload) ? payload : (payload.messages ?? []);
@@ -656,11 +661,10 @@ export class WhatsAppAdapter implements ChannelAdapter {
         if (sinceMs > 0 && mapped.ts > 0 && mapped.ts <= sinceMs) {
           continue;
         }
-        if (mapped.ts > maxCursorMs) {
-          maxCursorMs = mapped.ts;
-        }
+        checkpoints.advance(fetchTarget, mapped.ts);
+        if (pending) yield pending;
         const { id: _id, threadId: _threadId, ...messageBody } = mapped;
-        yield {
+        pending = {
           kind: "message.upserted",
           channel: "whatsapp",
           accountId: this.accountId,
@@ -674,11 +678,12 @@ export class WhatsAppAdapter implements ChannelAdapter {
             unreadCount: typeof chat.unreadCount === "number" ? chat.unreadCount : undefined,
           },
           message: messageBody,
-          cursor: maxCursorMs > 0 ? String(maxCursorMs) : cursor,
         };
       }
     }
 
+    if (pending) yield { ...pending, cursor: checkpoints.serialize() };
+    this.failedRooms = failedRooms;
     this.lastSyncAt = Date.now();
     this.lastError = null;
   }
@@ -756,6 +761,9 @@ export class WhatsAppAdapter implements ChannelAdapter {
       };
     }
 
+    if (req.replyToExternalId && req.kind !== "voice") {
+      return { outcome: "failed_before_send", error: "This WhatsApp connection cannot quote a text reply" };
+    }
     if (req.attachments?.length) {
       return { outcome: "failed_before_send", error: "This WhatsApp connection cannot send files" };
     }

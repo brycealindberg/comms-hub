@@ -385,6 +385,8 @@ function buildThreadAndMessages(
   const mapped: Omit<CommsMessage, "id" | "threadId">[] = [];
 
   for (const raw of rawMessages) {
+    const labelIds = raw.labelIds ?? [];
+    const draft = labelIds.includes("DRAFT");
     const headers = raw.payload?.headers;
     const fromRaw = getHeader(headers, "From");
     const toRaw = getHeader(headers, "To");
@@ -399,32 +401,22 @@ function buildThreadAndMessages(
     const precedence = getHeader(headers, "Precedence");
     const xAutoResponseSuppress = getHeader(headers, "X-Auto-Response-Suppress");
 
-    if (!subjectTitle && subjectRaw && subjectRaw.trim()) {
-      subjectTitle = stripReplyPrefixes(subjectRaw) || subjectRaw.trim();
-    }
-
     const senderInfo = parseSender(fromRaw);
     const toEmails = parseAddressEmails(toRaw);
     const ccEmails = parseAddressEmails(ccRaw);
-
-    const allAddrs = [senderInfo.email, ...toEmails, ...ccEmails].filter(Boolean);
-    for (const addr of allAddrs) {
-      participantSet.add(addr);
-      if (addr !== selfEmail) {
-        otherParticipantSet.add(addr);
-      }
-    }
-
-    const labelIds = raw.labelIds ?? [];
-    if (labelIds.includes("UNREAD")) {
-      unreadCount++;
-    }
-
     const isFromMe =
       (Boolean(senderInfo.email) && senderInfo.email === selfEmail) || labelIds.includes("SENT");
     const ts = parseMessageTimestamp(raw);
-    if (ts > lastMessageAt) {
-      lastMessageAt = ts;
+    if (!draft) {
+      if (!subjectTitle && subjectRaw?.trim()) {
+        subjectTitle = stripReplyPrefixes(subjectRaw) || subjectRaw.trim();
+      }
+      for (const addr of [senderInfo.email, ...toEmails, ...ccEmails].filter(Boolean)) {
+        participantSet.add(addr);
+        if (addr !== selfEmail) otherParticipantSet.add(addr);
+      }
+      if (labelIds.includes("UNREAD")) unreadCount++;
+      lastMessageAt = Math.max(lastMessageAt, ts);
     }
 
     const decoded = decodeGmailPayload(raw.payload, raw.id);
