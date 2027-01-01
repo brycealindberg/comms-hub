@@ -587,7 +587,7 @@ test("only consent 400s with a valid notice can request a retry", async () => {
   }
 });
 
-async function recordingFixture(confirmation: boolean, changes: string[]) {
+async function recordingFixture(confirmation: boolean, changes: CallSettings["consentMode"][]) {
   const demo = createDemoCallsApiClient();
   await demo.updateSettings({ autoRecord: false, requireConsentConfirmation: confirmation });
   const active = await demo.join(demo.simulateRing().id);
@@ -596,12 +596,15 @@ async function recordingFixture(confirmation: boolean, changes: string[]) {
     baseUrl: "",
     fetch: async (url, init) => {
       assert.equal(url, "/api/calls/" + active.call.id + "/consent");
-      const { granted, notice } = JSON.parse(String(init?.body));
-      assert.equal(granted, true);
+      const body = JSON.parse(String(init?.body));
+      const { notice } = body;
+      const gated = confirmation && notice !== "off";
+      assert.deepEqual(body, gated ? { granted: true, notice } : { manual: true, notice });
       notices.push(notice);
       const requiredNotice = changes.shift();
       if (requiredNotice) return Response.json({ error: "changed", requiredNotice }, { status: 400 });
-      return Response.json(await demo.confirmConsent(active.call.id, notice));
+      await demo.updateSettings({ consentMode: notice });
+      return Response.json(await demo.confirmConsent(active.call.id, notice, gated));
     },
   });
   const abort = new AbortController();
@@ -611,7 +614,7 @@ async function recordingFixture(confirmation: boolean, changes: string[]) {
 }
 
 test("manual start records with one click, retrying a changed notice at most once", async () => {
-  for (const changes of [[], ["announcement"], ["off"]]) {
+  for (const changes of [[], ["announcement"], ["off"]] as CallSettings["consentMode"][][]) {
     const expected = ["beep", ...changes];
     const { start, notices } = await recordingFixture(false, changes);
     const result = await start();
@@ -629,7 +632,7 @@ test("manual start records with one click, retrying a changed notice at most onc
 });
 
 test("a notice change during confirmation updates the next click without recording early", async () => {
-  for (const changed of ["announcement", "off"]) {
+  for (const changed of ["announcement", "off"] as const) {
     const { start, notices } = await recordingFixture(true, [changed]);
     const first = await start();
     assert.ok(first);
@@ -698,7 +701,7 @@ test("rendered setup and recording controls", async (t) => {
   });
 
   await t.test("setup and incoming calls agree on all notice and confirmation combinations", () => {
-    const controller = { incoming: client.simulateRing(), canConnect: true };
+    const controller = { incoming: { ...client.simulateRing(), requireConsentConfirmation: undefined }, canConnect: true };
     for (const [consentMode, requireConsentConfirmation, preset, confirm] of [
       ["beep", false, "beep", false],
       ["beep", true, null, true],
@@ -726,6 +729,54 @@ test("rendered setup and recording controls", async (t) => {
     assert.match(wizard({ status: { ...status, settings } }), /Current setting: .*Start recording.*announcement/);
     const incoming = renderToStaticMarkup(createElement(IncomingCallBanner, { controller, settings }));
     assert.doesNotMatch(incoming, /Recording starts when you answer|You’ll confirm/);
+  });
+
+  await t.test("incoming contact overrides take precedence over global confirmation in either direction", () => {
+    for (const [consentMode, willConfirm] of [["off", true], ["announcement", false]] as const) {
+      const settings = { ...status.settings, consentMode, requireConsentConfirmation: !willConfirm };
+      const incoming = { ...client.simulateRing(), contact: "alice", requireConsentConfirmation: willConfirm };
+      const html = renderToStaticMarkup(createElement(IncomingCallBanner, { controller: { incoming }, settings }));
+      assert.equal(html.includes("You’ll confirm before recording."), willConfirm);
+      assert.equal(html.includes("Recording starts when you answer."), !willConfirm);
+    }
+  });
+
+  await t.test("enabling confirmation mid-call stops manual start until the dock gets an explicit click", async () => {
+    for (const consentMode of ["beep", "announcement"] as const) {
+      const demo = createDemoCallsApiClient();
+      await demo.updateSettings({ autoRecord: false });
+      const grant = await demo.join(demo.simulateRing().id);
+      await demo.updateSettings({ consentMode, requireConsentConfirmation: true });
+      const bodies: unknown[] = [];
+      const http = createHttpCallsApiClient({
+        baseUrl: "",
+        fetch: async (_url, init) => {
+          const body = JSON.parse(String(init?.body));
+          bodies.push(body);
+          try {
+            return Response.json(await demo.confirmConsent(grant.call.id, body.notice, body.granted === true));
+          } catch (error) {
+            return Response.json(error, { status: 400 });
+          }
+        },
+      });
+      const dock = (active: Parameters<typeof requestRecording>[0]) => renderToStaticMarkup(
+        createElement(ActiveCallDock, { controller: { active, outputs: [], output: "default", elapsed: 0 } }),
+      );
+      const signal = new AbortController().signal;
+      assert.match(dock(grant), /Start recording/);
+      const first = await requestRecording(grant, http.confirmConsent, signal);
+      assert.deepEqual(bodies, [{ manual: true, notice: "beep" }]);
+      assert.equal((await demo.getCall(grant.call.id)).state, "active");
+      assert.ok(first);
+      assert.equal(first.active.consent, consentMode);
+      assert.match(first.error, /Recording now requires confirmation/);
+      assert.match(dock(first.active), /Ask everyone if it’s okay to record first.*Confirm consent and record/);
+      const second = await requestRecording(first.active, http.confirmConsent, signal);
+      assert.deepEqual(bodies, [{ manual: true, notice: "beep" }, { granted: true, notice: consentMode }]);
+      assert.equal(second?.active.call.recordingStatus, "recording");
+      assert.equal(second?.error, "");
+    }
   });
 
   await t.test("attention and errors show actionable checks and recovery messages", () => {

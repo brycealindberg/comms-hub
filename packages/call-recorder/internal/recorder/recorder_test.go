@@ -40,6 +40,50 @@ func TestValidation(t *testing.T) {
 	}
 }
 
+func TestStartRecordingTokenGrants(t *testing.T) {
+	const visible = `{"room":"demo","roomJoin":true,"hidden":false,"recorder":true,"canPublish":true,"canSubscribe":true}`
+	const participant = `{"room":"demo","roomJoin":true,"hidden":false,"recorder":false,"canPublish":true,"canSubscribe":true}`
+	const hidden = `{"room":"demo","roomJoin":true,"hidden":true,"canPublish":false,"canSubscribe":true}`
+	for _, tc := range []struct {
+		name, notice, video string
+		want                int
+	}{
+		{"beep recorder", "beep", visible, 202},
+		{"announcement recorder", "announcement", visible, 202},
+		{"beep participant", "beep", participant, 400},
+		{"announcement participant", "announcement", participant, 400},
+		{"off visible", "off", visible, 400},
+		{"default visible", "", visible, 400},
+		{"off hidden", "off", hidden, 202},
+		{"default hidden", "", hidden, 202},
+		{"implicit subscription", "beep", `{"room":"demo","roomJoin":true,"recorder":true}`, 202},
+		{"wrong room", "beep", `{"room":"other","roomJoin":true,"recorder":true}`, 400},
+		{"cannot join", "beep", `{"room":"demo","roomJoin":false,"recorder":true}`, 400},
+		{"cannot subscribe", "beep", `{"room":"demo","roomJoin":true,"recorder":true,"canSubscribe":false}`, 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := request()
+			r.ConsentNotice = tc.notice
+			grants := `{"video":` + tc.video + `}`
+			r.Token = "header." + base64.RawURLEncoding.EncodeToString([]byte(grants)) + ".signature"
+			body, err := json.Marshal(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := New(Config{})
+			s.run = func(context.Context, Request) error { return nil }
+			defer s.Shutdown()
+			post := httptest.NewRequest(http.MethodPost, "/recordings/start", bytes.NewReader(body))
+			post.Header.Set("Authorization", "Bearer test")
+			w := httptest.NewRecorder()
+			s.Handler("test").ServeHTTP(w, post)
+			if w.Code != tc.want {
+				t.Fatalf("got %d %s, want %d", w.Code, w.Body, tc.want)
+			}
+		})
+	}
+}
+
 func TestService(t *testing.T) {
 	var count atomic.Int32
 	s := New(Config{})

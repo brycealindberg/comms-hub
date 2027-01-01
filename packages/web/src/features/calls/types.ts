@@ -31,6 +31,7 @@ export interface CallRecord {
   direction: "incoming" | "outgoing";
   contact: string;
   state: CallState;
+  requireConsentConfirmation?: boolean;
   recordingStatus?: "starting" | "recording" | "processing" | "failed" | "completed" | null;
   createdAt: number;
   endedAt: number | null;
@@ -97,7 +98,7 @@ export interface CallsApiClient {
   getAudioBlobUrl?(callId: string, trackId?: string, signal?: AbortSignal): Promise<string>;
   dial(input: { sourceId: string; contact: string }): Promise<CallRecord>;
   join(id: string): Promise<CallJoinGrant>;
-  confirmConsent?(id: string, notice: CallJoinGrant["consent"]): Promise<CallRecord>;
+  confirmConsent?(id: string, notice: CallJoinGrant["consent"], confirmed?: boolean): Promise<CallRecord>;
   decline(id: string): Promise<void>;
   hangup(id: string): Promise<void>;
   subscribeCallEvents(

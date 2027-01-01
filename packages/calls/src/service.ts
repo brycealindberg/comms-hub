@@ -134,6 +134,7 @@ export class CallsService {
   }
 
   private publish(call: Call) {
+    call = this.withConfirmation(call);
     for (const listener of this.listeners) {
       try { listener(call); } catch (error) { this.options.onError?.(error); }
     }
@@ -171,7 +172,7 @@ export class CallsService {
     const { sourceId, eventId, externalId, contact, type } = event;
     const source = "source:" + sourceId;
     const seen = this.store.eventCall(source, eventId);
-    if (seen) return seen;
+    if (seen) return this.withConfirmation(seen);
     if (this.store.isEventIgnored(source, eventId)) return;
     const open = this.store.openCalls(sourceId, externalId);
     if (!event.matrixCallId && open.length > 1) {
@@ -191,8 +192,10 @@ export class CallsService {
         }
         return call;
       });
-      if (!existing) await this.notify(this.publish(call), "notifyIncomingCall");
-      return call;
+      if (existing) return this.withConfirmation(call);
+      const incoming = this.publish(call);
+      await this.notify(incoming, "notifyIncomingCall");
+      return incoming;
     }
     if (!existing || (sourceId === "matrix-rtc" && existing.contact !== contact)) {
       if (!event.matrixCallId) this.store.recordIgnoredEvent(source, eventId);
@@ -201,11 +204,11 @@ export class CallsService {
     return this.serialize(existing.id, async () => {
       const call = this.store.requireCall(existing.id);
       if (this.store.eventCall(source, eventId) || this.store.isEventIgnored(source, eventId)) {
-        return call;
+        return this.withConfirmation(call);
       }
       if (call.endedAt !== null) {
         this.store.recordIgnoredEvent(source, eventId);
-        return call;
+        return this.withConfirmation(call);
       }
       if (sourceId === "matrix-rtc" && !event.matrixCallId && this.store.findOpen(sourceId, externalId)?.id !== call.id) {
         this.store.recordIgnoredEvent(source, eventId);
@@ -242,6 +245,16 @@ export class CallsService {
       ? consent.overrides[call.contact]! : (settings ?? this.getSettings()).consentMode;
   }
 
+  private requiresConfirmation(call: Call, settings = this.getSettings()): boolean {
+    if (this.notice(call, settings) === "off") return false;
+    return settings.consentMode === "off"
+      ? this.options.requireNoticeConfirmation === true : settings.requireConsentConfirmation;
+  }
+
+  withConfirmation<T extends Call>(call: T, settings = this.getSettings()) {
+    return { ...call, requireConsentConfirmation: this.requiresConfirmation(call, settings) };
+  }
+
   private async startRecording(call: Call, notice: ConsentMode) {
     try {
       await this.options.recorder?.startRecording(call, notice);
@@ -256,9 +269,9 @@ export class CallsService {
     return this.serialize(id, async () => {
       const call = this.store.requireCall(id);
       if (!call.recordingStage) throw new CallError(409, "Recording not requested");
-      if (call.state !== "recording") return call;
+      if (call.state !== "recording") return this.withConfirmation(call);
       if (status === "failed") return this.publish(this.store.failCapture(id));
-      return call.recordingStatus === "starting" ? this.publish(this.store.confirmCapture(id)) : call;
+      return call.recordingStatus === "starting" ? this.publish(this.store.confirmCapture(id)) : this.withConfirmation(call);
     });
   }
 
@@ -287,14 +300,18 @@ export class CallsService {
     }
   }
 
-  confirmConsent(id: string, notice: unknown) {
+  confirmConsent(id: string, notice: unknown, confirmed = true) {
     return this.serialize(id, async () => {
       const call = this.store.requireCall(id);
       if (!this.options.recorder || call.recordingStatus || call.state !== "active" || call.endedAt !== null) {
         throw new CallError(409, "Recording unavailable");
       }
-      const mode = this.notice(call);
-      if (notice !== mode) throw new CallError(400, "Confirm the required notice", mode);
+      const settings = this.getSettings();
+      const mode = this.notice(call, settings);
+      const needsConfirm = this.requiresConfirmation(call, settings);
+      const policy = { requiredNotice: mode, requireConsentConfirmation: needsConfirm };
+      if (!confirmed && needsConfirm) throw new CallError(400, "Confirm consent before recording", policy);
+      if (notice !== mode) throw new CallError(400, "Confirm the required notice", policy);
       return this.startRecording(call, mode);
     });
   }
@@ -306,7 +323,7 @@ export class CallsService {
       const { media, recorder, livekitUrl } = this.options;
       if (record && !recorder) {
         const settings = this.getSettings();
-        if (settings.requireConsentConfirmation) throw new CallError(409, "Recorder unavailable");
+        if (this.requiresConfirmation(call, settings)) throw new CallError(409, "Recorder unavailable");
         if (this.notice(call, settings) !== "off") throw new CallError(409, "Recording notice unavailable");
       }
       if (call.direction === "incoming") await media.createRoom(id);
@@ -314,7 +331,7 @@ export class CallsService {
       if (call.state === "ringing") call = this.publish(this.store.transition(id, "active"));
       const settings = this.getSettings();
       const mode = this.notice(call, settings);
-      const effectiveRequireConfirmation = settings.requireConsentConfirmation && mode !== "off";
+      const effectiveRequireConfirmation = this.requiresConfirmation(call, settings);
       const automatic = Boolean(recorder && settings.autoRecord);
       let recordingFailed = false;
       if (call.state === "active" && !call.recordingStatus && (record || automatic) && !effectiveRequireConfirmation) {
@@ -325,7 +342,8 @@ export class CallsService {
           recordingFailed = true;
         }
       }
-      return { call, room: id, roomName: id, identity, livekitUrl, token, consent: mode,
+      return { call: { ...call, requireConsentConfirmation: effectiveRequireConfirmation },
+        room: id, roomName: id, identity, livekitUrl, token, consent: mode,
         canRecord: Boolean(recorder), recordingFailed, requireConsentConfirmation: effectiveRequireConfirmation };
     });
   }
@@ -344,7 +362,7 @@ export class CallsService {
 
   private async finish(call: Call, reason: "decline" | "hangup" | "fail", local: boolean,
     event?: { source: string; eventId: string }, roomClosed = false) {
-    if (call.endedAt !== null) return call;
+    if (call.endedAt !== null) return this.withConfirmation(call);
     const { id, state } = call;
     if (local) await this.source(call.sourceId)?.hangup?.(call.externalId);
     if (state === "recording") {
@@ -354,14 +372,14 @@ export class CallsService {
     if (!roomClosed && (state !== "ringing" || call.direction === "outgoing")) {
       await this.options.media.endRoom(id);
     }
-    const ended = this.store.transaction(() => {
+    const ended = this.publish(this.store.transaction(() => {
       if (event) this.store.recordEvent(event.source, event.eventId, id);
       if (reason === "fail" || call.recordingStatus === "failed") return this.store.transition(id, "failed");
       if (state === "ringing") return this.store.transition(id, reason === "decline" ? "declined" : "missed");
       if (state === "recording" || call.recordingStatus === "processing") return this.store.finishRecording(id);
       return this.store.transition(id, "completed");
-    });
-    await this.notify(this.publish(ended), "notifyCallEnded");
+    }));
+    await this.notify(ended, "notifyCallEnded");
     if (ended.state === "completed" && ended.recordingStage !== "ingested") {
       await this.options.onCallCompleted?.({ call: ended, recordings: [] });
     }
@@ -406,7 +424,7 @@ export class CallsService {
   private processRecording(id: string, form: FormData, retryable: boolean) {
     return this.serialize(id, async () => {
       let call = this.store.requireCall(id);
-      if (retryable && this.store.eventCall("recording-complete", id)) return call;
+      if (retryable && this.store.eventCall("recording-complete", id)) return this.withConfirmation(call);
       const { recorder, transcriber, onCallCompleted } = this.options;
       const stage = call.recordingStage;
       const resume = retryable && stage && stage !== "ingested";
@@ -432,7 +450,7 @@ export class CallsService {
           const transcript = transcriber ? await transcribe(transcriber, recordings) : undefined;
           call = this.store.checkpoint(id, "transcribed", transcript);
         }
-        await onCallCompleted?.({ call: { ...call, state: call.endedAt === null ? "active" : "completed",
+        await onCallCompleted?.({ call: { ...this.withConfirmation(call), state: call.endedAt === null ? "active" : "completed",
           recordingStatus: "completed" }, recordings });
       } catch (error) {
         if (!retryable) this.publish(this.store.failCapture(id));

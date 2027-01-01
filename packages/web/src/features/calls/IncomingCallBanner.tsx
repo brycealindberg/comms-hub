@@ -50,6 +50,7 @@ export function IncomingCallBanner({
   }, [incoming, answer, decline, declining, canConnect]);
 
   if (!incoming) return null;
+  const willConfirm = incoming.requireConsentConfirmation ?? (settings ? needsConfirmation(settings) : false);
   return (
     <aside
       aria-label="Incoming call"
@@ -62,7 +63,7 @@ export function IncomingCallBanner({
           <p className="truncate font-semibold">{incoming.contact}</p>
           {settings?.autoRecord && (
             <p className="text-sm">
-              {needsConfirmation(settings)
+              {willConfirm
                 ? "You’ll confirm before recording."
                 : "Recording starts when you answer."}
             </p>

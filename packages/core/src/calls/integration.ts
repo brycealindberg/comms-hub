@@ -8,7 +8,7 @@ import {
   type CallNotifier, type CallRecorder, type CallSetupCheck, type CompletedCall,
 } from "@comms-hub/calls";
 import type { CommsHub } from "../supervisor/hub.ts";
-import type { CallsConfig } from "../config.ts";
+import { hasRecordingNotice, type CallsConfig } from "../config.ts";
 
 function required(value: string | undefined, field: string) {
   if (!value?.trim()) throw new Error("Missing calls." + field);
@@ -155,15 +155,15 @@ export function createCallsIntegration(hub: CommsHub, send: typeof fetch = fetch
     if (config.webhookUrl) notifiers.push(new WebhookCallNotifier({
       url: config.webhookUrl, secret: required(config.webhookSecret, "webhookSecret"), fetch: send,
     }));
-    const policy = config.consentPolicy ?? "announcement";
+    const consent = config.consentPolicy ?? "announcement";
+    const policy = typeof consent === "string" ? { mode: consent } : consent;
     const service = new CallsService({
       store, media, mediaDir, livekitUrl, recorder, notifiers,
-      requireNoticeConfirmation: config.requireNoticeConfirmation ??
-        ((typeof policy === "string" ? policy : policy.mode) !== "off"),
+      requireNoticeConfirmation: config.requireNoticeConfirmation ?? hasRecordingNotice(policy),
       retentionDays: config.retentionDays ?? 0,
       diagnostics: () => diagnostics(config, send),
       autoRecordDefault: config.autoRecordDefault === true,
-      consent: typeof policy === "string" ? { mode: policy } : policy,
+      consent: policy,
       maxRecordingBytes: config.maxRecordingUploadBytes ?? 256 * 1024 * 1024,
       transcriber: config.whisperUrl
         ? new PerTrackWhisperTranscriber({ endpoint: config.whisperUrl, fetch: send }) : undefined,

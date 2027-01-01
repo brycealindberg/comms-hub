@@ -146,7 +146,10 @@ export function createCallsRouter(service: CallsService, auth: CallsAuth, focus?
       if (extra.length) throw new CallError(404, "Unknown route");
       if (method === "GET" && !action) {
         requireScope("calls:read");
-        if (!id) return send(service.store.listCalls());
+        if (!id) {
+          const settings = service.getSettings();
+          return send(service.store.listCalls().map(call => service.withConfirmation(call, settings)));
+        }
         if (id === "events") {
           stream(service, response);
           return true;
@@ -160,7 +163,7 @@ export function createCallsRouter(service: CallsService, auth: CallsAuth, focus?
             if (track.name === "call.ogg") call.audioUrl = prefix + "/audio";
           }
         }
-        return send(call);
+        return send(service.withConfirmation(call));
       }
       if (method === "POST" && (!id || id === "dial") && !action) {
         requireScope("calls:dial");
@@ -209,8 +212,9 @@ export function createCallsRouter(service: CallsService, auth: CallsAuth, focus?
         }
         if (action === "consent") {
           const data = await json(request);
-          if (data.granted !== true) throw new CallError(400, "Consent required");
-          return send(await service.confirmConsent(id, data.notice));
+          const confirmed = data.granted === true;
+          if (!confirmed && data.manual !== true) throw new CallError(400, "Explicit consent confirmation is required");
+          return send(await service.confirmConsent(id, data.notice, confirmed));
         }
         if (action === "decline") return send(await service.decline(id));
         if (action === "hangup" || action === "end") {
@@ -222,7 +226,8 @@ export function createCallsRouter(service: CallsService, auth: CallsAuth, focus?
     } catch (error) {
       if (response.headersSent || response.destroyed) return true;
       if (error instanceof CallError) {
-        return send({ error: error.message, requiredNotice: error.requiredNotice }, error.status);
+        return send({ error: error.message, requiredNotice: error.requiredNotice,
+          requireConsentConfirmation: error.requireConsentConfirmation }, error.status);
       }
       return send({ error: "Call operation failed" }, 500);
     }

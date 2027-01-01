@@ -62,7 +62,9 @@ flowchart LR
   stt --> archive[Speaker timeline and playback]
 ```
 
-All five interfaces are swappable. The recorder joins once with a hidden room token that permits publishing audio only when a notice is requested. It writes one Ogg Opus file per audio track and can mix them for playback. Skipping a headless Chrome recording session keeps the recorder's target near **40 MB RAM** before mixing. Budget extra for FFmpeg, concurrent calls and transcription.
+All five interfaces are swappable. For silent recordings, the recorder joins with a hidden, subscribe-only token. For an audible notice, it joins as a visible recorder (`hidden: false`, `recorder: true`, `canPublish: true`) so browsers and apps can subscribe to the chime track and play it. Clients exclude recorders when counting people in the call.
+
+The recorder writes one Ogg Opus file per audio track and can mix them for playback. Skipping a headless Chrome recording session keeps the recorder's target near **40 MB RAM** before mixing. Budget extra for FFmpeg, concurrent calls and transcription.
 
 Track identity gives you speaker labels even during overlap. Transcribe the individual tracks and apply their start offsets before merging. Whisper estimates segment boundaries in seconds. A shared microphone or a mixed SIP leg still counts as one speaker.
 
@@ -124,7 +126,7 @@ For an existing hub, copy the top-level `calls` block from [the example](../comm
 | `/api/calls/:id/audio` and `/:id/tracks/:name/audio` | Owner auth. Ogg playback supports full 200 and single-range 206 responses. Invalid ranges return 416. |
 | `/api/calls/webhook/livekit` | LiveKit signs the raw event digest. A room-finished event also initiates finalization. |
 | `/api/calls/:id/recording-status` | Recorder bearer key only. POST `{"status":"recording"}` once audio starts or `{"status":"failed"}` on failure. |
-| `/api/calls/:id/recording-complete` | Recorder bearer key only. The hub sends this URL and a hidden room grant to `recorderUrl/recordings/start`. |
+| `/api/calls/:id/recording-complete` | Recorder bearer key only. The hub sends this URL and a room grant for the selected notice mode to `recorderUrl/recordings/start`. |
 | `/livekit/jwt/sfu/get` | Matrix OpenID and joined membership. Set `matrixAllowedHomeservers` to exact server names served by `matrixHomeserverUrl`. |
 
 Use `recordingStatus` for the capture indicator. An accepted recorder request stays `starting` until audio arrives. The Hub checks for abandoned calls every 15 seconds. The `calls` settings `ringingTimeoutMs` and `recordingStartTimeoutMs` default to 90000 each. `recordingProcessingTimeoutMs` defaults to 3600000. A late delivery with `Idempotency-Key` equal to the call ID can still resume after a processing timeout. The Hub checkpoints persisted audio and transcription before inbox delivery.
@@ -175,6 +177,6 @@ The browser uses server-sent events. For a native app, register an `apns-voip` n
 ## Consent and storage
 
 - **Get every participant’s consent before recording.** Both `beep` and `announcement` request the same two-tone chime. Deliver any spoken announcement yourself. A playback failure does not stop recording and late arrivals can miss the chime. Test the notice on every leg. The `off` mode silences the notice and bypasses confirmation. Disable automatic recording separately.
-- Issue short-lived JWTs for one room and one identity. Keep recorder grants hidden and allow audio publishing only for the chime. Restrict access to the Docker daemon and keep the recorder, Whisper, Redis and Hub API off host ports.
+- Issue short-lived JWTs for one room and one identity. Keep silent recorders hidden. Allow visible recorders to publish audio only for the chime. Restrict access to the Docker daemon and keep the recorder, Whisper, Redis and Hub API off host ports.
 - Set `retentionDays` to a positive number to remove stored mixes and speaker files at startup and hourly after expiry. Zero retains them indefinitely. The inbox attachment uses the same file. Call metadata and searchable transcripts remain.
 - Encrypt and expire the Hub media, database, Matrix store, bridge state, recorder spool and backups. Monitor free space and failed callbacks. Keep `.env` and `.runtime/` private. Rotate exposed credentials at both ends.

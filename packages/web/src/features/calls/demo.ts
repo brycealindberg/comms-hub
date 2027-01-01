@@ -98,8 +98,11 @@ export function createDemoCallsApiClient(): DemoCallsApiClient {
     if (!call || (state && call.state !== state)) throw new Error("Call unavailable");
     return call;
   }
+  function snapshot(call: CallRecord) {
+    return { ...structuredClone(call), requireConsentConfirmation: needsConfirmation(settings) };
+  }
   function notify(type: CallRingEvent["type"], call: CallRecord) {
-    for (const listener of listeners) listener({ type, call: structuredClone(call) });
+    for (const listener of listeners) listener({ type, call: snapshot(call) });
   }
   function finish(call: CallRecord, state: CallRecord["state"]) {
     call.state = state;
@@ -131,10 +134,10 @@ export function createDemoCallsApiClient(): DemoCallsApiClient {
       },
     },
     async listCalls() {
-      return structuredClone(calls);
+      return calls.map(snapshot);
     },
     async getCall(id) {
-      return structuredClone(find(id));
+      return snapshot(find(id));
     },
     async getTrack(id, name: CallTrack["name"]) {
       const track = find(id).tracks?.find((item) => item.name === name);
@@ -144,10 +147,10 @@ export function createDemoCallsApiClient(): DemoCallsApiClient {
     simulateRing() {
       const call = create("whatsapp", "Test line", "incoming", "ringing");
       notify("ring", call);
-      return structuredClone(call);
+      return snapshot(call);
     },
     async dial({ sourceId, contact }) {
-      return structuredClone(create(sourceId, contact, "outgoing", "ringing"));
+      return snapshot(create(sourceId, contact, "outgoing", "ringing"));
     },
     async join(id) {
       const call = find(id, "ringing");
@@ -158,16 +161,22 @@ export function createDemoCallsApiClient(): DemoCallsApiClient {
       call.recordingStatus = recording ? "recording" : null;
       notify("updated", call);
       return {
-        call: structuredClone(call), room: id, token: "demo", consent: consentMode,
+        call: snapshot(call), room: id, token: "demo", consent: consentMode,
         canRecord: true, requireConsentConfirmation,
       };
     },
-    async confirmConsent(id) {
+    async confirmConsent(id, notice, confirmed = true) {
       const call = find(id, "active");
+      const requireConsentConfirmation = needsConfirmation(settings);
+      const policy = { requiredNotice: settings.consentMode, requireConsentConfirmation };
+      if (!confirmed && requireConsentConfirmation) {
+        throw Object.assign(new Error("Confirm consent before recording"), policy);
+      }
+      if (notice !== settings.consentMode) throw Object.assign(new Error("Confirm the required notice"), policy);
       call.state = "recording";
       call.recordingStatus = "recording";
       notify("updated", call);
-      return structuredClone(call);
+      return snapshot(call);
     },
     async decline(id) {
       finish(find(id, "ringing"), "declined");

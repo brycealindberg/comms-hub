@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { database } from "./contractorHelpers.ts";
-import { credentials, decode, webhookToken } from "../../calls/test/fixtures.ts";
+import { credentials, decode, ring, webhookToken } from "../../calls/test/fixtures.ts";
 import type { CallSetupStatus, CallSelfTestResult } from "@comms-hub/calls";
 import { MatrixAdapter } from "@comms-hub/adapter-sdk";
 import { CallsAdapter } from "@comms-hub/adapter-calls";
@@ -274,10 +274,86 @@ test("legacy configs keep confirmation for audible notices and reject impossible
     validateConfig({ calls: { enabled: true, consentPolicy, requireNoticeConfirmation } }, {}).calls!;
   assert.equal(resolve({ mode: "beep" }).requireNoticeConfirmation, true);
   assert.equal(resolve("off").requireNoticeConfirmation, false);
+  const override = { mode: "off", overrides: { alice: "beep" } } as const;
+  assert.equal(resolve(override).requireNoticeConfirmation, true);
+  assert.equal(resolve(override, true).requireNoticeConfirmation, true);
+  assert.equal(resolve(override, false).requireNoticeConfirmation, false);
   assert.equal(resolve("beep", false).requireNoticeConfirmation, false);
   assert.throws(() => validateConfig({ calls: { enabled: true, requireNoticeConfirmation: "false" } }, {}),
     /requireNoticeConfirmation must be a boolean/);
   assert.throws(() => resolve("off", true), /requireNoticeConfirmation requires a consentPolicy other than off/);
+});
+
+test("manual start cannot bypass confirmation enabled after join", async t => {
+  const { request, create, starts, hub } = await setup(t, {
+    autoRecordDefault: false, consentPolicy: "beep", requireNoticeConfirmation: false,
+  });
+  const path = await create();
+  const grant = await (await request(path + "/join", owner, {})).json();
+  assert.equal(grant.requireConsentConfirmation, false);
+  hub.calls!.service.updateSettings({ requireConsentConfirmation: true });
+  const submit = (body: object) => request(path + "/consent", owner, body);
+  const missing = await submit({ notice: "beep" });
+  assert.equal(missing.status, 400);
+  assert.deepEqual(await missing.json(), { error: "Explicit consent confirmation is required" });
+  for (const notice of ["beep", "announcement"]) {
+    const rejected = await submit({ manual: true, notice });
+    assert.equal(rejected.status, 400);
+    assert.deepEqual(await rejected.json(), { error: "Confirm consent before recording", requiredNotice: "beep",
+      requireConsentConfirmation: true });
+  }
+  assert.equal(starts.length, 0);
+  assert.equal((await (await request(path)).json()).state, "active");
+  assert.equal((await submit({ granted: true, notice: "beep" })).status, 200);
+  assert.deepEqual(starts.map(start => start.consentNotice), ["beep"]);
+});
+
+test("ring, SSE, history, detail and join share the current contact confirmation policy", async t => {
+  for (const [mode, alice, requireNoticeConfirmation, aliceConfirms, bobConfirms] of [
+    ["off", "beep", undefined, true, false],
+    ["off", "beep", false, false, false],
+    ["announcement", "off", true, false, true],
+  ] as const) {
+    const { request, hub, starts } = await setup(t, {
+      consentPolicy: { mode, overrides: { alice, privateContact: "off" } }, requireNoticeConfirmation,
+    });
+    const service = hub.calls!.service;
+    assert.equal(service.getSettings().requireConsentConfirmation, bobConfirms);
+    const events = await request("/api/calls/events");
+    const reader = events.body!.pipeThrough(new TextDecoderStream()).getReader();
+    assert.match((await reader.read()).value!, /connected/);
+    const call = await service.handleEvent(ring);
+    assert.ok(call);
+    assert.equal(call.requireConsentConfirmation, aliceConfirms);
+    const frame = (await reader.read()).value!;
+    assert.match(frame, new RegExp('"requireConsentConfirmation":' + aliceConfirms));
+    assert.doesNotMatch(frame, /privateContact/);
+    await reader.cancel();
+    const path = "/api/calls/" + call.id;
+    const history = await (await request("/api/calls")).json();
+    assert.equal(history[0].requireConsentConfirmation, aliceConfirms);
+    assert.doesNotMatch(JSON.stringify(history), /privateContact/);
+    const detail = async () => (await request(path)).json();
+    assert.equal((await detail()).requireConsentConfirmation, aliceConfirms);
+    const grant = await (await request(path + "/join", owner, {})).json();
+    assert.equal(grant.requireConsentConfirmation, aliceConfirms);
+    assert.equal(grant.call.requireConsentConfirmation, aliceConfirms);
+    assert.equal(grant.consent, alice);
+    assert.equal(grant.call.state, aliceConfirms ? "active" : "recording");
+    assert.deepEqual(starts.map(start => start.consentNotice), aliceConfirms ? [] : [alice]);
+    const bob = await (await request("/api/calls", owner, { contact: "bob" })).json();
+    assert.equal(bob.requireConsentConfirmation, bobConfirms);
+    const other = await (await request("/api/calls/" + bob.id + "/join", owner, {})).json();
+    assert.equal(other.call.state, bobConfirms ? "active" : "recording");
+    if (aliceConfirms) {
+      const manual = () => request(path + "/consent", owner, { manual: true, notice: alice });
+      assert.equal((await manual()).status, 400);
+      service.updateSettings({ consentMode: "beep", requireConsentConfirmation: false });
+      assert.equal((await detail()).requireConsentConfirmation, false);
+      assert.equal((await service.handleEvent(ring))?.requireConsentConfirmation, false);
+      assert.equal((await manual()).status, 200);
+    }
+  }
 });
 
 test("manual start rejects a stale notice and accepts the current notice with consent", async t => {
@@ -294,7 +370,8 @@ test("manual start rejects a stale notice and accepts the current notice with co
   const stale = await confirm(grant.consent);
   assert.equal(stale.status, 400);
   const error = await stale.json();
-  assert.deepEqual(error, { error: "Confirm the required notice", requiredNotice: "announcement" });
+  assert.deepEqual(error, { error: "Confirm the required notice", requiredNotice: "announcement",
+    requireConsentConfirmation: false });
   assert.equal(starts.length, 0);
   const result = await confirm(error.requiredNotice);
   assert.equal(result.status, 200);

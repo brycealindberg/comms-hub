@@ -68,17 +68,22 @@ func (r Request) Validate() error {
 		data, err := base64.RawURLEncoding.DecodeString(parts[1])
 		var claims struct {
 			Video struct {
-				Room             string
-				Hidden, RoomJoin bool
-				CanSubscribe     *bool
+				Room                       string
+				Hidden, Recorder, RoomJoin bool
+				CanSubscribe               *bool
 			}
 		}
 		if err == nil && json.Unmarshal(data, &claims) == nil {
 			v := claims.Video
-			if v.Hidden && v.RoomJoin && v.Room == r.RoomName && (v.CanSubscribe == nil || *v.CanSubscribe) {
+			canSubscribe := v.CanSubscribe == nil || *v.CanSubscribe
+			allowedRole := v.Hidden || (r.noticeEnabled() && v.Recorder)
+			if v.RoomJoin && v.Room == r.RoomName && canSubscribe && allowedRole {
 				return nil
 			}
 		}
+	}
+	if r.noticeEnabled() {
+		return errors.New("expected a hidden subscriber or recorder token for this LiveKit room")
 	}
 	return errors.New("expected a hidden LiveKit subscriber token for this room")
 }

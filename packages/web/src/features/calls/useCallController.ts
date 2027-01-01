@@ -194,7 +194,8 @@ export function useCallController(client: CallsApiClient, rtc?: CallRtcAdapter) 
         call: grant.call,
         consent: grant.consent,
         canRecord: grant.canRecord && !!client.confirmConsent,
-        requireConsentConfirmation: grant.requireConsentConfirmation && grant.consent !== "off",
+        requireConsentConfirmation: (grant.requireConsentConfirmation ?? grant.call.requireConsentConfirmation)
+          && grant.consent !== "off",
       });
       if (grant.recordingFailed) setError("Recording didn’t start. The call is still connected.");
       setConnecting(false);

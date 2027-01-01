@@ -19,11 +19,16 @@ hub.calls = {
   whisperUrl: required("COMMS_CALLS_WHISPER_URL"),
   autoRecordDefault: (process.env.COMMS_CALLS_AUTO_RECORD ?? "true") === "true",
   consentPolicy: process.env.COMMS_CALLS_CONSENT ?? "beep",
-  requireNoticeConfirmation: process.env.COMMS_CALLS_REQUIRE_CONFIRMATION === "true",
   ...(process.env.MATRIX_SERVICE_TOKEN && {
     matrixHomeserverUrl: "http://continuwuity:8008",
     matrixAllowedHomeservers: [required("CALLS_DOMAIN")],
   }),
 };
+const confirmation = process.env.COMMS_CALLS_REQUIRE_CONFIRMATION;
+if (confirmation === "true" || confirmation === "false") {
+  hub.calls.requireNoticeConfirmation = confirmation === "true";
+} else {
+  delete hub.calls.requireNoticeConfirmation;
+}
 process.env.COMMS_HUB_CONFIG = "/tmp/calls-hub.json";
 writeFileSync(process.env.COMMS_HUB_CONFIG, JSON.stringify(hub), { mode: 0o600 });

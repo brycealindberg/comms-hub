@@ -34,7 +34,7 @@ All routes require `Authorization: Bearer <RECORDER_API_KEY>`. Bind with `RECORD
   "callId": "demo-1",
   "roomName": "demo",
   "livekitUrl": "wss://example.com",
-  "token": "<hidden subscriber JWT>",
+  "token": "<visible recorder JWT>",
   "callbackUrl": "https://example.com/api/calls/demo-1/recording-complete",
   "callbackToken": "<callback bearer>",
   "consentNotice": "beep",
@@ -42,7 +42,10 @@ All routes require `Authorization: Bearer <RECORDER_API_KEY>`. Bind with `RECORD
 }
 ```
 
-Issue a LiveKit token with `video.roomJoin`, the matching `video.room`, `hidden: true`, `recorder: true`, `canSubscribe: true` and `canPublishData: false`. LiveKit verifies the JWT. Set `canPublish: true` for the chime and disable it for silent recordings.
+Issue a LiveKit token with `video.roomJoin: true`, the matching `video.room`, `canSubscribe: true` and `canPublishData: false`. LiveKit verifies the JWT.
+
+- For silent recordings, set `hidden: true` and `canPublish: false`.
+- For audible notices, set `hidden: false`, `recorder: true` and `canPublish: true` so WebRTC clients can receive and play the chime track.
 
 Both `consentNotice: "beep"` and `"announcement"` request the same two-tone chime. An omitted or empty notice or `"off"` is silent unless the legacy `consentBeep` flag is true. The recorder waits up to 1.5 seconds for a listener, publishes the chime once and removes the track. Missing permission or playback failure logs a warning while recording continues. Metadata records whether a chime was requested. It cannot confirm that anyone heard it or gave consent.
 

@@ -1,4 +1,4 @@
-import { requiredNoticeFrom } from "./recording.ts";
+import { recordingPolicyFrom } from "./recording.ts";
 import type { CallJoinGrant, CallRecord, CallRingEvent, CallTrack, CallsApiClient } from "./types.ts";
 
 export { createDemoCallsApiClient, type DemoCallsApiClient } from "./demo.ts";
@@ -98,8 +98,8 @@ export function createHttpCallsApiClient(options: HttpCallsOptions): Required<Ca
       }
     }
     if (response.status === 400 && path.endsWith("/consent") && method === "POST") {
-      const requiredNotice = requiredNoticeFrom(await response.json().catch(() => null));
-      if (requiredNotice) throw Object.assign(new Error("Recording notice changed"), { requiredNotice });
+      const policy = recordingPolicyFrom(await response.json().catch(() => null));
+      if (policy) throw Object.assign(new Error("Recording notice changed"), policy);
     }
     if (!response.ok) throw new Error("Call request failed (" + response.status + ")");
     return response;
@@ -160,8 +160,9 @@ export function createHttpCallsApiClient(options: HttpCallsOptions): Required<Ca
     async join(id) {
       return (await request(path(id) + "/join", undefined, {})).json() as Promise<CallJoinGrant>;
     },
-    async confirmConsent(id, notice) {
-      return (await request(path(id) + "/consent", undefined, { granted: true, notice })).json() as Promise<CallRecord>;
+    async confirmConsent(id, notice, confirmed = true) {
+      const body = confirmed ? { granted: true, notice } : { manual: true, notice };
+      return (await request(path(id) + "/consent", undefined, body)).json() as Promise<CallRecord>;
     },
     async decline(id) {
       await request(path(id) + "/decline", undefined, {});

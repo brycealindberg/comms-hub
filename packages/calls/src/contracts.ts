@@ -44,6 +44,7 @@ export interface Call {
   contact: string;
   matrixCallId?: string | null;
   state: CallState;
+  requireConsentConfirmation?: boolean;
   recordingStatus?: "starting" | "recording" | "processing" | "failed" | "completed" | null;
   recordingUpdatedAt?: number | null;
   recordingStage?: "requested" | "audio_persisted" | "transcribed" | "ingested" | null;
@@ -145,9 +146,11 @@ export interface CompletedCall {
 export class CallError extends Error {
   readonly status: number;
   readonly requiredNotice?: ConsentMode;
-  constructor(status: number, message: string, requiredNotice?: ConsentMode) {
+  readonly requireConsentConfirmation?: boolean;
+  constructor(status: number, message: string, policy?: { requiredNotice: ConsentMode; requireConsentConfirmation: boolean }) {
     super(message);
     this.status = status;
-    this.requiredNotice = requiredNotice;
+    this.requiredNotice = policy?.requiredNotice;
+    this.requireConsentConfirmation = policy?.requireConsentConfirmation;
   }
 }
