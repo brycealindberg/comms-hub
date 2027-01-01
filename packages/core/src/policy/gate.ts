@@ -141,6 +141,7 @@ export interface PolicyEvaluationInput {
   readonly attachmentIds?: readonly string[];
   readonly attachmentTexts?: readonly string[];
   readonly sinceMessageId?: string | null;
+  readonly sinceHeadSeq?: number | null;
   /** Set when the draft was prepared as the first message to this address. */
   readonly newChatTo?: string;
   /** The one address this message goes to. A `Reply-To` address need not be in the conversation. */
@@ -574,9 +575,13 @@ export class PolicyGate {
     findings: GateFinding[],
   ): void {
     if (!input.sinceMessageId) return;
-    const latest: CommsMessage | null = this.store.getLatestMessage(input.thread.id);
+    const arrivedAfter =
+      input.sinceHeadSeq !== undefined && input.sinceHeadSeq !== null
+        ? this.store.getLatestMessageAfterSeq(input.thread.id, input.sinceHeadSeq)
+        : null;
+    const latest: CommsMessage | null = arrivedAfter ?? this.store.getLatestMessage(input.thread.id);
     if (!latest) return;
-    if (latest.id === input.sinceMessageId || latest.externalId === input.sinceMessageId) {
+    if (!arrivedAfter && (latest.id === input.sinceMessageId || latest.externalId === input.sinceMessageId)) {
       return;
     }
     if (approvals.raceOk) {

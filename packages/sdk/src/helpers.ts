@@ -106,6 +106,7 @@ export class RoomCheckpoints {
   private readonly baseline: number;
   private readonly rooms = new Map<string, number>();
   private readonly seen = new Map<string, Set<string>>();
+  private readonly signatures = new Map<string, string>();
 
   constructor(cursor: string | null) {
     const state = cursor ? JSON.parse(cursor) : 0;
@@ -123,6 +124,12 @@ export class RoomCheckpoints {
         if (valid.length > 0) this.seen.set(key, new Set(valid));
       }
     }
+    if (state.sig && typeof state.sig === "object") {
+      for (const [key, value] of Object.entries(state.sig)) {
+        if (typeof value !== "string") throw new Error("Invalid room checkpoint signature");
+        this.signatures.set(key, value);
+      }
+    }
   }
 
   since(room: string): number {
@@ -131,6 +138,15 @@ export class RoomCheckpoints {
 
   hasSeen(room: string, ts: number, id: string): boolean {
     return ts === this.since(room) && (this.seen.get(room)?.has(id) ?? false);
+  }
+
+  signature(room: string): string | undefined {
+    return this.signatures.get(room);
+  }
+
+  setSignature(room: string, value: string | null): void {
+    if (value === null) this.signatures.delete(room);
+    else this.signatures.set(room, value);
   }
 
   advance(room: string, ts: number, id?: string): void {
@@ -153,11 +169,13 @@ export class RoomCheckpoints {
     const seen = Object.fromEntries(
       [...this.seen.entries()].filter(([, ids]) => ids.size > 0).map(([key, ids]) => [key, [...ids]]),
     );
-    return JSON.stringify(
-      Object.keys(seen).length > 0
-        ? { baseline: this.baseline, rooms: Object.fromEntries(this.rooms), seen }
-        : { baseline: this.baseline, rooms: Object.fromEntries(this.rooms) },
-    );
+    const sig = Object.fromEntries(this.signatures);
+    return JSON.stringify({
+      baseline: this.baseline,
+      rooms: Object.fromEntries(this.rooms),
+      ...(Object.keys(seen).length > 0 ? { seen } : {}),
+      ...(Object.keys(sig).length > 0 ? { sig } : {}),
+    });
   }
 }
 

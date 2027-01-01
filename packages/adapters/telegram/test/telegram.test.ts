@@ -16,7 +16,7 @@ function fixture() {
         old_reaction: [], new_reaction: [{ emoji: "⭐" }] } }] : { message_id: 6 } });
   } });
   return { adapter, calls, sampleThreadExternalId: "42#biz:conn",
-    sampleSendRequest: { clientRequestId: "one", accountId: "default", externalThreadId: "42#biz:conn", replyToExternalId: "42:5", text: "Hi", isGroup: false } };
+    sampleSendRequest: { clientRequestId: "one", accountId: "default", externalThreadId: "42#biz:conn", replyToExternalId: "42#biz:conn:5", text: "Hi", isGroup: false } };
 }
 runAdapterConformanceSuite("telegram", fixture);
 test("Bot API scopes IDs to chats and maps quoted voice notes, reactions, read state and replies", async () => {
@@ -28,7 +28,7 @@ test("Bot API scopes IDs to chats and maps quoted voice notes, reactions, read s
   assert.equal(events[1]?.kind, "message.reaction");
   const [message] = (await adapter.fetchThreadHistory("42#biz:conn")).messages;
   assert.equal(message?.attachments[0]?.externalId, "file");
-  assert.equal(message?.replyTo?.id, "42:4");
+  assert.equal(message?.replyTo?.id, "42#biz:conn:4");
   assert.equal(adapter.listThreads()[0]?.externalId, "42#biz:conn");
   assert.equal(adapter.search("sample").length, 1);
   await adapter.markRead("42#biz:conn");
@@ -74,16 +74,66 @@ test("Bot API binds forum topics and business connections to thread destinations
   assert.equal(res.outcome, "sent");
   assert.equal(calls.at(-1)?.body.chat_id, "-100123");
   assert.equal(calls.at(-1)?.body.message_thread_id, 111);
-  // Quoting a message from topic 222 while sending to topic 111 must be refused
-  const crossQuote = await adapter.send({
+  assert.equal(res.externalMessageId, "-100123#topic:111:12");
+  const restarted = new TelegramAdapter({
+    botToken: "fake",
+    allowSends: true,
+    allowGroupSends: true,
+    fetchImpl: async () => Response.json({ ok: true, result: { message_id: 13 } }),
+  });
+  const crossTopicQuote = await restarted.send({
     clientRequestId: "topic-cross-quote",
     accountId: "default",
     externalThreadId: "-100123#topic:111",
-    replyToExternalId: "-100123:11",
+    replyToExternalId: "-100123#topic:222:11",
     text: "Wrong topic quote",
     isGroup: true,
   });
-  assert.equal(crossQuote.outcome, "failed_before_send");
+  assert.equal(crossTopicQuote.outcome, "failed_before_send");
+  const unscopedQuote = await restarted.send({
+    clientRequestId: "topic-unscoped-quote",
+    accountId: "default",
+    externalThreadId: "-100123#topic:111",
+    replyToExternalId: "-100123:11",
+    text: "Unscoped quote",
+    isGroup: true,
+  });
+  assert.equal(unscopedQuote.outcome, "failed_before_send");
+  const sameTopicQuote = await restarted.send({
+    clientRequestId: "topic-same-quote",
+    accountId: "default",
+    externalThreadId: "-100123#topic:111",
+    replyToExternalId: "-100123#topic:111:10",
+    text: "Valid topic 111 quote",
+    isGroup: true,
+  });
+  assert.equal(sameTopicQuote.outcome, "sent");
+});
+
+test("Bot API isolates external message IDs across distinct business connections on the same chat", async () => {
+  const adapter = new TelegramAdapter({
+    botToken: "fake",
+    fetchImpl: async () =>
+      Response.json({
+        ok: true,
+        result: [
+          { update_id: 1, business_message: { message_id: 5, date: 1700000001, chat: { id: 42, type: "private" }, from: { id: 1, first_name: "Ana" }, text: "From conn A", business_connection_id: "connA" } },
+          { update_id: 2, business_message: { message_id: 5, date: 1700000002, chat: { id: 42, type: "private" }, from: { id: 1, first_name: "Ana" }, text: "From conn B", business_connection_id: "connB" } },
+        ],
+      }),
+  });
+  const events = [];
+  for await (const ev of adapter.syncSince(null)) events.push(ev);
+  assert.equal(events.length, 2);
+  assert.equal(events[0]?.kind, "message.upserted");
+  assert.equal(events[1]?.kind, "message.upserted");
+  if (events[0]?.kind === "message.upserted" && events[1]?.kind === "message.upserted") {
+    assert.equal(events[0].thread.externalId, "42#biz:connA");
+    assert.equal(events[1].thread.externalId, "42#biz:connB");
+    assert.equal(events[0].message.externalId, "42#biz:connA:5");
+    assert.equal(events[1].message.externalId, "42#biz:connB:5");
+    assert.notEqual(events[0].message.externalId, events[1].message.externalId);
+  }
 });
 
 test("Bot API downloads audio with the configured byte limit", async () => {

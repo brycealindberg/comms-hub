@@ -407,3 +407,279 @@ test("WhatsApp shim sync delivers two distinct messages with the exact same time
   // Next poll with no new messages emits nothing even across a fresh adapter instance.
   assert.deepEqual(await runPoll(), []);
 });
+
+test("prepareNewChat ignores blank sinceMessageId and detects same-timestamp arrivals via rowid ordering", async (t) => {
+  const fixedTs = BASE_TIME;
+  const hub = createMemoryHub({
+    config: { channels: { gmail: { enabled: true, allowSends: true } } },
+    nowFn: () => fixedTs,
+  });
+  t.after(() => hub.stop());
+
+  const fakeGmail: ChannelAdapter = {
+    manifest: {
+      id: "gmail",
+      displayName: "Gmail",
+      hostAffinity: "cloud",
+      version: "1.0.0",
+      capabilities: {
+        reply: true,
+        react: false,
+        edit: false,
+        delete: false,
+        markRead: true,
+        attachments: true,
+        voiceNotes: false,
+        subject: true,
+        threads: true,
+        realtime: false,
+        groupSend: false,
+        replyAll: true,
+        startChats: true,
+      },
+    },
+    async health() {
+      return {
+        channel: "gmail",
+        hostAffinity: "cloud",
+        status: "connected",
+        allowSends: true,
+        allowGroupSends: false,
+        lastSyncAt: fixedTs,
+        lastError: null,
+        queueDepth: 0,
+        capabilities: this.manifest.capabilities,
+        details: { accountId: "work@example.test" },
+      };
+    },
+    async *syncSince() {},
+    async fetchThreadHistory(externalThreadId) {
+      return {
+        schema: MSGSCHEMA_VERSION,
+        channel: "gmail",
+        thread: { externalId: externalThreadId, title: "", isGroup: false, participantHandles: [] },
+        count: 0,
+        complete: true,
+        messages: [],
+        truncated: false,
+        more: null,
+      };
+    },
+    async send() {
+      return { outcome: "sent", externalMessageId: "sent-same-ts", ts: fixedTs };
+    },
+  };
+  hub.registerAdapter(fakeGmail);
+
+  const first = hub.ingestInboundEvent({
+    kind: "message.upserted",
+    channel: "gmail",
+    accountId: "work@example.test",
+    thread: {
+      externalId: "gmail-same-ts",
+      accountId: "work@example.test",
+      title: "Casey Morgan",
+      isGroup: false,
+      participantHandles: ["casey@example.test"],
+      unreadCount: 1,
+    },
+    message: {
+      channel: "gmail",
+      externalId: "same-ts-1",
+      sender: "Casey Morgan",
+      senderId: "casey@example.test",
+      isFromMe: false,
+      ts: fixedTs,
+      text: "First message at exact timestamp",
+      attachments: [],
+      reactions: [],
+      edits: [],
+      deleted: false,
+      truncated: false,
+    },
+  });
+  assert.ok(first.thread);
+
+  const prepared = await hub.prepareNewChat({
+    channel: "gmail",
+    accountId: "work@example.test",
+    address: "casey@example.test",
+    text: "Replying right away",
+    sinceMessageId: "   ",
+  });
+
+  // Ingest 8 same-timestamp arrivals so regardless of random UUID ordering, rowid advances head.
+  for (let i = 2; i <= 9; i++) {
+    hub.ingestInboundEvent({
+      kind: "message.upserted",
+      channel: "gmail",
+      accountId: "work@example.test",
+      thread: {
+        externalId: "gmail-same-ts",
+        accountId: "work@example.test",
+        title: "Casey Morgan",
+        isGroup: false,
+        participantHandles: ["casey@example.test"],
+        unreadCount: i,
+      },
+      message: {
+        channel: "gmail",
+        externalId: `same-ts-${i}`,
+        sender: "Casey Morgan",
+        senderId: "casey@example.test",
+        isFromMe: false,
+        ts: fixedTs,
+        text: `Follow-up ${i} at identical timestamp`,
+        attachments: [],
+        reactions: [],
+        edits: [],
+        deleted: false,
+        truncated: false,
+      },
+    });
+  }
+
+  const head = hub.store.getLatestMessageByArrival(first.thread.id);
+  assert.equal(head?.externalId, "same-ts-9");
+
+  await assert.rejects(
+    () =>
+      hub.sendMessage({
+        draftId: prepared.draftId,
+        textHash: prepared.textHash,
+        clientRequestId: "44444444-4444-4444-8444-444444444444",
+      }),
+    (err: unknown) => {
+      const hubErr = err as Error & { code?: string; details?: { verdict?: { requiredConfirmations?: string[] } } };
+      assert.equal(hubErr.code, "gate_denied");
+      assert.ok(hubErr.details?.verdict?.requiredConfirmations?.includes("raceOk"));
+      return true;
+    },
+  );
+});
+
+test("WhatsApp shim restart beyond 10s still delivers same-timestamp message when summary metadata changes", async () => {
+  const jid = "15550107777@s.whatsapp.net";
+  const sameTsSec = Math.floor(BASE_TIME / 1000);
+  let nowMs = sameTsSec * 1000 + 1_000;
+  const messages: Array<{ timestamp: number; text: string; messageId: string }> = [
+    { timestamp: sameTsSec, text: "alpha", messageId: "m-alpha" },
+  ];
+
+  const fetchImpl: typeof fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/health") return Response.json({ ok: true });
+    if (url.pathname === "/contacts") return Response.json([]);
+    if (url.pathname === "/chats") {
+      return Response.json([
+        {
+          jid,
+          lastTimestamp: sameTsSec,
+          messageCount: messages.length,
+          lastMessage: messages.at(-1)?.text ?? null,
+        },
+      ]);
+    }
+    if (url.pathname.startsWith("/chats/") && url.pathname.endsWith("/messages")) {
+      return Response.json(messages);
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  let cursor: string | null = String((sameTsSec - 5) * 1000);
+  async function runFreshAdapter() {
+    const adapter: ChannelAdapter = new WhatsAppAdapter({
+      shimBaseUrl: ORIGIN,
+      apiKey: "test",
+      fetchImpl,
+      now: () => nowMs,
+    });
+    const received: string[] = [];
+    for await (const event of adapter.syncSince(cursor)) {
+      if (event.kind === "message.upserted") received.push(event.message.text);
+      if (event.cursor) cursor = event.cursor;
+    }
+    return received;
+  }
+
+  assert.deepEqual(await runFreshAdapter(), ["alpha"]);
+
+  // Advance clock by 20s (past the 10s active window) and simulate a restart after a second same-ts message landed.
+  nowMs += 20_000;
+  messages.push({ timestamp: sameTsSec, text: "beta", messageId: "m-beta" });
+  assert.deepEqual(await runFreshAdapter(), ["beta"]);
+
+  // Next poll with unchanged metadata skips cleanly.
+  assert.deepEqual(await runFreshAdapter(), []);
+});
+
+test("Chatwoot private-note-only thread resets summary instead of leaking the note or marking waiting_on_other", (t) => {
+  const hub = createMemoryHub({ nowFn: () => BASE_TIME });
+  t.after(() => hub.stop());
+
+  const ingested = hub.ingestInboundEvent({
+    kind: "message.upserted",
+    channel: "chatwoot",
+    accountId: "1",
+    thread: {
+      externalId: "99",
+      accountId: "1",
+      title: "Private Note Ticket",
+      isGroup: false,
+      participantHandles: ["guest@customer.example"],
+      unreadCount: 0,
+    },
+    message: {
+      channel: "chatwoot",
+      externalId: "cw-note-1",
+      sender: "Agent",
+      senderId: "agent-1",
+      isFromMe: true,
+      ts: BASE_TIME,
+      text: "Internal triage note before customer replies",
+      attachments: [],
+      reactions: [],
+      edits: [],
+      deleted: false,
+      truncated: false,
+      extra: { private: true, status: "open" },
+    },
+  });
+
+  assert.ok(ingested.thread);
+  const thread = hub.store.getThread(ingested.thread.id)!;
+  assert.equal(thread.lastMessageAt, 0);
+  assert.equal(thread.lastMessagePreview, "");
+  assert.equal(thread.lastMessageFromMe, false);
+  assert.equal(thread.needsReply, false);
+  const decision = hub.store.getThreadDecision(thread.id);
+  assert.ok(decision);
+  assert.equal(decision.action, "fyi_keep");
+});
+
+test("Telegram business connections with identical chat and message IDs do not overwrite each other in SQLite", async (t) => {
+  const { TelegramAdapter } = await import("@comms-hub/adapter-telegram");
+  const hub = createMemoryHub({ nowFn: () => BASE_TIME });
+  t.after(() => hub.stop());
+
+  const adapter = new TelegramAdapter({
+    botToken: "fake",
+    fetchImpl: async () =>
+      Response.json({
+        ok: true,
+        result: [
+          { update_id: 1, business_message: { message_id: 5, date: 1700000001, chat: { id: 42, type: "private" }, from: { id: 1, first_name: "Ana" }, text: "Message on conn A", business_connection_id: "connA" } },
+          { update_id: 2, business_message: { message_id: 5, date: 1700000002, chat: { id: 42, type: "private" }, from: { id: 1, first_name: "Ana" }, text: "Message on conn B", business_connection_id: "connB" } },
+        ],
+      }),
+  });
+
+  for await (const ev of adapter.syncSince(null)) {
+    hub.ingestInboundEvent(ev);
+  }
+  const threads = hub.listThreads({ channel: "telegram" }).threads;
+  assert.equal(threads.length, 2);
+  const previews = threads.map((item) => item.lastMessagePreview).sort();
+  assert.deepEqual(previews, ["Message on conn A", "Message on conn B"]);
+});
+

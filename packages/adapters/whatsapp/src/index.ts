@@ -400,7 +400,6 @@ export class WhatsAppAdapter implements ChannelAdapter {
   private readonly fetchImpl: FetchLike;
   private readonly now: () => number;
   private readonly idempotencyCache = new Map<string, CachedSendEntry>();
-  private readonly lastChatMeta = new Map<string, { messageCount: number | null; lastMessage: string | null }>();
   private failedRooms = 0;
   private lastSyncAt: number | null = null;
   private lastError: string | null = null;
@@ -635,17 +634,17 @@ export class WhatsAppAdapter implements ChannelAdapter {
 
       const fetchTarget = isMatrixRoomId(rawId) ? rawId : normalizeWhatsAppJid(chat.jid);
       const sinceMs = checkpoints.since(fetchTarget);
-      const prevMeta = this.lastChatMeta.get(fetchTarget);
       const currCount = typeof chat.messageCount === "number" ? chat.messageCount : null;
       const currLastMsg = typeof chat.lastMessage === "string" ? chat.lastMessage : null;
-      const metaChanged =
-        (currCount !== null && prevMeta !== undefined && prevMeta.messageCount !== null && currCount > prevMeta.messageCount) ||
-        (currLastMsg !== null && prevMeta !== undefined && prevMeta.lastMessage !== null && currLastMsg !== prevMeta.lastMessage);
+      const currSig = currCount !== null || currLastMsg !== null
+        ? JSON.stringify([currCount, currLastMsg])
+        : null;
+      const prevSig = checkpoints.signature(fetchTarget);
+      const metaChanged = currSig !== null && prevSig !== undefined && prevSig !== currSig;
       const withinSameSecondWindow = Math.abs(this.now() - chatLastMs) <= 10_000;
       if (chatLastMs > 0 && (chatLastMs < sinceMs || (chatLastMs === sinceMs && !withinSameSecondWindow && !metaChanged))) {
         return;
       }
-      this.lastChatMeta.set(fetchTarget, { messageCount: currCount, lastMessage: currLastMsg });
       const msgRes = await this.historyRequests.read(this.accountId, () => this.fetchImpl(
         `${this.shimBaseUrl}/chats/${encodeURIComponent(fetchTarget)}/messages?limit=${this.defaultMessageLimit}`,
         {
@@ -692,13 +691,14 @@ export class WhatsAppAdapter implements ChannelAdapter {
           message: messageBody,
         });
       }
-      return { key: fetchTarget, events };
+      return { key: fetchTarget, events, sig: currSig };
     })) {
       if (result.status === "rejected") {
         failedRooms++;
         continue;
       }
       if (!result.value) continue;
+      if (result.value.sig !== null) checkpoints.setSignature(result.value.key, result.value.sig);
       for (const event of result.value.events) {
         if (event.kind === "message.upserted") {
           checkpoints.advance(result.value.key, event.message.ts, event.message.externalId);

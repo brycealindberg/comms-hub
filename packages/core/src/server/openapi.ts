@@ -191,7 +191,7 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
   }),
   PrepareNewChatRequest: obj({
     channel: str, "contactId?": str, "address?": str, "accountId?": str, text: str, "subject?": nullable("string"),
-    "attachmentIds?": list(str), "profileId?": str, "source?": str,
+    "attachmentIds?": list(str), "sinceMessageId?": nullable("string"), "profileId?": str, "source?": str,
   }),
   PrepareNewChatResponse: {
     allOf: [ref("PrepareMessageResponse"), obj({ address: str, accountId: str, newChat: bool })],

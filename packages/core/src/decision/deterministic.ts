@@ -219,6 +219,16 @@ export function evaluateDeterministicDecision(
     };
   }
 
+  if (!latestMessage && thread.lastMessageAt === 0 && !thread.needsReply) {
+    signals.push("no_delivered_messages");
+    return {
+      decision: makeDecision("fyi_keep", 0.96, "No delivered messages yet"),
+      needsModel: false,
+      allowNoiseDowngrade: false,
+      floorAction: null,
+    };
+  }
+
   if (isBillingAlertText(combined)) {
     signals.push("billing_alert");
     if (latestMessage && automatedBiller(combined, latestMessage, contacts)) {

@@ -1523,8 +1523,9 @@ export class CommsHub {
       if (!opened) throw new HubError(409, "new_chat_unavailable", ALSO_HOLDS_OTHERS);
       threadId = opened.id;
     }
+    const requestedSince = req.sinceMessageId?.trim() || undefined;
     const existingSince = option.threadId
-      ? (req.sinceMessageId ?? this.store.getLatestMessage(threadId)?.id)
+      ? (requestedSince ?? this.store.getLatestMessageByArrival(threadId)?.id)
       : undefined;
     const prepared = await this.prepareMessage({
       threadId, text: req.text, attachmentIds: req.attachmentIds, profileId: req.profileId, source: req.source,
@@ -1651,7 +1652,15 @@ export class CommsHub {
       attachmentIds,
       sinceMessageId: req.sinceMessageId ?? null,
       voiceNote: voice,
-      options: { audio, profileId: profile.id, replyMode: req.replyMode, excludeRecipients: req.excludeRecipients, newChatTo, expectedRecipient },
+      options: {
+        audio,
+        profileId: profile.id,
+        replyMode: req.replyMode,
+        excludeRecipients: req.excludeRecipients,
+        newChatTo,
+        expectedRecipient,
+        ...(req.sinceMessageId ? { sinceHeadSeq: this.store.threadHeadSeq(thread.id) } : {}),
+      },
       source: req.source ?? "api",
       contractorDraftId,
       verdict,
@@ -1791,6 +1800,7 @@ export class CommsHub {
       attachmentIds: draft.attachmentIds,
       attachmentTexts,
       sinceMessageId: draft.sinceMessageId,
+      sinceHeadSeq: draft.options.sinceHeadSeq,
       newChatTo: draft.newChatTo,
       recipient: expectedRecipient,
       profile: this.resolveProfile(profileId),

@@ -138,6 +138,7 @@ export interface DraftOptions {
   replyMode?: ReplyMode;
   excludeRecipients?: string[];
   newChatTo?: string;
+  sinceHeadSeq?: number;
   audio?: {
     audioAttachmentId: string;
     audioSha256: string;
@@ -702,7 +703,7 @@ const DRAFT_MAIL_SQL = mailLabelSql("'DRAFT'");
 const PRIVATE_NOTE_SQL = `(m.extra_json IS NOT NULL AND json_valid(m.extra_json) AND COALESCE(json_extract(m.extra_json, '$.private'), 0) = 1)`;
 const NON_DELIVERED_SUMMARY_SQL = `(${DRAFT_MAIL_SQL} OR ${PRIVATE_NOTE_SQL})`;
 const LATEST_DELIVERED_SQL = `SELECT m.id FROM messages m
-  WHERE m.thread_id = t.id AND NOT ${NON_DELIVERED_SUMMARY_SQL} ORDER BY m.ts DESC, m.id DESC LIMIT 1`;
+  WHERE m.thread_id = t.id AND NOT ${NON_DELIVERED_SUMMARY_SQL} ORDER BY m.ts DESC, m.rowid DESC LIMIT 1`;
 const HIDDEN_MAIL_SQL = mailLabelSql("'DRAFT', 'TRASH', 'SPAM'");
 
 /**
@@ -2792,13 +2793,13 @@ export class SqliteStore {
         `SELECT ts, text, sender, sender_id, subject, extra_json, is_from_me, deleted
          FROM messages m
          WHERE thread_id = ? AND NOT ${NON_DELIVERED_SUMMARY_SQL}
-         ORDER BY ts DESC, id DESC
+         ORDER BY ts DESC, rowid DESC
          LIMIT 1`,
       )
       .get(threadId) as SqlRow | undefined;
     if (!latest) {
       this.db.prepare(`UPDATE threads SET last_message_at = 0, last_message_preview = '', last_message_sender = '',
-        last_message_from_me = 0, needs_reply = 0, unread_count = 0 WHERE id = ? AND channel = 'gmail'`).run(threadId);
+        last_message_from_me = 0, needs_reply = 0, unread_count = 0 WHERE id = ?`).run(threadId);
       return;
     }
 
@@ -4144,6 +4145,24 @@ export class SqliteStore {
     return row ? this.mapMessageRow(row) : null;
   }
 
+  getLatestMessageByArrival(threadId: string): CommsMessage | null {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM messages WHERE thread_id = ? ORDER BY ts DESC, rowid DESC LIMIT 1",
+      )
+      .get(threadId) as SqlRow | undefined;
+    return row ? this.mapMessageRow(row) : null;
+  }
+
+  getLatestMessageAfterSeq(threadId: string, seq: number): CommsMessage | null {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM messages WHERE thread_id = ? AND rowid > ? ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(threadId, seq) as SqlRow | undefined;
+    return row ? this.mapMessageRow(row) : null;
+  }
+
   updateThreadState(threadId: string, patch: UpdateThreadStateRequest): CommsThread | null {
     const existing = this.getThread(threadId);
     if (!existing) return null;
@@ -4990,7 +5009,7 @@ export class SqliteStore {
       .prepare(
         `SELECT * FROM messages m
          WHERE thread_id = ? AND deleted = 0 AND NOT ${NON_DELIVERED_SUMMARY_SQL}
-         ORDER BY ts DESC, id DESC
+         ORDER BY ts DESC, rowid DESC
          LIMIT ?`,
       )
       .all(threadId, bounded) as SqlRow[];
@@ -5002,7 +5021,7 @@ export class SqliteStore {
       .prepare(
         `SELECT id FROM messages m
          WHERE thread_id = ? AND deleted = 0 AND NOT ${NON_DELIVERED_SUMMARY_SQL}
-         ORDER BY ts DESC, id DESC
+         ORDER BY ts DESC, rowid DESC
          LIMIT 1`,
       )
       .get(threadId) as SqlRow | undefined;

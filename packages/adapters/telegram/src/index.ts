@@ -87,6 +87,15 @@ function parseTelegramThreadId(raw: string): TelegramDestination | null {
   return { chatId, topic, businessConnectionId };
 }
 
+function parseTelegramMessageId(raw: string): { threadExternalId: string; messageId: number } | null {
+  const splitAt = raw.lastIndexOf(":");
+  if (splitAt <= 0) return null;
+  const threadExternalId = raw.slice(0, splitAt);
+  const msgPart = raw.slice(splitAt + 1);
+  if (!/^\d+$/.test(msgPart) || !parseTelegramThreadId(threadExternalId)) return null;
+  return { threadExternalId, messageId: Number(msgPart) };
+}
+
 export class TelegramAdapter extends FeedAdapter {
   readonly manifest = { ...feedManifest("telegram", "Telegram", { groupSend: true }), displayMeta };
   private readonly config: TelegramOptions;
@@ -112,8 +121,16 @@ export class TelegramAdapter extends FeedAdapter {
       const key = (r: Reaction) => r.emoji ?? r.custom_emoji_id ?? "paid";
       const before = reaction.old_reaction.map(key);
       const after = reaction.new_reaction.map(key);
-      const msgKey = reaction.chat.id + ":" + reaction.message_id;
-      const threadExternalId = this.recent.get(msgKey)?.thread.externalId ?? String(reaction.chat.id);
+      const chatStr = String(reaction.chat.id);
+      const suffix = ":" + reaction.message_id;
+      const matched =
+        this.recent.get(chatStr + suffix) ??
+        [...this.recent.values()].reverse().find(e => {
+          if (!e.message.externalId.endsWith(suffix)) return false;
+          return parseTelegramThreadId(e.thread.externalId)?.chatId === chatStr;
+        });
+      const threadExternalId = matched?.thread.externalId ?? chatStr;
+      const msgKey = matched?.message.externalId ?? (chatStr + suffix);
       return [...new Set([...before, ...after])].filter(k => before.includes(k) !== after.includes(k)).map(k => ({
         kind: "message.reaction", channel: "telegram", accountId: this.accountId, removed: !after.includes(k),
         externalThreadId: threadExternalId, externalMessageId: msgKey,
@@ -133,8 +150,14 @@ export class TelegramAdapter extends FeedAdapter {
     const threadExternalId = formatTelegramThreadId({ chatId: chat, topic, businessConnectionId });
     const baseTitle = m.chat.title || name(m.chat);
     const title = topic !== undefined ? `${baseTitle} (#${topic})` : baseTitle;
-    const externalId = chat + ":" + m.message_id;
+    const externalId = `${threadExternalId}:${m.message_id}`;
     const quote = m.reply_to_message;
+    const quoteTopic = typeof quote?.message_thread_id === "number" && Number.isInteger(quote.message_thread_id) && quote.message_thread_id > 0
+      ? quote.message_thread_id
+      : topic;
+    const quoteThreadId = quote
+      ? formatTelegramThreadId({ chatId: chat, topic: quoteTopic, businessConnectionId })
+      : null;
     const file = m.voice ?? m.document ?? m.audio ?? m.photo?.at(-1) ?? m.video;
     const mime = file?.mime_type ?? (m.voice ? "audio/ogg" : m.photo ? "image/jpeg" : "application/octet-stream");
     const event = this.event({
@@ -143,7 +166,7 @@ export class TelegramAdapter extends FeedAdapter {
     }, {
       externalId, sender: name(m.from ?? m.chat), senderId: String(m.from?.id ?? m.chat.id), isFromMe: false,
       ts: timestampMs(m.date), text: m.text ?? m.caption ?? "",
-      replyTo: quote && { id: chat + ":" + quote.message_id, text: quote.text ?? quote.caption },
+      replyTo: quote && quoteThreadId ? { id: `${quoteThreadId}:${quote.message_id}`, text: quote.text ?? quote.caption } : undefined,
       attachments: file ? [{ id: "telegram:" + this.accountId + ":" + externalId + ":" + file.file_id,
         externalId: file.file_id, size: file.file_size, name: file.file_name, mime, transcriptStatus: "none" }] : [],
       extra: { topic, businessConnectionId },
@@ -204,28 +227,28 @@ export class TelegramAdapter extends FeedAdapter {
     const dest = parseTelegramThreadId(id);
     if (!dest) return;
     const latest = [...this.recent.values()].reverse().find(e => e.thread.externalId === id);
+    const parsedMsg = latest ? parseTelegramMessageId(latest.message.externalId) : null;
     const connection = dest.businessConnectionId ?? (latest?.message.extra?.businessConnectionId as string | undefined);
-    if (latest && connection) await this.api("readBusinessMessage", { business_connection_id: connection,
-      chat_id: dest.chatId, message_id: Number(latest.message.externalId.split(":")[1]) });
+    if (parsedMsg && connection) await this.api("readBusinessMessage", { business_connection_id: connection,
+      chat_id: dest.chatId, message_id: parsedMsg.messageId });
   }
 
   protected async deliver(req: AdapterSendRequest) {
     const dest = parseTelegramThreadId(req.externalThreadId);
     if (!dest || (dest.chatId.startsWith("-") && !this.config.allowGroupSends)) return refused("Invalid or disabled chat");
     const quote = req.replyToExternalId;
+    let replyMessageId: number | undefined;
     if (quote) {
-      if (!quote.startsWith(dest.chatId + ":") || !/^\d+$/.test(quote.slice(dest.chatId.length + 1))) {
-        return refused("Invalid quote");
+      const parsedQuote = parseTelegramMessageId(quote);
+      if (!parsedQuote || parsedQuote.threadExternalId !== req.externalThreadId) {
+        return refused("Quote does not belong to this Telegram conversation");
       }
-      const cachedQuote = this.recent.get(quote);
-      if (cachedQuote && cachedQuote.thread.externalId !== req.externalThreadId) {
-        return refused("Quote belongs to a different Telegram topic or business connection");
-      }
+      replyMessageId = parsedQuote.messageId;
     }
     const sent = await this.api<Message>("sendMessage", { chat_id: dest.chatId, text: req.text,
       ...(dest.businessConnectionId !== undefined && { business_connection_id: dest.businessConnectionId }),
       ...(dest.topic !== undefined && { message_thread_id: dest.topic }),
-      ...(quote && { reply_parameters: { message_id: Number(quote.split(":")[1]) } }) });
-    return this.receipt(sent?.message_id && dest.chatId + ":" + sent.message_id);
+      ...(replyMessageId !== undefined && { reply_parameters: { message_id: replyMessageId } }) });
+    return this.receipt(sent?.message_id && `${req.externalThreadId}:${sent.message_id}`);
   }
 }
