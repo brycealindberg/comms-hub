@@ -40,6 +40,8 @@ export interface AdapterCapabilities {
   readonly threads: boolean;
   readonly realtime: boolean;
   readonly groupSend: boolean;
+  readonly privateNotes?: boolean;
+  readonly conversationStatus?: boolean;
   readonly replyAll?: boolean;
   readonly forwardToDraft?: boolean;
   readonly archive?: boolean;

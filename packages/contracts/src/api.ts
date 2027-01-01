@@ -394,11 +394,12 @@ export interface RewriteMessageResponse {
 }
 
 export const THREAD_ACTIONS = [
-  "archive", "trash", "mark_unread", "add_label", "remove_label", "save_native_draft", "forward_draft",
+  "archive", "trash", "mark_unread", "add_label", "remove_label", "save_native_draft", "forward_draft", "resolve", "set_status",
 ] as const;
 
 export interface ThreadActionRequest {
   readonly action: typeof THREAD_ACTIONS[number];
+  readonly status?: string;
   readonly label?: string;
   readonly subject?: string;
   readonly text?: string;

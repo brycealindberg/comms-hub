@@ -684,7 +684,7 @@ Commands:
   prepare <threadId> --text "..."                 Dry-run outbound policy gate (never sends)
           [--since <msgId>] [--subject "..."] [--reply-to <msgId>]
           [--voice] [--expressive] [--voice-preset <id>] [--profile <id>]
-          [--reply-mode reply|reply_all|forward_draft] [--exclude-recipients "..."]
+          [--reply-mode reply|reply_all|forward_draft|private_note] [--exclude-recipients "..."]
           [--cc "a@b,c@d"] [--voice-clone] [--source "..."]
   send <draftId> --hash <textHash>                Execute prepared draft via Hub policy gate
        [--request-id <uuid>] [--money-ok] [--dev-ok] [--resend-ok] [--race-ok]

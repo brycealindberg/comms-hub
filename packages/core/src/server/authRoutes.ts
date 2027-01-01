@@ -83,6 +83,29 @@ const BUILT_IN_CHANNELS: readonly CatalogDefinition[] = [
   },
 ];
 
+const EXTRA_CHANNELS: readonly CatalogDefinition[] = [
+  {
+    id: "calls", displayName: "Calls", category: "work", setupKind: "bridge",
+    setup: "Set channels.calls.jsonlPath or feedUrl, or use webhook mode. Calls are read-only.",
+  },
+  {
+    id: "instantly", displayName: "Instantly", category: "email", setupKind: "token",
+    setup: "Set INSTANTLY_API_KEY for one workspace and enable channels.instantly.",
+  },
+  {
+    id: "telegram", displayName: "Telegram (experimental)", category: "chat", setupKind: "token",
+    setup: "Set TELEGRAM_BOT_TOKEN for the Bot API or configure an HTTP bridge. Live use is unverified.",
+  },
+  {
+    id: "gchat", displayName: "Google Chat", category: "chat", setupKind: "token",
+    setup: "Set GCHAT_ACCESS_TOKEN and channels.gchat.selfUser to your Google Chat user resource name.",
+  },
+  {
+    id: "chatwoot", displayName: "Chatwoot", category: "work", setupKind: "token",
+    setup: "Set CHATWOOT_TOKEN and configure baseUrl and accountId under channels.chatwoot.",
+  },
+];
+
 /** Generic connection modes. Any other channel id can use one through its `mode`. */
 const CONNECTORS: readonly CatalogDefinition[] = [
   {
@@ -139,6 +162,7 @@ export function buildChannelCatalog(
   return {
     channels: [
       ...BUILT_IN_CHANNELS.map((def) => toEntry(def, config.channels[def.id] ? [def.id] : [])),
+      ...EXTRA_CHANNELS.map((def) => toEntry(def, [def.id])),
       ...CONNECTORS.map((def) =>
         toEntry(
           def,

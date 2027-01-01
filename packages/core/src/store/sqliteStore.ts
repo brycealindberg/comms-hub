@@ -105,6 +105,13 @@ export interface ContractorGrantRecord extends ContractorGrant {
   readonly createdAt: number;
 }
 
+export interface TranscriptionJob {
+  attachmentId: string;
+  messageId: string;
+  attempts: number;
+  availableAt: number;
+}
+
 export interface StoredAttachmentRecord {
   readonly id: string;
   readonly messageId: string | null;
@@ -387,6 +394,14 @@ CREATE TABLE IF NOT EXISTS attachments (
 );
 
 CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments(message_id);
+
+CREATE TABLE IF NOT EXISTS transcription_jobs (
+  attachment_id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,
+  message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  available_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_transcription_jobs_due ON transcription_jobs(available_at);
 
 CREATE TABLE IF NOT EXISTS outbox (
   draft_id TEXT PRIMARY KEY,
@@ -4198,6 +4213,30 @@ export class SqliteStore {
       transcriptStatus: String(row.transcript_status ?? "none") as TranscriptStatus,
       createdAt: Number(row.created_at),
     };
+  }
+
+  enqueueTranscription(messageId: string, attachmentId: string): void {
+    this.db.prepare(`INSERT INTO transcription_jobs(attachment_id, message_id, available_at) VALUES (?, ?, ?)
+      ON CONFLICT(attachment_id) DO NOTHING`).run(attachmentId, messageId, Date.now());
+  }
+
+  transcriptionJobs(limit: number): TranscriptionJob[] {
+    return this.db.prepare(`SELECT attachment_id AS attachmentId, message_id AS messageId,
+      attempts, available_at AS availableAt FROM transcription_jobs ORDER BY available_at, rowid LIMIT ?`)
+      .all(limit).map(row => ({
+        attachmentId: String(row.attachmentId), messageId: String(row.messageId),
+        attempts: Number(row.attempts), availableAt: Number(row.availableAt),
+      }));
+  }
+
+  retryTranscription(job: TranscriptionJob, availableAt: number): void {
+    this.db.prepare(`UPDATE transcription_jobs SET attempts = attempts + 1, available_at = ?
+      WHERE attachment_id = ? AND message_id = ?`).run(availableAt, job.attachmentId, job.messageId);
+  }
+
+  removeTranscription(job: TranscriptionJob): void {
+    this.db.prepare("DELETE FROM transcription_jobs WHERE attachment_id = ? AND message_id = ?")
+      .run(job.attachmentId, job.messageId);
   }
 
   setMessageTranscript(messageId: string, id: string, text: string | null): CommsMessage | null {

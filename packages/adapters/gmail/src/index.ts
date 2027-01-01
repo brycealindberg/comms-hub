@@ -1824,6 +1824,9 @@ export class GmailAdapter implements ChannelAdapter {
         return { ...base, ok: true, externalDraftId, applied: { to } };
       }
 
+      case "resolve":
+      case "set_status":
+        throw new Error("Gmail does not support conversation status changes");
       default: {
         const unknownAction: never = req.action;
         throw new Error(`Unsupported Gmail thread action: ${String(unknownAction)}`);

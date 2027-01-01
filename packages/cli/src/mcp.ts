@@ -171,7 +171,7 @@ const BASE_TOOLS: readonly McpToolDefinition[] = [
         voicePreset: { type: "string" },
         expressive: { type: "boolean" },
         profileId: { type: "string" },
-        replyMode: { type: "string", enum: ["reply", "reply_all", "forward_draft"] },
+        replyMode: { type: "string", enum: ["reply", "reply_all", "forward_draft", "private_note"] },
         excludeRecipients: { type: "array", items: { type: "string" } },
         voiceClone: { type: "boolean", description: "Request voice-clone audio preview/send when supported." },
         source: { type: "string", description: "Origin tag recorded on the prepared draft." },
@@ -258,7 +258,7 @@ const EXTENSION_TOOLS: readonly McpToolDefinition[] = [
     inputSchema: {
       type: "object", required: ["threadId", "action"], additionalProperties: false,
       properties: {
-        threadId: { type: "string" }, action: { type: "string", enum: THREAD_ACTIONS },
+        threadId: { type: "string" }, action: { type: "string", enum: THREAD_ACTIONS }, status: { type: "string" },
         label: { type: "string" }, text: { type: "string" }, subject: { type: "string" },
         to: { type: "array", items: { type: "string" } }, replyToId: { type: "string" },
       },
@@ -942,7 +942,7 @@ class HubToolSet implements McpToolSet {
           const action = THREAD_ACTIONS.find(a => a === args.action);
           if (!action) throw new ToolArgError("Unknown thread action");
           return toolOk(await this.client.performThreadAction(asNonEmptyString(args.threadId, "threadId"), {
-            action, label: asOptionalString(args.label, "label"), subject: asOptionalString(args.subject, "subject"),
+            action, status: asOptionalString(args.status, "status"), label: asOptionalString(args.label, "label"), subject: asOptionalString(args.subject, "subject"),
             text: asOptionalString(args.text, "text"), replyToId: asOptionalString(args.replyToId, "replyToId"),
             to: asOptionalStringArray(args.to, "to")?.slice(),
           }, signal));

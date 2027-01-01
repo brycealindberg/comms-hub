@@ -39,7 +39,26 @@ Every channel in `comms.config.json` is off until `enabled` is `true`, and sendi
 | Slack | A Slack bridge at `bridgeBaseUrl` |
 | iMessage | The Mac Edge worker (`packages/edge-mac`). With SIP on, sending text and files works, and tapbacks, replies and files others send are shown. A file opens only if Messages has downloaded it to the Mac. Adding tapbacks and editing require macOS SIP off |
 | Upwork | Upwork bridge, or `mode: "edge"` on another host. Text only: Upwork takes files only on its own website |
+| Calls | Use a local `jsonlPath`, an HTTP `feedUrl` with optional `bearerTokenEnv`, or `mode: "webhook"` for authenticated POSTs to `/api/webhooks/calls`. Read-only. |
+| Instantly | Set `INSTANTLY_API_KEY` for one workspace. Supply the received lead message as `replyToId` when preparing a reply. |
+| Telegram | Experimental, live use unverified. Set `TELEGRAM_BOT_TOKEN` for Bot API polling or webhooks. Use `mode: "http-bridge"` and `baseUrl` for the [bridge protocol](plugins-and-bridges.md). |
+| Google Chat | Set `GCHAT_ACCESS_TOKEN` to a user token with space, message and read-state permissions. Set `selfUser` to your Google Chat user resource name. Refresh the token outside Hub. |
+| Chatwoot | Set `baseUrl`, numeric string `accountId` and `CHATWOOT_TOKEN`. Use `replyMode: "private_note"` for staff notes through prepare and send. Thread actions include `resolve` and `set_status` with `status` of `open`, `pending`, `snoozed` or `resolved`. |
 | Anything else | `matrix`, `http-bridge`, `webhook`, `edge` or `plugin` mode: see [plugins-and-bridges.md](plugins-and-bridges.md) |
+
+### Transcript feeds and voice notes
+
+Calls accepts one record per line, a JSON array, or an HTTP response containing `items` and an optional `nextCursor`. Hub sends the next request with `?cursor=…`. Append new records to local files. Reuse the same source and ID when a transcript becomes available. Feed timestamps may be Unix seconds, milliseconds or ISO dates.
+
+```jsonl
+{"source":"notes","ident":"n1","ts":1700000000,"duration":30,"texts":["Call transcript"]}
+{"source":"litepipe","id":"m1","ts":1700000000,"segments":[{"speaker_name":"Ana","transcript":"Hello"}]}
+{"source":"quo","id":"q1","createdAt":"2025-01-01T10:00:00Z","participants":[{"phoneNumber":"+15550101010"}],"transcripts":[{"status":"completed","dialogue":[{"identifier":"Ana","start":4,"content":"Hello"}]}]}
+```
+
+With a speech-to-text provider configured, incoming audio appears immediately with a pending transcript. SQLite stores jobs alongside messages. The defaults run two jobs at once and retry failed requests after one and two seconds. Adjust `media.transcriptionConcurrency` and `media.transcriptionBackoffMs` to match your provider. Completion updates search and emits `message.updated`. Shutdown drains ready jobs and leaves delayed retries for startup.
+
+Telegram bots receive updates from the time they connect. Search and history in Hub cover stored messages. The Bot API has no general history endpoint, so the adapter itself retains only the latest 2,000 messages in memory. Marking read updates Hub locally for ordinary bot chats. Business messages also use Telegram’s read endpoint. Google Chat read state applies to the whole space.
 
 ## Google permissions
 
