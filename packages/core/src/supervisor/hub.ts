@@ -1525,7 +1525,7 @@ export class CommsHub {
     }
     const requestedSince = req.sinceMessageId?.trim() || undefined;
     const existingSince = option.threadId
-      ? (requestedSince ?? this.store.getLatestMessageByArrival(threadId)?.id)
+      ? (requestedSince ?? this.store.getLatestMessage(threadId)?.id)
       : undefined;
     const prepared = await this.prepareMessage({
       threadId, text: req.text, attachmentIds: req.attachmentIds, profileId: req.profileId, source: req.source,

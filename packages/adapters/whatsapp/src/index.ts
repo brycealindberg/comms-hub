@@ -387,6 +387,7 @@ function parseErrorText(payload: unknown, fallback: string): string {
 
 export class WhatsAppAdapter implements ChannelAdapter {
   readonly manifest: AdapterManifest;
+  syncCursor?: string;
   private readonly shimBaseUrl: string;
   private readonly apiKey: string;
   private readonly accountId: string;
@@ -640,7 +641,7 @@ export class WhatsAppAdapter implements ChannelAdapter {
         ? JSON.stringify([currCount, currLastMsg])
         : null;
       const prevSig = checkpoints.signature(fetchTarget);
-      const metaChanged = currSig !== null && prevSig !== undefined && prevSig !== currSig;
+      const metaChanged = currSig !== null && prevSig !== currSig;
       const withinSameSecondWindow = Math.abs(this.now() - chatLastMs) <= 10_000;
       if (chatLastMs > 0 && (chatLastMs < sinceMs || (chatLastMs === sinceMs && !withinSameSecondWindow && !metaChanged))) {
         return;
@@ -708,7 +709,9 @@ export class WhatsAppAdapter implements ChannelAdapter {
       }
     }
 
-    if (pending) yield { ...pending, cursor: checkpoints.serialize() };
+    const serializedCursor = checkpoints.serialize();
+    this.syncCursor = serializedCursor;
+    if (pending) yield { ...pending, cursor: serializedCursor };
     this.failedRooms = failedRooms;
     this.lastSyncAt = Date.now();
     this.lastError = null;

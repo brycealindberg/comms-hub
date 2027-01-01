@@ -683,3 +683,172 @@ test("Telegram business connections with identical chat and message IDs do not o
   assert.deepEqual(previews, ["Message on conn A", "Message on conn B"]);
 });
 
+test("prepareNewChat on unchanged thread with two equal-timestamp messages does not trigger false raceOk", async (t) => {
+  const fixedTs = BASE_TIME;
+  const hub = createMemoryHub({
+    config: { channels: { gmail: { enabled: true, allowSends: true } } },
+    nowFn: () => fixedTs,
+  });
+  t.after(() => hub.stop());
+
+  const fakeGmail: ChannelAdapter = {
+    manifest: {
+      id: "gmail",
+      displayName: "Gmail",
+      hostAffinity: "cloud",
+      version: "1.0.0",
+      capabilities: {
+        reply: true,
+        react: false,
+        edit: false,
+        delete: false,
+        markRead: true,
+        attachments: true,
+        voiceNotes: false,
+        subject: true,
+        threads: true,
+        realtime: false,
+        groupSend: false,
+        replyAll: true,
+        startChats: true,
+      },
+    },
+    async health() {
+      return {
+        channel: "gmail",
+        hostAffinity: "cloud",
+        status: "connected",
+        allowSends: true,
+        allowGroupSends: false,
+        lastSyncAt: fixedTs,
+        lastError: null,
+        queueDepth: 0,
+        capabilities: this.manifest.capabilities,
+        details: { accountId: "work@example.test" },
+      };
+    },
+    async *syncSince() {},
+    async fetchThreadHistory(externalThreadId) {
+      return {
+        schema: MSGSCHEMA_VERSION,
+        channel: "gmail",
+        thread: { externalId: externalThreadId, title: "", isGroup: false, participantHandles: [] },
+        count: 0,
+        complete: true,
+        messages: [],
+        truncated: false,
+        more: null,
+      };
+    },
+    async send() {
+      return { outcome: "sent", externalMessageId: "sent-ok", ts: fixedTs };
+    },
+  };
+  hub.registerAdapter(fakeGmail);
+
+  for (const extId of ["eq-1", "eq-2", "eq-3", "eq-4", "eq-5"]) {
+    hub.ingestInboundEvent({
+      kind: "message.upserted",
+      channel: "gmail",
+      accountId: "work@example.test",
+      thread: {
+        externalId: "gmail-equal-unchanged",
+        accountId: "work@example.test",
+        title: "Devon Brooks",
+        isGroup: false,
+        participantHandles: ["devon@example.test"],
+        unreadCount: 1,
+      },
+      message: {
+        channel: "gmail",
+        externalId: extId,
+        sender: "Devon Brooks",
+        senderId: "devon@example.test",
+        isFromMe: false,
+        ts: fixedTs,
+        text: `Equal timestamp message ${extId}`,
+        attachments: [],
+        reactions: [],
+        edits: [],
+        deleted: false,
+        truncated: false,
+      },
+    });
+  }
+
+  const prepared = await hub.prepareNewChat({
+    channel: "gmail",
+    accountId: "work@example.test",
+    address: "devon@example.test",
+    text: "Got all of those, thanks.",
+    sinceMessageId: "",
+  });
+  assert.ok(!prepared.verdict.requiredConfirmations.includes("raceOk"));
+  const sent = await hub.sendMessage({
+    draftId: prepared.draftId,
+    textHash: prepared.textHash,
+    clientRequestId: "55555555-5555-4555-8555-555555555555",
+  });
+  assert.equal(sent.outbox.state, "sent");
+});
+
+test("WhatsApp shim upgrades legacy cursor without sig on empty poll and catches later same-ts message after restart", async () => {
+  const jid = "15550108888@s.whatsapp.net";
+  const sameTsSec = Math.floor(BASE_TIME / 1000);
+  const sameTsMs = sameTsSec * 1000;
+  let nowMs = sameTsMs + 2_000;
+  const messages: Array<{ timestamp: number; text: string; messageId: string }> = [
+    { timestamp: sameTsSec, text: "first", messageId: "m-1" },
+  ];
+
+  const fetchImpl: typeof fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/health") return Response.json({ ok: true });
+    if (url.pathname === "/contacts") return Response.json([]);
+    if (url.pathname === "/chats") {
+      return Response.json([
+        {
+          jid,
+          lastTimestamp: sameTsSec,
+          messageCount: messages.length,
+          lastMessage: messages.at(-1)?.text ?? null,
+        },
+      ]);
+    }
+    if (url.pathname.startsWith("/chats/") && url.pathname.endsWith("/messages")) {
+      return Response.json(messages);
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  let cursor: string | null = JSON.stringify({
+    baseline: sameTsMs - 5_000,
+    rooms: { [jid]: sameTsMs },
+    seen: { [jid]: ["m-1"] },
+  });
+
+  async function runFreshAdapter() {
+    const adapter: ChannelAdapter = new WhatsAppAdapter({
+      shimBaseUrl: ORIGIN,
+      apiKey: "test",
+      fetchImpl,
+      now: () => nowMs,
+    });
+    const received: string[] = [];
+    for await (const event of adapter.syncSince(cursor)) {
+      if (event.kind === "message.upserted") received.push(event.message.text);
+      if (event.cursor) cursor = event.cursor;
+    }
+    cursor = adapter.syncCursor ?? cursor;
+    return received;
+  }
+
+  assert.deepEqual(await runFreshAdapter(), []);
+  assert.ok(cursor && JSON.parse(cursor).sig?.[jid]);
+
+  nowMs += 20_000;
+  messages.push({ timestamp: sameTsSec, text: "second", messageId: "m-2" });
+  assert.deepEqual(await runFreshAdapter(), ["second"]);
+});
+
+
