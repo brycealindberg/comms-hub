@@ -31,6 +31,33 @@
       "audience": ""
     }
   },
+  "calls": {
+    "enabled": false,
+    "dbPath": "./data/calls.sqlite",
+    "audioDir": "./data/calls",
+    "livekitUrl": "ws://livekit:7880",
+    "livekitPublicUrl": "wss://calls.example.com",
+    "livekitApiKeyEnv": "LIVEKIT_API_KEY",
+    "livekitApiSecretEnv": "LIVEKIT_API_SECRET",
+    "recorderUrl": "http://call-recorder:8091",
+    "recorderApiKeyEnv": "RECORDER_API_KEY",
+    "recorderCallbackBaseUrl": "http://hub:4740",
+    "whisperUrl": "http://whisper:8000/v1/transcribe",
+    "matrixHomeserverUrl": "",
+    "matrixAllowedHomeservers": [],
+    "matrixAccessTokenEnv": "MATRIX_SERVICE_TOKEN",
+    "apnsKeyPath": "",
+    "apnsKeyId": "",
+    "apnsTeamId": "",
+    "apnsBundleId": "",
+    "apnsSandbox": true,
+    "webhookUrl": "",
+    "webhookSecretEnv": "COMMS_CALLS_WEBHOOK_SECRET",
+    "autoRecordDefault": false,
+    "consentPolicy": "announcement",
+    "retentionDays": 0,
+    "maxRecordingUploadBytes": 268435456
+  },
   "contractorAccess": {
     "enabled": false,
     "host": "127.0.0.1",

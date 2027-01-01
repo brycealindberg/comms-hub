@@ -1,0 +1,164 @@
+import { randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import { CallError, type Call, type CallDevice, type CallState, type CallTrack,
+  type NotifierKind, type Transcript } from "./contracts.ts";
+
+const transitions: Record<CallState, CallState[]> = {
+  ringing: ["active", "missed", "declined", "failed"],
+  active: ["recording", "completed", "failed"],
+  recording: ["transcribing", "failed"],
+  transcribing: ["completed", "failed"],
+  completed: [], missed: [], declined: [], failed: [],
+};
+
+const migration = `
+  CREATE TABLE IF NOT EXISTS calls (
+    id TEXT PRIMARY KEY, sourceId TEXT NOT NULL, externalId TEXT NOT NULL,
+    direction TEXT NOT NULL, contact TEXT NOT NULL, state TEXT NOT NULL,
+    createdAt INTEGER NOT NULL, endedAt INTEGER, transcript TEXT
+  ) STRICT;
+  CREATE UNIQUE INDEX IF NOT EXISTS calls_open ON calls(sourceId, externalId) WHERE endedAt IS NULL;
+  CREATE INDEX IF NOT EXISTS calls_recent ON calls(createdAt DESC);
+  CREATE TABLE IF NOT EXISTS call_tracks (
+    callId TEXT NOT NULL REFERENCES calls(id), name TEXT NOT NULL,
+    speaker TEXT, size INTEGER NOT NULL, PRIMARY KEY(callId, name)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS call_devices (
+    id TEXT PRIMARY KEY, kind TEXT NOT NULL, token TEXT NOT NULL,
+    active INTEGER NOT NULL, UNIQUE(kind, token)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS call_events (
+    source TEXT NOT NULL, eventId TEXT NOT NULL, callId TEXT NOT NULL REFERENCES calls(id),
+    PRIMARY KEY(source, eventId)
+  ) STRICT;
+`;
+
+function decode(row: Record<string, unknown>): Call {
+  return { ...row, transcript: row.transcript ? JSON.parse(String(row.transcript)) : null } as Call;
+}
+
+export class CallsStore {
+  readonly db: DatabaseSync;
+
+  constructor(db: DatabaseSync | string = ":memory:") {
+    this.db = typeof db === "string" ? new DatabaseSync(db) : db;
+    this.transaction(() => {
+      this.db.exec("CREATE TABLE IF NOT EXISTS calls_migrations (version INTEGER PRIMARY KEY)");
+      if (!this.db.prepare("SELECT 1 FROM calls_migrations WHERE version=1").get()) {
+        this.db.exec(migration);
+        this.db.exec("INSERT INTO calls_migrations VALUES (1)");
+      }
+    });
+  }
+
+  transaction<T>(work: () => T): T {
+    this.db.exec("SAVEPOINT calls_write");
+    try {
+      const result = work();
+      this.db.exec("RELEASE calls_write");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK TO calls_write; RELEASE calls_write");
+      throw error;
+    }
+  }
+
+  createCall(input: Pick<Call, "sourceId" | "externalId" | "contact" | "direction">, id = String(randomUUID())) {
+    this.db.prepare(`INSERT INTO calls (id,sourceId,externalId,contact,direction,state,createdAt)
+      VALUES (?,?,?,?,?,'ringing',?)`)
+      .run(id, input.sourceId, input.externalId, input.contact, input.direction, Date.now());
+    return this.requireCall(id);
+  }
+
+  listCalls(limit = 100, offset = 0): Call[] {
+    return this.db.prepare("SELECT * FROM calls ORDER BY createdAt DESC, rowid DESC LIMIT ? OFFSET ?")
+      .all(limit, offset).map(decode);
+  }
+
+  getCall(id: string): Call | undefined {
+    const row = this.db.prepare("SELECT * FROM calls WHERE id=?").get(id);
+    return row && decode(row);
+  }
+
+  requireCall(id: string) {
+    const call = this.getCall(id);
+    if (!call) throw new CallError(404, "Call not found");
+    return call;
+  }
+
+  getCallWithTracks(id: string) {
+    const call = this.getCall(id);
+    if (!call) return;
+    const tracks = this.db.prepare("SELECT name,speaker,size FROM call_tracks WHERE callId=?").all(id);
+    return { ...call, tracks: tracks.map(row => ({ ...row }) as unknown as CallTrack) };
+  }
+
+  findOpen(source: string, externalId: string) {
+    const row = this.db.prepare("SELECT * FROM calls WHERE sourceId=? AND externalId=? AND endedAt IS NULL")
+      .get(source, externalId);
+    return row && decode(row);
+  }
+
+  eventCall(source: string, eventId: string) {
+    const row = this.db.prepare("SELECT callId FROM call_events WHERE source=? AND eventId=?")
+      .get(source, eventId);
+    return row && this.requireCall(String(row.callId));
+  }
+
+  recordEvent(source: string, eventId: string, callId: string): boolean {
+    return this.db.prepare("INSERT INTO call_events VALUES (?,?,?) ON CONFLICT DO NOTHING")
+      .run(source, eventId, callId).changes === 1;
+  }
+
+  transition(id: string, next: CallState, transcript?: Transcript): Call {
+    const { state, endedAt } = this.requireCall(id);
+    if (!transitions[state].includes(next)) throw new CallError(409, "Invalid call transition");
+    const ended = transitions[next].length === 0 || next === "transcribing";
+    const update = this.db.prepare(`UPDATE calls SET state=?, endedAt=?, transcript=?
+      WHERE id=? AND state=?`).run(next, endedAt ?? (ended ? Date.now() : null),
+        transcript ? JSON.stringify(transcript) : null, id, state);
+    if (!update.changes) throw new CallError(409, "Call changed");
+    return this.requireCall(id);
+  }
+
+  finishRecording(id: string) {
+    this.db.prepare("UPDATE calls SET endedAt=? WHERE id=? AND state='recording' AND endedAt IS NULL")
+      .run(Date.now(), id);
+    return this.requireCall(id);
+  }
+
+  saveTracks(id: string, tracks: CallTrack[]) {
+    this.transaction(() => {
+      const put = this.db.prepare("INSERT INTO call_tracks VALUES (?,?,?,?)");
+      for (const track of tracks) put.run(id, track.name, track.speaker, track.size);
+    });
+  }
+
+  expiredRecordings(before: number) {
+    return this.db.prepare(`SELECT DISTINCT calls.id FROM calls JOIN call_tracks ON calls.id=call_tracks.callId
+      WHERE calls.endedAt < ? AND calls.state IN ('completed','failed')`).all(before).map(row => String(row.id));
+  }
+
+  forgetTracks(id: string) {
+    this.db.prepare("DELETE FROM call_tracks WHERE callId=?").run(id);
+  }
+
+  registerDevice(device: CallDevice) {
+    this.transaction(() => {
+      this.db.prepare("DELETE FROM call_devices WHERE kind=? AND token=?").run(device.kind, device.token);
+      this.db.prepare(`INSERT INTO call_devices VALUES (?,?,?,1)
+        ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, token=excluded.token, active=1`)
+        .run(device.id, device.kind, device.token);
+    });
+  }
+
+  listDevices(kind: NotifierKind): CallDevice[] {
+    return this.db.prepare("SELECT id,kind,token FROM call_devices WHERE kind=? AND active=1")
+      .all(kind).map(row => ({ ...row }) as unknown as CallDevice);
+  }
+
+  deactivateDevice(id: string, token?: string) {
+    this.db.prepare("UPDATE call_devices SET active=0 WHERE id=? AND (? IS NULL OR token=?)")
+      .run(id, token ?? null, token ?? null);
+  }
+}

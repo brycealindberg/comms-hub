@@ -1,0 +1,14 @@
+**
+!package*.json
+!packages/
+!packages/**
+!src/
+!src/**
+!ops/
+!ops/**
+**/node_modules
+**/dist
+**/.env*
+**/*.sqlite*
+**/comms.config.json
+!deploy/calls/server.ts

@@ -1,0 +1,140 @@
+import { mkdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { CallsAdapter } from "@comms-hub/adapter-calls";
+import {
+  ApnsVoipNotifier, CallsService, CallsStore, LiveKitMediaEngine, MatrixRtcCallSource,
+  MatrixRtcJwtFocus, PerTrackWhisperTranscriber, WebhookCallNotifier, parseNativeRecording,
+  type CallNotifier, type CallRecorder, type CompletedCall,
+} from "@comms-hub/calls";
+import type { CommsHub } from "../supervisor/hub.ts";
+import type { CallsConfig } from "../config.ts";
+
+function required(value: string | undefined, field: string) {
+  if (!value?.trim()) throw new Error("Missing calls." + field);
+  return value.trim();
+}
+
+function recorderClient(config: CallsConfig, media: LiveKitMediaEngine, send: typeof fetch): CallRecorder | undefined {
+  if (!config.recorderUrl) {
+    if (config.autoRecordDefault) throw new Error("Missing calls.recorderUrl");
+    return;
+  }
+  const base = config.recorderUrl.replace(/\/+$/, "");
+  const key = required(config.recorderApiKey, "recorderApiKey");
+  const callback = required(config.recorderCallbackBaseUrl, "recorderCallbackBaseUrl").replace(/\/+$/, "");
+  async function post(path: string, data: object) {
+    const response = await send(base + "/recordings/" + path, {
+      method: "POST", redirect: "error", signal: AbortSignal.timeout(10000),
+      headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
+      body: JSON.stringify(data),
+    });
+    await response.body?.cancel();
+    if (!response.ok) throw new Error("Recorder HTTP " + response.status);
+  }
+  return {
+    async startRecording({ id }, notice) {
+      const token = media.mintParticipantToken({
+        room: id, identity: "recorder-" + id, hidden: true, recorder: true,
+        canSubscribe: true, canPublish: false, canPublishData: false,
+      });
+      await post("start", {
+        callId: id, roomName: id, token, livekitUrl: config.livekitUrl, consentBeep: notice === "beep",
+        callbackUrl: callback + "/api/calls/" + id + "/recording-complete", callbackToken: key,
+      });
+    },
+    stopRecording: call => post(call.id + "/stop", {}),
+    parseRecordingIngest: parseNativeRecording,
+  };
+}
+
+function completionHandler(hub: CommsHub, mediaDir: string) {
+  const account = hub.config.channels.calls?.accountId;
+  const adapter = new CallsAdapter({ accountId: typeof account === "string" ? account : undefined });
+  return async ({ call, recordings }: CompletedCall) => {
+    const mix = recordings.find(track => track.name === "call.ogg");
+    if (!mix && !call.transcript?.text) return;
+    const [event] = await adapter.handleWebhook({
+      channel: "calls", headers: {},
+      body: {
+        id: call.id, source: "livekit", participants: [call.contact], ts: call.createdAt,
+        direction: call.direction, durationSeconds: ((call.endedAt ?? call.createdAt) - call.createdAt) / 1000,
+        text: call.transcript?.text || "Recorded call with " + call.contact, status: call.state,
+      },
+    });
+    if (!event) throw new Error("Missing call message");
+    if (!mix) return void hub.ingestInboundEvent(event);
+    const attachment = await hub.media.registerCallMix(
+      join(mediaDir, call.id, mix.name), mix.audio, event.message.externalId, call.transcript?.text || null,
+    );
+    hub.ingestInboundEvent({ ...event, message: { ...event.message, attachments: [attachment] } });
+  };
+}
+
+export function createCallsIntegration(hub: CommsHub, send: typeof fetch = fetch) {
+  const config = hub.config.calls;
+  if (!config?.enabled) return;
+  const { dbPath: hubDb } = hub.config.server;
+  const dbPath = config.dbPath ?? (hubDb === ":memory:" ? hubDb : join(dirname(hubDb), "calls.sqlite"));
+  const mediaDir = config.audioDir ?? join(dirname(dbPath), "calls-audio");
+  const url = required(config.livekitUrl, "livekitUrl");
+  const livekitUrl = config.livekitPublicUrl ?? url;
+  const media = new LiveKitMediaEngine({
+    url, apiKey: required(config.livekitApiKey, "livekitApiKey"),
+    apiSecret: required(config.livekitApiSecret, "livekitApiSecret"), fetch: send,
+  });
+  const recorder = recorderClient(config, media, send);
+  if (recorder && config.recorderApiKey === hub.config.auth.bearerToken) {
+    throw new Error("Use separate hub and recorder credentials");
+  }
+  if (dbPath !== ":memory:") mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
+  const store = new CallsStore(dbPath);
+  try {
+    const notifiers: CallNotifier[] = [];
+    if (config.apnsKeyPath) notifiers.push(new ApnsVoipNotifier({
+      privateKey: readFileSync(config.apnsKeyPath, "utf8"), keyId: required(config.apnsKeyId, "apnsKeyId"),
+      teamId: required(config.apnsTeamId, "apnsTeamId"), bundleId: required(config.apnsBundleId, "apnsBundleId"),
+      sandbox: config.apnsSandbox, devices: store,
+    }));
+    if (config.webhookUrl) notifiers.push(new WebhookCallNotifier({
+      url: config.webhookUrl, secret: required(config.webhookSecret, "webhookSecret"), fetch: send,
+    }));
+    const policy = config.consentPolicy ?? "announcement";
+    const service = new CallsService({
+      store, media, mediaDir, livekitUrl, recorder, notifiers, requireNoticeConfirmation: true,
+      autoRecordDefault: config.autoRecordDefault === true,
+      consent: typeof policy === "string" ? { mode: policy } : policy,
+      maxRecordingBytes: config.maxRecordingUploadBytes ?? 256 * 1024 * 1024,
+      transcriber: config.whisperUrl
+        ? new PerTrackWhisperTranscriber({ endpoint: config.whisperUrl, fetch: send }) : undefined,
+      sources: [new MatrixRtcCallSource(), {
+        id: "webrtc", kind: "webrtc-room", normalize: () => null, async dial(_contact, room) { return room; },
+      }],
+      onCallCompleted: completionHandler(hub, mediaDir),
+      onError: () => console.error("comms-hub: call provider request failed"),
+    });
+    const homeserver = config.matrixHomeserverUrl;
+    const names = config.matrixAllowedHomeservers;
+    const focus = homeserver ? new MatrixRtcJwtFocus({
+      calls: service, media, publicLiveKitUrl: livekitUrl, fetch: send,
+      matrixHomeservers: Object.fromEntries((names?.length ? names : [new URL(homeserver).host])
+        .map(name => [name, homeserver])),
+      serviceToken: required(config.matrixAccessToken, "matrixAccessToken"),
+    }) : undefined;
+    const retention = config.retentionDays ?? 0;
+    let cleanup = Promise.resolve();
+    const expire = () => {
+      cleanup = cleanup.then(() => service.expireAudio(Date.now() - retention * 86400000))
+        .catch(() => console.error("comms-hub: could not expire call audio"));
+    };
+    const timer = retention ? setInterval(expire, 3600000).unref() : undefined;
+    if (timer) expire();
+    return { service, focus, async close() {
+      clearInterval(timer);
+      await cleanup;
+      store.db.close();
+    } };
+  } catch (error) {
+    store.db.close();
+    throw error;
+  }
+}

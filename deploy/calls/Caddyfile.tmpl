@@ -1,0 +1,18 @@
+${CADDY_SITE} {
+    handle /livekit/jwt/* {
+        reverse_proxy comms-hub:4740
+    }
+    handle_path /livekit/sfu/* {
+        reverse_proxy livekit:7880
+    }
+    @matrix path /.well-known/matrix/client /_matrix/client/* /_matrix/federation/v1/openid/userinfo
+    handle @matrix {
+        reverse_proxy continuwuity:8008
+    }
+    handle {
+        basic_auth {
+            operator {$$PHONE_HASH}
+        }
+        reverse_proxy web-phone:4741
+    }
+}

@@ -82,6 +82,17 @@ export class MediaStore {
       : undefined);
   }
 
+  /** Register the durable mix in place, so playback and the inbox share one retention policy. */
+  async registerCallMix(path: string, audio: Blob, externalId: string, transcript: string | null) {
+    const hash = createHash("sha256");
+    for await (const chunk of audio.stream()) hash.update(chunk);
+    return this.store.saveAttachment({
+      id: `att_${randomUUID()}`, name: "call.ogg", mime: "audio/ogg", size: audio.size,
+      storagePath: path, sha256: hash.digest("hex"), externalId, messageId: null,
+      transcript, transcriptStatus: transcript ? "ok" : "off", createdAt: Date.now(),
+    });
+  }
+
   async saveAttachment(input: SaveAttachmentInput): Promise<CommsAttachment> {
     if (input.bytes.byteLength === 0) {
       throw new HubError(400, "empty_attachment", "Attachment payload cannot be empty");

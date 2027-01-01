@@ -72,6 +72,7 @@ export type HealthResponse = HubHealthResponse;
 
 export interface HubHealthResponse {
   readonly features?: {
+    callsEnabled?: boolean;
     ttsEnabled: boolean;
     sttEnabled: boolean;
     rewriterEnabled: boolean;

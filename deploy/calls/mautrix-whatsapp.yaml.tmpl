@@ -1,0 +1,24 @@
+homeserver:
+  address: http://continuwuity:8008
+  domain: "${CALLS_DOMAIN}"
+appservice:
+  address: http://mautrix-whatsapp:29318
+  hostname: 0.0.0.0
+  port: 29318
+database:
+  type: sqlite3-fk-wal
+  uri: file:/data/whatsapp.db?_txlock=immediate
+bridge:
+  permissions:
+    "@operator:${CALLS_DOMAIN}": admin
+encryption:
+  allow: false
+  default: false
+network:
+  voip:
+    enabled: true
+    incoming_policy: ring
+    matrix_surface: matrixrtc_livekit
+    matrixrtc:
+      livekit_service_url: "https://${CALLS_DOMAIN}/livekit/jwt"
+      require_livekit_focus: true

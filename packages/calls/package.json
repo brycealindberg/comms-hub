@@ -1,0 +1,9 @@
+{
+  "name": "@comms-hub/calls",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=22.18" },
+  "exports": "./src/index.ts",
+  "scripts": { "test": "node --test test/*.test.ts" }
+}

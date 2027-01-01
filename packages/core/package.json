@@ -10,6 +10,7 @@
     "@comms-hub/contracts": "*",
     "@comms-hub/adapter-sdk": "*",
     "@comms-hub/cli": "*",
+    "@comms-hub/calls": "*",
     "@comms-hub/style": "*",
     "@comms-hub/voice": "*",
     "@comms-hub/adapter-calls": "*",

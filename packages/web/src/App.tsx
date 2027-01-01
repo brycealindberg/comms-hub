@@ -23,7 +23,13 @@ import { usePeopleAccess } from "@/hooks/use-people-access";
 import { useTheme } from "@/hooks/use-theme";
 import { DemoCommsHubClient, type CommsHubClientLike } from "@/lib/demoClient";
 import { createHubClient } from "@/lib/hubClient";
+import { createHttpCallsApiClient } from "@/features/calls/api";
+import { createLiveKitCallRtcAdapter } from "@/features/calls/livekitAdapter";
 import { cn } from "@/lib/utils";
+
+const CallsPanel = lazy(async () => ({ default: (await import("@/features/calls/CallsPanel")).CallsPanel }));
+const rtc = createLiveKitCallRtcAdapter(() => import("livekit-client"));
+const roomChannels = [{ label: "WebRTC", value: "webrtc" }];
 
 const ChannelHealthPanel = lazy(async () => ({ default: (await import("@/components/comms/ChannelHealthPanel")).ChannelHealthPanel }));
 const ClientsView = lazy(async () => ({ default: (await import("@/components/comms/ClientsView")).ClientsView }));
@@ -39,6 +45,7 @@ const VIEW_TITLES: Record<NavView, string> = {
   people: "People & access",
   all: "All Inbox",
   clients: "Clients",
+  calls: "Calls",
   noise: "Noise & Alerts",
   digest: "Digest",
   channels: "Channels & Bridges",
@@ -54,6 +61,7 @@ function initialNavView(): NavView {
     param === "people" ||
     param === "all" ||
     param === "clients" ||
+    param === "calls" ||
     param === "noise" ||
     param === "digest" ||
     param === "channels"
@@ -78,6 +86,8 @@ function InboxWorkspace({ demoMode, client }: { demoMode: boolean; client: Comms
   const { connectionState, syncNow, refreshAll } = useCommsHub();
   const { health, channels, features, loading: healthLoading, refresh: refreshHealth } = useHubHealth();
   const { profiles } = useProfiles();
+  const callsEnabled = demoMode || features?.callsEnabled === true;
+  const callsClient = useMemo(() => demoMode ? undefined : createHttpCallsApiClient({ baseUrl: "" }), [demoMode]);
   const contractorDrafts = useContractorDrafts();
   const people = usePeopleAccess();
   const { theme, toggle: toggleTheme } = useTheme();
@@ -311,6 +321,7 @@ function InboxWorkspace({ demoMode, client }: { demoMode: boolean; client: Comms
       needsYouCount={totalNeedsYou ?? (activeView === "needs-you" ? visibleThreads.length : undefined)}
       draftCount={contractorDrafts.enabled ? contractorDrafts.drafts.length : null}
       showPeople={people.state.enabled}
+      showCalls={callsEnabled}
       totalUnread={totalUnread}
       noiseCount={noiseCount}
       channels={channels}
@@ -404,6 +415,16 @@ function InboxWorkspace({ demoMode, client }: { demoMode: boolean; client: Comms
         {/* Desktop Sidebar */}
         <div className="hidden min-h-0 lg:block">{sidebarElement}</div>
 
+        {callsEnabled && (
+          <Suspense fallback={activeView === "calls" && <p role="status">Loading calls…</p>}>
+            <CallsPanel
+              background={activeView !== "calls"}
+              client={callsClient}
+              rtc={demoMode ? undefined : rtc}
+              channels={demoMode ? undefined : roomChannels}
+            />
+          </Suspense>
+        )}
         <Suspense fallback={<p role="status" className="p-4 text-sm">Loading {listTitle}…</p>}>
         {isInboxView ? (
           <>
@@ -524,6 +545,8 @@ function InboxWorkspace({ demoMode, client }: { demoMode: boolean; client: Comms
               />
             </div>
           </>
+        ) : activeView === "calls" ? (
+          !callsEnabled && <p role="status" className="p-4">{healthLoading ? "Loading calls…" : "Calls are disabled."}</p>
         ) : activeView === "clients" ? (
           <div className="min-h-0 min-w-0 overflow-y-auto">
             <ClientsView

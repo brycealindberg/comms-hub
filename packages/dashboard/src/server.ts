@@ -79,6 +79,7 @@ const FORWARDED_REQUEST_HEADERS = new Set([
   "if-modified-since",
   "if-none-match",
   "last-event-id",
+  "range",
   "x-attachment-name",
   "x-message-id",
 ]);

@@ -249,6 +249,7 @@ function matrixHttps(url: string, address: string, init: HttpInit): Promise<Resp
 }
 
 export class MatrixAdapter implements ChannelAdapter {
+  onRtcNotification?: (event: MatrixEvent & { room_id: string }) => Promise<void>;
   readonly manifest: AdapterManifest;
   protected readonly options: MatrixOptions;
   protected readonly now: () => number;
@@ -796,6 +797,10 @@ export class MatrixAdapter implements ChannelAdapter {
       if (latest) lastEvents.set(id, latest.event_id);
       for (const event of events) {
         if (event.sender === this.options.bot) this.observe(event);
+        if (this.onRtcNotification && event.type === "org.matrix.msc4075.rtc.notification" &&
+            !this.isSelf(event.sender) && this.now() - event.origin_server_ts < 60000) {
+          await this.onRtcNotification({ ...event, room_id: id });
+        }
       }
       if (fresh && !delta.timeline?.limited && !events.some(e => isMessage(e) && e.sender !== this.options.bot)) {
         missing.push({ id, room, events });

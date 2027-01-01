@@ -1,3 +1,4 @@
+import type { ConsentMode, ConsentPolicy } from "@comms-hub/calls";
 import type { VoiceConfig } from "@comms-hub/voice";
 import type { StyleConfig } from "@comms-hub/style";
 import { isIP } from "node:net";
@@ -218,12 +219,70 @@ export interface ClassificationConfig {
   readonly partnerClientIds?: readonly string[];
 }
 
+export interface CallsConfig {
+  readonly enabled?: boolean;
+  readonly dbPath?: string;
+  readonly audioDir?: string;
+  readonly livekitUrl?: string;
+  readonly livekitPublicUrl?: string;
+  readonly livekitApiKey?: string;
+  readonly livekitApiKeyEnv?: string;
+  readonly livekitApiSecret?: string;
+  readonly livekitApiSecretEnv?: string;
+  readonly recorderUrl?: string;
+  readonly recorderApiKey?: string;
+  readonly recorderApiKeyEnv?: string;
+  readonly recorderCallbackBaseUrl?: string;
+  readonly whisperUrl?: string;
+  readonly matrixHomeserverUrl?: string;
+  readonly matrixAllowedHomeservers?: readonly string[];
+  readonly matrixAccessToken?: string;
+  readonly matrixAccessTokenEnv?: string;
+  readonly apnsKeyPath?: string;
+  readonly apnsKeyId?: string;
+  readonly apnsTeamId?: string;
+  readonly apnsBundleId?: string;
+  readonly apnsSandbox?: boolean;
+  readonly webhookUrl?: string;
+  readonly webhookSecret?: string;
+  readonly webhookSecretEnv?: string;
+  readonly autoRecordDefault?: boolean;
+  readonly consentPolicy?: ConsentMode | ConsentPolicy;
+  readonly retentionDays?: number;
+  readonly maxRecordingUploadBytes?: number;
+}
+
+function resolveCalls(input: CallsConfig | undefined, env: NodeJS.ProcessEnv): CallsConfig | undefined {
+  if (!input || input.enabled !== true) return input && { enabled: false };
+  const secret = (value: string | undefined, name: string) => value?.trim() || env[name]?.trim();
+  const consent = input.consentPolicy ?? "announcement";
+  const policy = typeof consent === "string" ? { mode: consent } : consent;
+  if (![policy.mode, ...Object.values(policy.overrides ?? {})].every(mode =>
+    mode === "off" || mode === "beep" || mode === "announcement")) {
+    throw new Error("Invalid config: calls.consentPolicy");
+  }
+  return {
+    ...input,
+    livekitApiKey: secret(input.livekitApiKey, input.livekitApiKeyEnv ?? "LIVEKIT_API_KEY"),
+    livekitApiSecret: secret(input.livekitApiSecret, input.livekitApiSecretEnv ?? "LIVEKIT_API_SECRET"),
+    recorderApiKey: secret(input.recorderApiKey, input.recorderApiKeyEnv ?? "RECORDER_API_KEY"),
+    matrixAccessToken: secret(input.matrixAccessToken, input.matrixAccessTokenEnv ?? "MATRIX_SERVICE_TOKEN"),
+    webhookSecret: secret(input.webhookSecret, input.webhookSecretEnv ?? "COMMS_CALLS_WEBHOOK_SECRET"),
+    matrixAllowedHomeservers: asStringList(input.matrixAllowedHomeservers, "calls.matrixAllowedHomeservers"),
+    autoRecordDefault: input.autoRecordDefault === true,
+    consentPolicy: policy,
+    retentionDays: asNonNegativeInt(input.retentionDays, 0, "calls.retentionDays"),
+    maxRecordingUploadBytes: asPositiveInt(input.maxRecordingUploadBytes, 256 * 1024 * 1024, "calls.maxRecordingUploadBytes"),
+  };
+}
+
 export interface CommsHubConfig {
   readonly webhooks: WebhooksConfig;
   readonly voice?: VoiceConfig;
   readonly style?: StyleConfig;
   readonly decision?: DecisionConfig;
   readonly classification?: ClassificationConfig;
+  readonly calls?: CallsConfig;
   readonly version: string;
   readonly server: ServerConfig;
   readonly auth: AuthConfig;
@@ -244,6 +303,7 @@ export interface CommsHubConfigInput {
   readonly style?: StyleConfig;
   readonly decision?: DecisionConfig;
   readonly classification?: ClassificationConfig;
+  readonly calls?: CallsConfig;
   readonly version?: string;
   readonly server?: Partial<ServerConfig>;
   readonly auth?: Omit<Partial<AuthConfig>, "cloudflareAccess"> & {
@@ -662,6 +722,7 @@ export function validateConfig(
     version: input.version ?? HUB_VERSION,
     server,
     auth,
+    ...(input.calls && { calls: resolveCalls(input.calls, env) }),
     contractorAccess: contractorAccess(input.contractorAccess, auth, server),
     policy,
     media,

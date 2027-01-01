@@ -1,0 +1,118 @@
+import type { CallRecord, CallRingEvent, CallsApiClient, CallRtcAdapter, CallTrack } from "./types.ts";
+import { demoAudio } from "./demoAudio.ts";
+
+const turns = [
+  { start: 0, end: 3, speaker: "Speaker A", text: "Can you hear the test signal on both channels?" },
+  { start: 3, end: 6, speaker: "Speaker B", text: "Yes. The return channel sounds clear." },
+  { start: 6, end: 10, speaker: "Speaker A", text: "I’ll switch to the backup microphone now." },
+  {
+    start: 10,
+    end: 14,
+    speaker: "Speaker B",
+    text: "That one is a little quieter. Can you raise the level?",
+  },
+  { start: 14, end: 17, speaker: "Speaker A", text: "How does that sound?" },
+  { start: 17, end: 20, speaker: "Speaker B", text: "Both levels match. We’re ready to record." },
+];
+
+export interface DemoCallsApiClient extends CallsApiClient {
+  simulateRing(): CallRecord;
+  rtc: CallRtcAdapter;
+}
+
+export function createDemoCallsApiClient(): DemoCallsApiClient {
+  const listeners = new Set<(event: CallRingEvent) => void>();
+  let sequence = 0;
+  const calls: CallRecord[] = [];
+  function create(
+    sourceId: string,
+    contact: string,
+    direction: CallRecord["direction"],
+    state: CallRecord["state"],
+  ) {
+    const id = "sample-" + ++sequence;
+    const createdAt = Date.UTC(2026, 0, 1, 9, sequence * 12);
+    const call: CallRecord = {
+      id,
+      externalId: id,
+      contact,
+      sourceId,
+      direction,
+      state,
+      createdAt,
+      endedAt: state === "ringing" ? null : createdAt + 20000,
+      transcript: null,
+    };
+    calls.unshift(call);
+    return call;
+  }
+  create("sip", "Studio intercom", "incoming", "declined");
+  create("webrtc", "Review room", "outgoing", "transcribing");
+  create("whatsapp", "Support desk", "incoming", "missed");
+  const sample = create("webrtc", "Sound check", "outgoing", "completed");
+  sample.transcript = { turns, text: turns.map((turn) => turn.text).join("\n") };
+  sample.tracks = [
+    { name: "call.ogg", speaker: null, size: 160044 },
+    { name: "remote.ogg", speaker: "Speaker A", size: 160044 },
+    { name: "local.ogg", speaker: "Speaker B", size: 160044 },
+  ];
+
+  function find(id: string, state?: CallRecord["state"]) {
+    const call = calls.find((item) => item.id === id);
+    if (!call || (state && call.state !== state)) throw new Error("Call unavailable");
+    return call;
+  }
+  function notify(type: CallRingEvent["type"], call: CallRecord) {
+    for (const listener of listeners) listener({ type, call: structuredClone(call) });
+  }
+  function finish(call: CallRecord, state: CallRecord["state"]) {
+    call.state = state;
+    call.endedAt = call.createdAt + 1000;
+    notify("ended", call);
+  }
+
+  return {
+    rtc: {
+      async connect() {
+        return { async setMuted() {}, disconnect() {} };
+      },
+    },
+    async listCalls() {
+      return structuredClone(calls);
+    },
+    async getCall(id) {
+      return structuredClone(find(id));
+    },
+    async getTrack(id, name: CallTrack["name"]) {
+      const track = find(id).tracks?.find((item) => item.name === name);
+      if (!track) throw new Error("Track unavailable");
+      return demoAudio(turns, track.speaker ?? undefined);
+    },
+    simulateRing() {
+      const call = create("whatsapp", "Test line", "incoming", "ringing");
+      notify("ring", call);
+      return structuredClone(call);
+    },
+    async dial({ sourceId, contact }) {
+      return structuredClone(create(sourceId, contact, "outgoing", "ringing"));
+    },
+    async join(id) {
+      find(id, "ringing").state = "recording";
+      const call = structuredClone(find(id));
+      notify("updated", call);
+      return { call, room: id, token: "demo", consent: "beep" };
+    },
+    async decline(id) {
+      finish(find(id, "ringing"), "declined");
+    },
+    async hangup(id) {
+      const call = find(id);
+      if (call.endedAt !== null) throw new Error("Call already ended");
+      finish(call, "completed");
+    },
+    subscribeCallEvents(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+}

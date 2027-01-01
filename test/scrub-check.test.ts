@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { scanLine } from "../scripts/scrub-check.ts";
+import { scanFileLine, scanLine } from "../scripts/scrub-check.ts";
 
 test("scrub detects literal and regex-escaped private names without listing them in source", () => {
   const names = new Set(["private.test", "hub-test-01"].map(name => hash("sha256", name)));
@@ -64,4 +64,14 @@ test("scrub CLI checks tracked files only and reports locations without exposing
   assert.equal(result.status, 1);
   assert.match(result.stderr, /with spaces\.txt:2.*API key/);
   assert.ok(!(result.stdout + result.stderr).includes(secret));
+});
+
+test("only Go module timestamps are exempt, adjacent contact data is still reported", () => {
+  const version = "example.org/test v1.2.3-0." + "20260120" + "134243-0914cc74653e";
+  for (const path of ["go.mod", "packages/test/go.sum"]) {
+    assert.deepEqual(scanFileLine(path, version), []);
+    assert.deepEqual(scanFileLine(path, version + " // " + "83".repeat(7)), ["phone or LID"]);
+    assert.deepEqual(scanFileLine(path, version.replace("20260120", "20269920")), ["phone or LID"]);
+  }
+  assert.deepEqual(scanFileLine("other.txt", version), ["phone or LID"]);
 });

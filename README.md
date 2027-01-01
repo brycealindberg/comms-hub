@@ -65,6 +65,10 @@ An empty inbox is expected before the first sync. To add the dashboard, run `npm
 
 Moving an existing account? Follow the [CommsKit migration guide](docs/migrating-from-comms-kit.md) for command equivalents, offline JSONL import and the single-writer handover.
 
+## Self-Hosted Calls & Automatic Recording
+
+Enable the optional [Web Phone and recording stack](docs/calls.md) for LiveKit rooms, MatrixRTC, per-speaker Opus audio and local Whisper transcripts. Completed recordings appear in inbox search under `calls`. Calls and automatic recording are off by default. Obtain consent from every participant before recording.
+
 ## Work from the terminal
 
 Use `comms-hub --help` for flags or substitute `npm run --silent cli --` for `comms-hub` with the same environment. These commands read the Hub's stored data.

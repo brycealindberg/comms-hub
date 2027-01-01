@@ -1,0 +1,19 @@
+{
+  "server": {
+    "host": "0.0.0.0",
+    "port": 4740,
+    "dbPath": "/data/hub.sqlite",
+    "mediaDir": "/data/media"
+  },
+  "calls": {
+    "enabled": true,
+    "dbPath": "/data/calls.sqlite",
+    "audioDir": "/data/calls"
+  },
+  "voice": {
+    "stt": {
+      "provider": "http-whisper",
+      "whisperUrl": "http://whisper:8000/v1/transcribe"
+    }
+  }
+}
