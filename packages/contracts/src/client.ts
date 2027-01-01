@@ -36,7 +36,9 @@ import type {
   ThreadActionResponse,
   ListThreadsQuery,
   ListThreadsResponse,
+  OrganizeRequest,
   OrganizeResponse,
+  OrganizeSettings,
   SearchQuery,
   SearchResponse,
   ReplayWebhookResponse,
@@ -412,8 +414,12 @@ export class CommsHubClient {
     return this.requestJson("POST", "/contacts", { body: contact, signal });
   }
 
+  getOrganizeSettings(signal?: AbortSignal): Promise<OrganizeSettings> {
+    return this.requestJson("GET", "/organize", { signal });
+  }
+
   organize(
-    req?: { force?: boolean; selfHandles?: readonly string[]; mutedHandles?: readonly string[] },
+    req?: OrganizeRequest,
     signal?: AbortSignal,
   ): Promise<OrganizeResponse> {
     return this.requestJson("POST", "/organize", { body: req ?? {}, signal });

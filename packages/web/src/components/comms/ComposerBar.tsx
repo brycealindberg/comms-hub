@@ -27,6 +27,8 @@ import { clearSentDraft, newerMessages, readDraft, saveDraft, subscribeDrafts, t
 import { tooManyFiles } from "./attachFiles";
 import { EmojiPickerPopover } from "./EmojiPickerPopover";
 import { FileChips } from "./FileChips";
+import { SnippetsPopover } from "./SnippetsPopover";
+import { isSnippetShortcut } from "./snippets";
 import { PolicyGateDialog } from "./PolicyGateDialog";
 
 export interface ComposerBarProps {
@@ -145,6 +147,7 @@ function Editor({
   const [profile, setProfile] = useState("");
   const [instruction, setInstruction] = useState("");
   const [rewrite, setRewrite] = useState<RewriteMessageResponse | null>(null);
+  const [snippetsOpen, setSnippetsOpen] = useState(false);
   const [styleOpen, setStyleOpen] = useState(false);
   const [voice, setVoice] = useState(false);
   const [presetId, setPresetId] = useState("");
@@ -433,6 +436,12 @@ function Editor({
         className="max-h-44 min-h-16 resize-none field-sizing-content"
         onChange={(e) => update(e.target.value)}
         onKeyDown={(e) => {
+          if (e.key === "/" && !e.nativeEvent.isComposing && !e.metaKey && !e.ctrlKey && !e.altKey &&
+              isSnippetShortcut(text, e.currentTarget.selectionStart)) {
+            e.preventDefault();
+            setSnippetsOpen(true);
+            return;
+          }
           if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
             e.preventDefault();
             void review();
@@ -440,6 +449,7 @@ function Editor({
         }}
       />
       <div className="flex min-w-0 flex-wrap items-center gap-1">
+        <SnippetsPopover open={snippetsOpen} onOpenChange={setSnippetsOpen} scope={draftScope} onInsert={insert} disabled={disabled} />
         <EmojiPickerPopover
           onSelect={insert}
           trigger={

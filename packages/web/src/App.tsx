@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import type { CommsMessage } from "@comms-hub/contracts";
 import {
   CommsHubProvider,
@@ -8,30 +8,30 @@ import {
   useThreadMessages,
   useThreads,
 } from "@comms-hub/react";
-import { MenuIcon, MoonIcon, SearchIcon, SunIcon } from "lucide-react";
+import { MenuIcon, MoonIcon, SearchIcon, SquarePenIcon, SunIcon, WifiOffIcon } from "lucide-react";
 
-import {
-  ChannelHealthPanel,
-  ClientsView,
-  CommandSearch,
-  CommsSidebar,
-  ComposerBar,
-  ContractorDraftsView,
-  ConversationView,
-  DigestView,
-  PeopleView,
-  ThreadList,
-  type NavView,
-} from "@/components/comms";
+import { CommandSearch } from "@/components/comms/CommandSearch";
+import { CommsSidebar, type NavView } from "@/components/comms/CommsSidebar";
+import { ComposerBar } from "@/components/comms/ComposerBar";
+import { ConversationView } from "@/components/comms/ConversationView";
+import { ThreadList } from "@/components/comms/ThreadList";
 import { compareThreadsByDecisionPriority } from "@/components/comms/decisionMeta";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { useContractorDrafts } from "@/hooks/use-contractor-drafts";
 import { usePeopleAccess } from "@/hooks/use-people-access";
 import { useTheme } from "@/hooks/use-theme";
-import { DemoCommsHubClient } from "@/lib/demoClient";
+import { DemoCommsHubClient, type CommsHubClientLike } from "@/lib/demoClient";
 import { createHubClient } from "@/lib/hubClient";
 import { cn } from "@/lib/utils";
+
+const ChannelHealthPanel = lazy(async () => ({ default: (await import("@/components/comms/ChannelHealthPanel")).ChannelHealthPanel }));
+const ClientsView = lazy(async () => ({ default: (await import("@/components/comms/ClientsView")).ClientsView }));
+const ContractorDraftsView = lazy(async () => ({ default: (await import("@/components/comms/ContractorDraftsView")).ContractorDraftsView }));
+const DigestView = lazy(async () => ({ default: (await import("@/components/comms/DigestView")).DigestView }));
+const PeopleView = lazy(async () => ({ default: (await import("@/components/comms/PeopleView")).PeopleView }));
+const NewChatDialog = lazy(async () => ({ default: (await import("@/components/comms/NewChatDialog")).NewChatDialog }));
+const OrganizeSettingsPanel = lazy(async () => ({ default: (await import("@/components/comms/OrganizeSettingsPanel")).OrganizeSettingsPanel }));
 
 const VIEW_TITLES: Record<NavView, string> = {
   "needs-you": "Needs You",
@@ -74,8 +74,8 @@ function initialThreadId(): string | null {
   return new URLSearchParams(window.location.search).get("thread");
 }
 
-function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
-  const { client, connectionState, syncNow, refreshAll } = useCommsHub();
+function InboxWorkspace({ demoMode, client }: { demoMode: boolean; client: CommsHubClientLike }) {
+  const { connectionState, syncNow, refreshAll } = useCommsHub();
   const { health, channels, features, loading: healthLoading, refresh: refreshHealth } = useHubHealth();
   const { profiles } = useProfiles();
   const contractorDrafts = useContractorDrafts();
@@ -91,6 +91,18 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
     initialThreadId() ? "thread" : "list",
   );
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [newChatOpen, setNewChatOpen] = useState(false);
+  const [offline, setOffline] = useState(() => typeof navigator !== "undefined" && navigator.onLine === false);
+  useEffect(() => {
+    const update = () => setOffline(navigator.onLine === false);
+    window.addEventListener("offline", update);
+    window.addEventListener("online", update);
+    return () => {
+      window.removeEventListener("offline", update);
+      window.removeEventListener("online", update);
+    };
+  }, []);
+  const disconnected = offline || connectionState === "offline";
   const [searchOpen, setSearchOpen] = useState(false);
   const [replyTo, setReplyTo] = useState<CommsMessage | null>(null);
   const [highlightMessageId, setHighlightMessageId] = useState<string | null>(null);
@@ -167,6 +179,7 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
       setMobilePane(thread ? "thread" : "list");
       setMobileNavOpen(false);
       setSearchOpen(false);
+      setNewChatOpen(false);
     }
     window.addEventListener("popstate", restore);
     return () => window.removeEventListener("popstate", restore);
@@ -304,6 +317,10 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
       connectionState={connectionState}
       theme={theme}
       onToggleTheme={toggleTheme}
+      onNewChat={() => {
+        setMobileNavOpen(false);
+        setNewChatOpen(true);
+      }}
       onOpenSearch={() => {
         setMobileNavOpen(false);
         setSearchOpen(true);
@@ -316,7 +333,13 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
   );
 
   return (
-    <div className="flex h-dvh w-full flex-col overflow-hidden bg-background text-foreground">
+    <div className="safe-area flex h-dvh w-full flex-col overflow-hidden bg-background text-foreground">
+      {(disconnected || connectionState === "reconnecting") && (
+        <div role="status" className="flex shrink-0 items-center justify-center gap-2 bg-status-warning px-3 py-1 text-xs text-status-warning-foreground">
+          <WifiOffIcon className="size-4 shrink-0" aria-hidden />
+          {disconnected ? "Offline. Live updates are paused." : "Reconnecting to the hub. Messages may be out of date."}
+        </div>
+      )}
       {/* Mobile top bar */}
       <header className="flex h-13 shrink-0 items-center justify-between gap-2 border-b border-border bg-sidebar px-3 lg:hidden">
         <div className="flex min-w-0 items-center gap-2">
@@ -333,6 +356,9 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
           <span className="truncate text-sm font-semibold">{listTitle}</span>
         </div>
         <div className="flex shrink-0 items-center gap-1">
+          <Button variant="ghost" size="icon-lg" aria-label="New chat" onClick={() => setNewChatOpen(true)}>
+            <SquarePenIcon />
+          </Button>
           <Button
             type="button"
             variant="ghost"
@@ -362,7 +388,7 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
           <SheetHeader className="sr-only">
             <SheetTitle>Comms Hub Navigation</SheetTitle>
           </SheetHeader>
-          {sidebarElement}
+          <div className="safe-area min-h-0 flex-1">{sidebarElement}</div>
         </SheetContent>
       </Sheet>
 
@@ -378,6 +404,7 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
         {/* Desktop Sidebar */}
         <div className="hidden min-h-0 lg:block">{sidebarElement}</div>
 
+        <Suspense fallback={<p role="status" className="p-4 text-sm">Loading {listTitle}…</p>}>
         {isInboxView ? (
           <>
             {/* Thread List Pane */}
@@ -543,12 +570,30 @@ function InboxWorkspace({ demoMode }: { demoMode: boolean }) {
               onRefresh={refreshHealth}
               onSyncChannel={handleSyncChannel}
               syncingChannel={syncingChannel}
+              rulesPanel={<OrganizeSettingsPanel client={client} onSaved={() => void refreshAll()} demo={demoMode} />}
               hub={hubConnection}
               onGoogleConnected={handleGoogleConnected}
             />
           </div>
         )}
+        </Suspense>
       </main>
+
+      {newChatOpen && (
+        <Suspense fallback={<p role="status">Loading new chat…</p>}>
+          <NewChatDialog
+            client={client}
+            channels={channels}
+            onClose={() => setNewChatOpen(false)}
+            onOpenThread={id => {
+              setNewChatOpen(false);
+              setSelectedChannel(null);
+              navigate("all", null, id);
+              void refreshAll();
+            }}
+          />
+        </Suspense>
+      )}
 
       <CommandSearch
         open={searchOpen}
@@ -569,7 +614,7 @@ export function App() {
   const { client, demo } = useMemo(() => createHubClient(), []);
   return (
     <CommsHubProvider client={client}>
-      <InboxWorkspace demoMode={demo} />
+      <InboxWorkspace demoMode={demo} client={client} />
     </CommsHubProvider>
   );
 }

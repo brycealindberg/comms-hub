@@ -824,6 +824,11 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
       return;
     }
 
+    if (method === "GET" && path === "/api/organize") {
+      sendJson(res, 200, hub.store.getOrganizeSettings());
+      return;
+    }
+
     if (method === "POST" && path === "/api/organize") {
       const body = await readJsonBody<{
         readonly force?: boolean;

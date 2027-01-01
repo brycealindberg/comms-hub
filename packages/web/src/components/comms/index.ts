@@ -38,3 +38,7 @@ export { GoogleAuthDialog, useGoogleAuth } from "./GoogleAuthDialog.tsx";
 export type { GoogleAuthDialogProps, GoogleAuthState, HubConnection } from "./GoogleAuthDialog.tsx";
 export { IntegrationsPanel } from "./IntegrationsPanel.tsx";
 export type { IntegrationsPanelProps, IntegrationSection } from "./IntegrationsPanel.tsx";
+export { NewChatDialog, type NewChatDialogProps } from "./NewChatDialog.tsx";
+export { SnippetsPopover, type SnippetsPopoverProps } from "./SnippetsPopover.tsx";
+export { SetupChecklist, type SetupChecklistProps } from "./SetupChecklist.tsx";
+export { OrganizeSettingsPanel, type OrganizeSettingsPanelProps } from "./OrganizeSettingsPanel.tsx";
