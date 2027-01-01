@@ -122,7 +122,7 @@ test("Tier 0 deterministic classifier covers noise, owner sent last, billing, ur
     policyVersion: "v1",
     now,
   });
-  assert.equal(billing.decision.action, "needs_bryce_today");
+  assert.equal(billing.decision.action, "needs_owner_today");
   assert.equal(billing.decision.priority, 2);
   assert.ok(billing.decision.signals.includes("billing_alert"));
   assert.equal(billing.needsModel, false);
@@ -135,7 +135,7 @@ test("Tier 0 deterministic classifier covers noise, owner sent last, billing, ur
     policyVersion: "v1",
     now,
   });
-  assert.equal(urgentAlert.decision.action, "needs_bryce_now");
+  assert.equal(urgentAlert.decision.action, "needs_owner_now");
   assert.equal(urgentAlert.decision.priority, 0);
   assert.equal(urgentAlert.needsModel, false);
 
@@ -155,8 +155,8 @@ test("Tier 0 deterministic classifier covers noise, owner sent last, billing, ur
     latestMessage: makeMessage({ channel: "whatsapp", text: "Deployed build 42 to staging." }),
     recentMessages: [],
     contacts: [],
-    ownerNames: ["Bryce"],
-    mentionHandles: ["bryce"],
+    ownerNames: ["Owner"],
+    mentionHandles: ["owner"],
     policyVersion: "v1",
     now,
   });
@@ -171,8 +171,8 @@ test("Tier 0 deterministic classifier covers noise, owner sent last, billing, ur
     policyVersion: "v1",
     now,
   });
-  assert.equal(vipDm.decision.action, "needs_bryce_now");
-  assert.equal(vipDm.floorAction, "needs_bryce_now");
+  assert.equal(vipDm.decision.action, "needs_owner_now");
+  assert.equal(vipDm.floorAction, "needs_owner_now");
   assert.equal(vipDm.allowNoiseDowngrade, false);
   assert.equal(vipDm.needsModel, true);
 });
@@ -226,12 +226,12 @@ test("Tier 1 HttpDecisionModelProvider sends OpenRouter and Anthropic payloads a
     signals: ["client_thread", "direct_ask"],
     hoursSinceLastMessage: 1.5,
     allowNoiseDowngrade: false,
-    floorAction: "needs_bryce_today",
+    floorAction: "needs_owner_today",
   };
   const guarded = await provider.classify(protectedInput);
   assert.equal(requests[0]?.url, "https://openrouter.ai/api/v1/chat/completions");
   assert.equal(requests[0]?.headers.get("authorization"), `Bearer ${fakeKey}`);
-  assert.equal(guarded.action, "needs_bryce_today");
+  assert.equal(guarded.action, "needs_owner_today");
   assert.equal(guarded.priority, 1);
 
   const anthropicFetch: typeof fetch = async (input, init) => {
@@ -243,7 +243,7 @@ test("Tier 1 HttpDecisionModelProvider sends OpenRouter and Anthropic payloads a
       JSON.stringify({
         content: [
           {
-            text: "```json\n{\"action\":\"defer_snooze\",\"priority\":3,\"confidence\":0.45,\"owner\":\"bryce\",\"reason\":\"Uncertain urgency\",\"suggestedReplyIntent\":null,\"followUpHours\":24}\n```",
+            text: "```json\n{\"action\":\"defer_snooze\",\"priority\":3,\"confidence\":0.45,\"owner\":\"owner\",\"reason\":\"Uncertain urgency\",\"suggestedReplyIntent\":null,\"followUpHours\":24}\n```",
           },
         ],
       }),
@@ -269,7 +269,7 @@ test("Tier 1 HttpDecisionModelProvider sends OpenRouter and Anthropic payloads a
   });
   assert.equal(requests[1]?.url, "https://api.anthropic.com/v1/messages");
   assert.equal(requests[1]?.headers.get("x-api-key"), fakeKey);
-  assert.equal(lowConfidence.action, "needs_bryce_today");
+  assert.equal(lowConfidence.action, "needs_owner_today");
   assert.equal(lowConfidence.priority, 1);
 
   const eagerProvider = new HttpDecisionModelProvider(
@@ -280,9 +280,10 @@ test("Tier 1 HttpDecisionModelProvider sends OpenRouter and Anthropic payloads a
     })),
   );
   const cappedBilling = await eagerProvider.classify({ ...protectedInput, automatedBilling: true });
-  assert.deepEqual([cappedBilling.action, cappedBilling.priority], ["needs_bryce_today", 2]);
+  assert.deepEqual([cappedBilling.action, cappedBilling.priority], ["needs_owner_today", 2]);
   const personBilling = await eagerProvider.classify(protectedInput);
-  assert.deepEqual([personBilling.action, personBilling.priority], ["needs_bryce_now", 0]);
+  assert.equal(personBilling.owner, "owner");
+  assert.deepEqual([personBilling.action, personBilling.priority], ["needs_owner_now", 0]);
 });
 
 test("DecisionEngine integrates with CommsHub, HTTP feedback/recompute/stats endpoints, implicit reply feedback, and Digest sorting", async () => {
@@ -295,10 +296,10 @@ test("DecisionEngine integrates with CommsHub, HTTP feedback/recompute/stats end
       const latestText = input.recentMessages.at(-1)?.text ?? "";
       if (/urgent|blocked/i.test(latestText)) {
         return {
-          action: "needs_bryce_now",
+          action: "needs_owner_now",
           priority: 0,
           confidence: 0.94,
-          owner: "bryce",
+          owner: "owner",
           reason: "Client is blocked and needs immediate reply",
           suggestedReplyIntent: "Unblock client immediately",
           followUpHours: null,
@@ -320,10 +321,10 @@ test("DecisionEngine integrates with CommsHub, HTTP feedback/recompute/stats end
         };
       }
       return {
-        action: "needs_bryce_today",
+        action: "needs_owner_today",
         priority: 1,
         confidence: 0.88,
-        owner: "bryce",
+        owner: "owner",
         reason: "Direct question expecting reply today",
         suggestedReplyIntent: "Answer question",
         followUpHours: null,
@@ -452,7 +453,7 @@ test("DecisionEngine integrates with CommsHub, HTTP feedback/recompute/stats end
     assert.equal(modelCalls, 3);
 
     const urgentThread = hub.store.getThread(urgentId);
-    assert.equal(urgentThread?.decision?.action, "needs_bryce_now");
+    assert.equal(urgentThread?.decision?.action, "needs_owner_now");
     assert.equal(urgentThread?.decision?.priority, 0);
     assert.equal(urgentThread?.decision?.tier, "fast_model");
 

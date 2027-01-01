@@ -1,3 +1,4 @@
+import type { DraftFreshness } from "./queue.ts";
 import type { AdapterStatus } from "./adapter.ts";
 import type { FormattedMessage } from "./messageFormat/index.ts";
 import type { ChannelId, DecisionAction } from "./msgschema.ts";
@@ -248,7 +249,7 @@ export interface ContractorFileResponse {
 /** `uncertain`: the person sent it, and nobody knows whether it went out. */
 export type ContractorDraftViewState = "waiting" | "approved" | "sent" | "uncertain" | "not_approved" | "withdrawn";
 
-export interface ContractorDraftView {
+export interface ContractorDraftView extends DraftFreshness {
   readonly id: string;
   readonly threadId: string;
   /** The contractor's own words. The chat shows what was sent. */

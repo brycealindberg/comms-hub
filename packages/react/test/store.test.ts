@@ -456,10 +456,10 @@ test("store reconciles mutation responses and forwards uploads and manual sync",
 test("a needsYou list drops a chat once triage hands it to someone else", async () => {
   const decision = (action: ThreadDecision["action"]): ThreadDecision => ({
     threadId: "t", evaluatedMessageId: "m", policyVersion: "v1", tier: "fast_model", action, priority: 1,
-    confidence: 1, owner: "bryce", reason: "", signals: [], latencyMs: 0, createdAt: 1,
+    confidence: 1, owner: "owner", reason: "", signals: [], latencyMs: 0, createdAt: 1,
   });
   const listThreads = async () => ({
-    threads: [{ ...thread, decision: decision("needs_bryce_today") }],
+    threads: [{ ...thread, decision: decision("needs_owner_today") }],
     nextCursor: null, clients: [], totalUnread: 2, totalNeedsReply: 1,
   });
   const store = new CommsHubStore(fake({ listThreads }));
@@ -474,8 +474,8 @@ test("a needsYou list keeps one row per biller as repeats arrive", async () => {
     ...thread, id, lastMessageAt, needsReply,
     alertGroup: { kind: "billing", key: "host.example", name: "Host", count: 1 },
     decision: {
-      threadId: id, evaluatedMessageId: "m", policyVersion: "v1", tier: "deterministic", action: "needs_bryce_today",
-      priority: 2, confidence: 1, owner: "bryce", reason: "", signals: ["billing_alert"], latencyMs: 0, createdAt: 1,
+      threadId: id, evaluatedMessageId: "m", policyVersion: "v1", tier: "deterministic", action: "needs_owner_today",
+      priority: 2, confidence: 1, owner: "owner", reason: "", signals: ["billing_alert"], latencyMs: 0, createdAt: 1,
     },
   });
   const store = new CommsHubStore(fake({

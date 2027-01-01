@@ -7,6 +7,7 @@ import {
   CommsHubClient,
   MSGSCHEMA_VERSION,
   DECISION_ACTIONS,
+  normalizeDecisionAction,
   MAX_MESSAGE_FILE_BYTES,
   THREAD_ACTIONS,
   type ReplyMode,
@@ -1137,7 +1138,7 @@ export async function runCli(
 
       case "feedback": {
         const [threadId, action] = parsed.positionals;
-        const actualAction = DECISION_ACTIONS.find(a => a === action);
+        const actualAction = normalizeDecisionAction(action);
         if (!threadId || !actualAction || parsed.positionals.length !== 2) {
           throw new CliUsageError(`Usage: comms-hub feedback <threadId> <${DECISION_ACTIONS.join("|")}>`);
         }

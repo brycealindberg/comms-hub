@@ -23,9 +23,9 @@ import type {
   ContractorDraftState,
   ContractorGrant,
   ContractorPerson,
-  DecisionAction,
+  DecisionActionInput,
   DecisionFeedbackRecord,
-  DecisionOwner,
+  DecisionOwnerInput,
   DecisionStatsResponse,
   DecisionTier,
   EdgeContactsSyncRequest,
@@ -36,6 +36,8 @@ import type {
   HostAffinity,
   InboundEvent,
   ListContractorThreadOptionsQuery,
+  ListClaimsQuery,
+  ThreadClaim,
   ListThreadsQuery,
   ListThreadsResponse,
   NoiseKind,
@@ -61,7 +63,7 @@ import type {
   WebhookDelivery,
   WebhookEventFilter,
 } from "@comms-hub/contracts";
-import { formatMessage, formatMessagePlainText, formatMessagePreview, stripInvisiblePreheaderNoise, truncatePreview } from "@comms-hub/contracts";
+import { normalizeDecisionAction, normalizeDecisionOwner, formatMessage, formatMessagePlainText, formatMessagePreview, stripInvisiblePreheaderNoise, truncatePreview } from "@comms-hub/contracts";
 import { normalizeEmail, normalizePhoneE164 } from "@comms-hub/adapter-sdk";
 import type { ClassificationConfig, ClientConfig, ContractorPersonConfig } from "../config.ts";
 import { HubError } from "../errors.ts";
@@ -478,6 +480,17 @@ CREATE TABLE IF NOT EXISTS cursors (
   PRIMARY KEY (channel, account_id)
 );
 
+CREATE TABLE IF NOT EXISTS thread_claims (
+  thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+  assignee TEXT NOT NULL,
+  assignee_type TEXT NOT NULL CHECK (assignee_type IN ('agent','human','contractor')),
+  claimed_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  note TEXT,
+  issue_ref TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_thread_claims_expires ON thread_claims(expires_at);
+
 CREATE TABLE IF NOT EXISTS thread_decisions (
   thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
   evaluated_message_id TEXT NOT NULL,
@@ -734,7 +747,7 @@ const NEEDS_YOU_SQL = `t.needs_reply = 1 AND t.muted = 0 AND t.noise_kind IS NUL
     SELECT 1 FROM threads n WHERE n.alert_key = t.alert_key
       AND (n.last_message_at > t.last_message_at OR (n.last_message_at = t.last_message_at AND n.id > t.id)))
 ) AND COALESCE(
-  (SELECT d.action IN ('needs_bryce_now', 'needs_bryce_today')
+  (SELECT d.action IN ('needs_owner_now', 'needs_owner_today')
      OR (d.action = 'defer_snooze' AND COALESCE(t.snoozed_until, 0) > d.updated_at)
    FROM thread_decisions d WHERE d.thread_id = t.id),
   t.last_message_at > ?)`;
@@ -955,6 +968,7 @@ export class SqliteStore {
     this.db.exec("PRAGMA cache_size = -32000;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec(SCHEMA_SQL);
+    this.migrateDecisionValues();
     this.db.exec(CURRENT_MAIL_SQL);
     this.db.exec(UNSENT_MAIL_SQL);
     this.db.exec("INSERT OR IGNORE INTO contractor_emails (email) SELECT email FROM contractor_people");
@@ -1065,8 +1079,8 @@ export class SqliteStore {
     for (const row of rows) this.refreshAlertGroup(String(row.id));
     this.releaseContactAlerts();
     this.db.prepare(
-      `UPDATE thread_decisions SET action = 'needs_bryce_today', priority = 2, reason = ?
-       WHERE thread_id IN (SELECT id FROM threads WHERE alert_key IS NOT NULL) AND action = 'needs_bryce_now'
+      `UPDATE thread_decisions SET action = 'needs_owner_today', priority = 2, reason = ?
+       WHERE thread_id IN (SELECT id FROM threads WHERE alert_key IS NOT NULL) AND action = 'needs_owner_now'
          AND signals_json LIKE '%"billing_alert"%' AND signals_json NOT LIKE '%"user_override"%'`,
     ).run(AUTOMATED_BILLING_REASON);
   }
@@ -1115,8 +1129,8 @@ export class SqliteStore {
              AND (c.vip_hold = 1 OR c.role IS NOT NULL OR c.client_id IS NOT NULL OR c.extra_client_ids_json != '[]')`,
         ).all()) as SqlRow[];
     const restore = this.db.prepare(
-      `UPDATE thread_decisions SET action = 'needs_bryce_now', priority = 0, reason = ?
-       WHERE thread_id = ? AND action = 'needs_bryce_today' AND priority = 2
+      `UPDATE thread_decisions SET action = 'needs_owner_now', priority = 0, reason = ?
+       WHERE thread_id = ? AND action = 'needs_owner_today' AND priority = 2
          AND signals_json LIKE '%"billing_alert"%' AND signals_json NOT LIKE '%"user_override"%'`,
     );
     for (const id of new Set(rows.map((row) => String(row.id)))) {
@@ -1302,6 +1316,18 @@ export class SqliteStore {
          VALUES (?, ?, ?, ?, ?, ?)`,
       )
       .run("unsorted", "Unsorted", "unsorted", null, now, now);
+  }
+
+  private migrateDecisionValues(): void {
+    this.withTransaction(() => {
+      for (const legacy of ["needs_bryce_now", "needs_bryce_today"] as const) {
+        const action = normalizeDecisionAction(legacy);
+        this.db.prepare("UPDATE thread_decisions SET action = ? WHERE action = ?").run(action, legacy);
+        this.db.prepare("UPDATE decision_feedback SET predicted_action = ? WHERE predicted_action = ?").run(action, legacy);
+        this.db.prepare("UPDATE decision_feedback SET actual_action = ? WHERE actual_action = ?").run(action, legacy);
+      }
+      this.db.exec("UPDATE thread_decisions SET owner = 'owner' WHERE owner = 'bryce'");
+    });
   }
 
   inTransaction<T>(fn: () => T): T {
@@ -2069,6 +2095,9 @@ export class SqliteStore {
     for (const table of ["messages", "outbox", "gate_audit", "decision_feedback", "thread_aliases", "contractor_drafts", "contractor_files"]) {
       this.db.prepare(`UPDATE ${table} SET thread_id = ? WHERE thread_id = ?`).run(to, from);
     }
+    this.db.prepare(`
+      UPDATE OR IGNORE thread_claims SET thread_id = ? WHERE thread_id = ?
+    `).run(to, from);
     this.db.prepare("DELETE FROM threads WHERE id = ?").run(from);
     this.db.prepare("INSERT INTO thread_aliases (id, thread_id) VALUES (?, ?)").run(from, to);
   }
@@ -3303,6 +3332,12 @@ export class SqliteStore {
     if (query.clientId) {
       conditions.push("t.client_id = ?");
       params.push(query.clientId);
+    }
+    if (query.decisionAction !== undefined) {
+      const action = normalizeDecisionAction(query.decisionAction);
+      if (!action) throw new HubError(400, "invalid_request", "Invalid decisionAction");
+      conditions.push("t.id IN (SELECT thread_id FROM thread_decisions WHERE action = ?)");
+      params.push(action);
     }
     if (query.needsReply) {
       conditions.push("t.needs_reply = 1 AND t.muted = 0 AND t.noise_kind IS NULL");
@@ -4868,10 +4903,10 @@ export class SqliteStore {
       evaluatedMessageId: String(row.evaluated_message_id),
       policyVersion: String(row.policy_version),
       tier: String(row.tier) as DecisionTier,
-      action: String(row.action) as DecisionAction,
+      action: normalizeDecisionAction(row.action) ?? String(row.action) as ThreadDecision["action"],
       priority,
       confidence: Number(row.confidence),
-      owner: String(row.owner) as DecisionOwner,
+      owner: normalizeDecisionOwner(row.owner) ?? String(row.owner) as ThreadDecision["owner"],
       reason: String(row.reason),
       signals: safeJsonParse<string[]>(row.signals_json, []),
       suggestedReplyIntent: row.suggested_reply_intent ? String(row.suggested_reply_intent) : null,
@@ -4915,6 +4950,53 @@ export class SqliteStore {
       .run(needsReply ? 1 : 0, Date.now(), threadId);
   }
 
+  listThreadClaims(query: ListClaimsQuery, now: number): ThreadClaim[] {
+    const where: string[] = [];
+    const params: (string | number)[] = [];
+    if (query.activeOnly !== false) {
+      where.push("expires_at > ?");
+      params.push(now);
+    }
+    if (query.threadId !== undefined) {
+      where.push("thread_id = ?");
+      params.push(query.threadId);
+    }
+    if (query.assignee !== undefined) {
+      where.push("assignee = ?");
+      params.push(query.assignee);
+    }
+    const rows = this.db.prepare(`
+      SELECT * FROM thread_claims ${where.length ? "WHERE " + where.join(" AND ") : ""}
+      ORDER BY expires_at, thread_id
+    `).all(...params);
+    return rows.map(row => ({
+      threadId: String(row.thread_id), assignee: String(row.assignee), assigneeType: row.assignee_type as ThreadClaim["assigneeType"],
+      claimedAt: Number(row.claimed_at), expiresAt: Number(row.expires_at),
+      note: row.note === null ? null : String(row.note), issueRef: row.issue_ref === null ? null : String(row.issue_ref),
+    }));
+  }
+
+  saveThreadClaim(claim: ThreadClaim): void {
+    this.db.prepare(`
+      INSERT INTO thread_claims(thread_id, assignee, assignee_type, claimed_at, expires_at, note, issue_ref)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(thread_id) DO UPDATE SET assignee = excluded.assignee, assignee_type = excluded.assignee_type,
+        claimed_at = excluded.claimed_at, expires_at = excluded.expires_at, note = excluded.note, issue_ref = excluded.issue_ref
+    `).run(claim.threadId, claim.assignee, claim.assigneeType, claim.claimedAt, claim.expiresAt, claim.note, claim.issueRef);
+  }
+
+  deleteThreadClaim(threadId: string): boolean {
+    return Number(this.db.prepare("DELETE FROM thread_claims WHERE thread_id = ?").run(threadId).changes) > 0;
+  }
+
+  hasNewerInbound(threadId: string, createdAt: number, contractorView: boolean): boolean {
+    const scope = contractorView ? VISIBLE_MESSAGE_SQL
+      : `m.thread_id = :threadId AND m.ts > :visibleFrom AND NOT ${DRAFT_MAIL_SQL}`;
+    return !!this.db.prepare(`
+      SELECT 1 FROM messages m WHERE ${scope} AND m.is_from_me = 0 AND m.deleted = 0 LIMIT 1
+    `).get({ threadId, visibleFrom: createdAt });
+  }
+
   getThreadDecision(threadId: string): ThreadDecision | null {
     const row = this.db
       .prepare("SELECT * FROM thread_decisions WHERE thread_id = ?")
@@ -4936,7 +5018,14 @@ export class SqliteStore {
     return out;
   }
 
-  upsertThreadDecision(decision: ThreadDecision): ThreadDecision {
+  upsertThreadDecision(input: Omit<ThreadDecision, "action" | "owner"> & {
+    readonly action: DecisionActionInput;
+    readonly owner: DecisionOwnerInput;
+  }): ThreadDecision {
+    const action = normalizeDecisionAction(input.action);
+    const owner = normalizeDecisionOwner(input.owner);
+    if (!action || !owner) throw new HubError(400, "invalid_request", "Invalid decision action or owner");
+    const decision = { ...input, action, owner };
     const updatedAt = decision.updatedAt ?? decision.createdAt;
     this.db
       .prepare(
@@ -4985,12 +5074,17 @@ export class SqliteStore {
   insertDecisionFeedback(input: {
     readonly threadId: string;
     readonly messageId?: string | null;
-    readonly predictedAction?: DecisionAction | null;
-    readonly actualAction: DecisionAction;
+    readonly predictedAction?: DecisionActionInput | null;
+    readonly actualAction: DecisionActionInput;
     readonly source: string;
     readonly note?: string | null;
     readonly now?: number;
   }): DecisionFeedbackRecord {
+    const actualAction = normalizeDecisionAction(input.actualAction);
+    const predictedAction = normalizeDecisionAction(input.predictedAction) ?? null;
+    if (!actualAction || (input.predictedAction != null && !predictedAction)) {
+      throw new HubError(400, "invalid_request", "Invalid decision action");
+    }
     const id = `dfb_${randomUUID()}`;
     const createdAt = input.now ?? Date.now();
     this.db
@@ -5003,8 +5097,8 @@ export class SqliteStore {
         id,
         input.threadId,
         input.messageId ?? null,
-        input.predictedAction ?? null,
-        input.actualAction,
+        predictedAction,
+        actualAction,
         input.source,
         input.note ?? null,
         createdAt,
@@ -5013,8 +5107,8 @@ export class SqliteStore {
       id,
       threadId: input.threadId,
       messageId: input.messageId ?? null,
-      predictedAction: input.predictedAction ?? null,
-      actualAction: input.actualAction,
+      predictedAction,
+      actualAction,
       source: input.source,
       note: input.note ?? null,
       createdAt,

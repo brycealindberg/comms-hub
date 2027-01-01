@@ -268,6 +268,7 @@ export function createContractorWorkspace(hub: CommsHub) {
     const sentByMe = draft.state === "approved" && !waiting && isSentByContractor(attempt?.source);
     return {
       id: draft.id,
+      ...(waiting && hub.queue.draftFreshness({ threadId: draft.threadId, createdAt: draft.createdAt }, true)),
       threadId: draft.threadId,
       text: draft.text,
       files: draft.files.map(fileView),

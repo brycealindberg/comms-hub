@@ -1,6 +1,7 @@
 import {
   CommsHubApiError,
   filterNeedsYou,
+  normalizeDecisionAction,
   type AdapterCapabilities,
   type AdapterHealth,
   type ApproveContractorDraftRequest,
@@ -94,7 +95,7 @@ import {
 
 /** The public surface of `CommsHubClient`, so a demo or a real client can be swapped in. */
 export type CommsHubClientLike = {
-  [K in Exclude<keyof CommsHubClient, "listNewChatOptions" | "prepareNewChat" | "getContactLatestThread" | "downloadAttachment">]: CommsHubClient[K]
+  [K in Exclude<keyof CommsHubClient, "claimThread" | "releaseThreadClaim" | "listClaims" | "listNewChatOptions" | "prepareNewChat" | "getContactLatestThread" | "downloadAttachment">]: CommsHubClient[K]
 };
 
 const MINUTE = 60_000;
@@ -1117,8 +1118,9 @@ export class DemoCommsHubClient implements CommsHubClientLike {
     const now = Date.now();
     const all = [...this.threads.values()];
     const actionable = filterNeedsYou(all, now).filter(t =>
-      !t.noiseKind && t.needsReply && (!t.decision || t.decision.action.startsWith("needs_bryce")));
+      !t.noiseKind && t.needsReply && (!t.decision || t.decision.action.startsWith("needs_owner")));
     const filtered = (query.needsYou ? actionable : all)
+      .filter((t) => !query.decisionAction || t.decision?.action === normalizeDecisionAction(query.decisionAction))
       .filter((t) => !query.channel || t.channel === query.channel)
       .filter((t) => !query.clientId || t.clientId === query.clientId)
       .filter((t) => !query.needsReply || t.needsReply)
@@ -1781,9 +1783,10 @@ export class DemoCommsHubClient implements CommsHubClientLike {
       throw new CommsHubApiError(404, "thread_not_found", `Thread "${threadId}" not found`);
     }
     const now = Date.now();
-    const priorityMap: Record<DecisionFeedbackRequest["actualAction"], 0 | 1 | 2 | 3> = {
-      needs_bryce_now: 0,
-      needs_bryce_today: 1,
+    const actualAction = normalizeDecisionAction(req.actualAction);
+    const priorityMap: Record<ThreadDecision["action"], 0 | 1 | 2 | 3> = {
+      needs_owner_now: 0,
+      needs_owner_today: 1,
       delegate_or_agent: 2,
       waiting_on_other: 3,
       defer_snooze: 3,
@@ -1795,17 +1798,17 @@ export class DemoCommsHubClient implements CommsHubClientLike {
       evaluatedMessageId: `demo:${now}`,
       policyVersion: "v1",
       tier: "deterministic",
-      action: req.actualAction,
-      priority: priorityMap[req.actualAction],
+      action: actualAction,
+      priority: priorityMap[actualAction],
       confidence: 1,
       owner:
-        req.actualAction === "delegate_or_agent"
+        actualAction === "delegate_or_agent"
           ? "agent"
-          : req.actualAction === "waiting_on_other"
+          : actualAction === "waiting_on_other"
             ? "other"
-            : req.actualAction === "fyi_keep" || req.actualAction === "archive_noise"
+            : actualAction === "fyi_keep" || actualAction === "archive_noise"
               ? "none"
-              : "bryce",
+              : "owner",
       reason: req.note?.trim() || "Updated by user feedback",
       signals: ["user_override"],
       suggestedReplyIntent: null,
@@ -1818,9 +1821,9 @@ export class DemoCommsHubClient implements CommsHubClientLike {
     const updated: CommsThread = {
       ...thread,
       needsReply:
-        req.actualAction === "needs_bryce_now" ||
-        req.actualAction === "needs_bryce_today" ||
-        req.actualAction === "delegate_or_agent",
+        actualAction === "needs_owner_now" ||
+        actualAction === "needs_owner_today" ||
+        actualAction === "delegate_or_agent",
       decision,
     };
     this.threads.set(threadId, updated);
@@ -1835,7 +1838,7 @@ export class DemoCommsHubClient implements CommsHubClientLike {
         threadId,
         messageId: decision.evaluatedMessageId,
         predictedAction: thread.decision?.action ?? null,
-        actualAction: req.actualAction,
+        actualAction,
         note: req.note ?? null,
         source: req.source ?? "user_override",
         createdAt: now,

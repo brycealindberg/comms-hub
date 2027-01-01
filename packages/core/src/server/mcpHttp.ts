@@ -28,6 +28,9 @@ function createHubBackend(hub: CommsHub): McpHubBackend {
   return {
     health: () => hub.health(),
     listThreads: async (query) => hub.listThreads(query),
+    claimThread: async (threadId, req) => ({ claim: hub.queue.claimThread({ ...req, threadId }) }),
+    releaseThreadClaim: async (threadId, req) => ({ released: hub.queue.releaseClaim({ ...req, threadId }) }),
+    listClaims: async (query) => ({ claims: hub.queue.listClaims(query) }),
     getThreadMessages: async (threadId, opts) => hub.getThreadMessages(threadId, opts),
     search: async (query) => hub.search(query),
     listProfiles: async () => hub.listProfiles(),
