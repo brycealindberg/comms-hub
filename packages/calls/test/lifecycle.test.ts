@@ -280,7 +280,7 @@ test("hangup during a retry preserves the processing checkpoint and a later deli
 test("live consent settings protect joins and confirmation while contact overrides take precedence", async t => {
   const starts: string[] = [];
   const service = setup(t, {
-    consent: { mode: "off", overrides: { alice: "beep" } },
+    consent: { mode: "off", overrides: { alice: "beep", carol: "off" } },
     recorder: {
       async startRecording(_, mode) { starts.push(mode); },
       async stopRecording() {},
@@ -306,4 +306,15 @@ test("live consent settings protect joins and confirmation while contact overrid
   await assert.rejects(service.confirmConsent(second.id, "announcement"), { status: 400 });
   await service.confirmConsent(second.id, "beep");
   assert.deepEqual(starts, ["beep", "beep"]);
+  const third = await service.handleEvent({ ...ring, eventId: "e3", externalId: "silent", contact: "carol" });
+  assert.ok(third);
+  const silent = await service.join(third.id, "one");
+  assert.equal(silent.consent, "off");
+  assert.equal(silent.requireConsentConfirmation, false);
+  assert.deepEqual(starts, ["beep", "beep", "off"]);
+});
+
+test("silent service defaults never require confirmation", t => {
+  const service = setup(t, { consent: { mode: "off" }, requireNoticeConfirmation: true });
+  assert.equal(service.getSettings().requireConsentConfirmation, false);
 });

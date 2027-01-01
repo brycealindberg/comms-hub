@@ -144,8 +144,10 @@ export interface CompletedCall {
 }
 export class CallError extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  readonly requiredNotice?: ConsentMode;
+  constructor(status: number, message: string, requiredNotice?: ConsentMode) {
     super(message);
     this.status = status;
+    this.requiredNotice = requiredNotice;
   }
 }

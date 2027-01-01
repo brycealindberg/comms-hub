@@ -18,7 +18,10 @@ interface LiveKitRoom {
   connect(url: string, token: string): Promise<void>;
   disconnect(): Promise<void>;
   localParticipant: { setMicrophoneEnabled(enabled: boolean): Promise<unknown> };
-  remoteParticipants: { readonly size: number };
+  remoteParticipants: {
+    readonly size: number;
+    values?(): Iterable<{ identity?: string; permissions?: { recorder?: boolean } }>;
+  };
   switchActiveDevice?(kind: "audiooutput", deviceId: string): Promise<boolean>;
   on: RoomListener;
   off: RoomListener;
@@ -74,7 +77,15 @@ export function createLiveKitCallRtcAdapter(sdkLoader: () => Promise<LiveKitSdkL
       }
 
       function count() {
-        options.onParticipantCount?.(room.remoteParticipants.size);
+        if (!options.onParticipantCount) return;
+        const { remoteParticipants } = room;
+        if (!remoteParticipants.values) return options.onParticipantCount(remoteParticipants.size);
+        let people = 0;
+        for (const participant of remoteParticipants.values()) {
+          if (participant.permissions?.recorder === true || participant.identity?.startsWith("recorder-")) continue;
+          people++;
+        }
+        options.onParticipantCount(people);
       }
       function reconnected() {
         options.onReconnected?.();

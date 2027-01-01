@@ -221,7 +221,9 @@ export function createCallsRouter(service: CallsService, auth: CallsAuth, focus?
       throw new CallError(404, "Unknown route");
     } catch (error) {
       if (response.headersSent || response.destroyed) return true;
-      if (error instanceof CallError) return send({ error: error.message }, error.status);
+      if (error instanceof CallError) {
+        return send({ error: error.message, requiredNotice: error.requiredNotice }, error.status);
+      }
       return send({ error: "Call operation failed" }, 500);
     }
   };

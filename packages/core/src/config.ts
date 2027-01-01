@@ -265,6 +265,12 @@ function resolveCalls(input: CallsConfig | undefined, env: NodeJS.ProcessEnv): C
     mode === "off" || mode === "beep" || mode === "announcement")) {
     throw new Error("Invalid config: calls.consentPolicy");
   }
+  if (input.requireNoticeConfirmation !== undefined && typeof input.requireNoticeConfirmation !== "boolean") {
+    throw new Error("Invalid config: calls.requireNoticeConfirmation must be a boolean");
+  }
+  if (policy.mode === "off" && input.requireNoticeConfirmation) {
+    throw new Error("Invalid config: calls.requireNoticeConfirmation requires a consentPolicy other than off");
+  }
   return {
     ...input,
     livekitApiKey: secret(input.livekitApiKey, input.livekitApiKeyEnv ?? "LIVEKIT_API_KEY"),
@@ -274,7 +280,7 @@ function resolveCalls(input: CallsConfig | undefined, env: NodeJS.ProcessEnv): C
     webhookSecret: secret(input.webhookSecret, input.webhookSecretEnv ?? "COMMS_CALLS_WEBHOOK_SECRET"),
     matrixAllowedHomeservers: asStringList(input.matrixAllowedHomeservers, "calls.matrixAllowedHomeservers"),
     autoRecordDefault: input.autoRecordDefault === true,
-    requireNoticeConfirmation: input.requireNoticeConfirmation === true,
+    requireNoticeConfirmation: input.requireNoticeConfirmation ?? (policy.mode !== "off"),
     consentPolicy: policy,
     retentionDays: asNonNegativeInt(input.retentionDays, 0, "calls.retentionDays"),
     ringingTimeoutMs: asPositiveInt(input.ringingTimeoutMs, 90000, "calls.ringingTimeoutMs"),

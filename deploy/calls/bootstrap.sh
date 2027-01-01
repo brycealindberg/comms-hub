@@ -77,7 +77,10 @@ def ask(question):
 
 defaults = parse(Path(".env.example").read_text())
 source = (env if env.exists() else Path(".env.example")).read_text()
-values = {**defaults, **parse(source)}
+saved_values = parse(source)
+values = {**defaults, **saved_values}
+if env.exists() and "COMMS_CALLS_REQUIRE_CONFIRMATION" not in saved_values:
+    values["COMMS_CALLS_REQUIRE_CONFIRMATION"] = "false" if values["COMMS_CALLS_CONSENT"] == "off" else "true"
 network = args.network
 domain = args.domain or os.getenv("CALLS_DOMAIN")
 address = args.ip or os.getenv("CALLS_NODE_IP")

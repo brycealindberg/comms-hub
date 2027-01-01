@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { needsConfirmation } from "./recording.ts";
 import type { CallsApiClient, CallSettings, CallSetupStatus, CallSelfTestResult } from "./types.ts";
 
 export const notices = [
@@ -9,6 +10,14 @@ export const notices = [
 
 export function noticeSettings(consentMode: CallSettings["consentMode"]) {
   return { consentMode, requireConsentConfirmation: consentMode === "announcement" };
+}
+
+export function currentNotice(settings: CallSettings) {
+  const requiresConfirmation = needsConfirmation(settings);
+  const preset = notices.find(({ value }) =>
+    settings.consentMode === value && requiresConfirmation === (value === "announcement")
+  )?.value;
+  return { requiresConfirmation, preset };
 }
 
 export async function checkMicrophone(devices = globalThis.navigator?.mediaDevices) {

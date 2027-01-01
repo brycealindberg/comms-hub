@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { PhoneIncoming, Phone, PhoneOff } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { needsConfirmation } from "./recording.ts";
 import { channelLabel } from "./channels.ts";
 import type { CallSettings } from "./types.ts";
 import type { CallController } from "./useCallController.ts";
@@ -61,7 +62,7 @@ export function IncomingCallBanner({
           <p className="truncate font-semibold">{incoming.contact}</p>
           {settings?.autoRecord && (
             <p className="text-sm">
-              {settings.requireConsentConfirmation
+              {needsConfirmation(settings)
                 ? "You’ll confirm before recording."
                 : "Recording starts when you answer."}
             </p>

@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   AudioLines,
   Bell,
@@ -125,8 +125,20 @@ export function CallsPanel({ client: supplied, rtc, background, channels = defau
     refresh,
     dial,
     retryHangup,
+    syncRecordingSettings,
   } = controller;
   const setup = useCallSetup(client, !background || !!incoming);
+  const settings = setup.status?.settings;
+  const previousSettings = useRef<typeof settings>(undefined);
+  useEffect(() => {
+    if (!settings || setup.saveState === "saving") return;
+    const previous = previousSettings.current;
+    previousSettings.current = settings;
+    if (previous && (settings.consentMode !== previous.consentMode ||
+      settings.requireConsentConfirmation !== previous.requireConsentConfirmation)) {
+      syncRecordingSettings(settings);
+    }
+  }, [settings, setup.saveState, syncRecordingSettings]);
   const setupId = useId();
   const [expanded, setExpanded] = useState<boolean>();
   useEffect(() => {
@@ -145,7 +157,7 @@ export function CallsPanel({ client: supplied, rtc, background, channels = defau
     <>
       <IncomingCallBanner
         controller={controller}
-        settings={setup.status?.settings}
+        settings={settings}
         channel={incoming && channelLabel(incoming.sourceId, channels)}
       />
       <ActiveCallDock controller={controller} />

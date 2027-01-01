@@ -1,4 +1,5 @@
 import type { CallRecord, CallRingEvent, CallsApiClient, CallRtcAdapter, CallTrack, CallSettings, CallSetupStatus } from "./types.ts";
+import { needsConfirmation } from "./recording.ts";
 import { demoAudio } from "./demoAudio.ts";
 
 const turns = [
@@ -33,8 +34,10 @@ export function createDemoCallsApiClient(): DemoCallsApiClient {
     retentionDays: 90,
   };
   function setup(): CallSetupStatus {
+    const requiresConfirmation = needsConfirmation(settings);
+    const ready = settings.autoRecord && !requiresConfirmation;
     return {
-      ready: settings.autoRecord && !settings.requireConsentConfirmation,
+      ready,
       livekitPublicUrl: null,
       settings: { ...settings },
       checks: [
@@ -46,9 +49,9 @@ export function createDemoCallsApiClient(): DemoCallsApiClient {
         {
           id: "autoRecord",
           label: "Automatic recording",
-          status: settings.autoRecord && !settings.requireConsentConfirmation ? "ready" : "attention",
+          status: ready ? "ready" : "attention",
           summary: !settings.autoRecord ? "Automatic recording is off."
-            : settings.requireConsentConfirmation ? "Recording waits for your confirmation."
+            : requiresConfirmation ? "Recording waits for your confirmation."
             : "Recording starts when you join.",
           ...(!settings.autoRecord && { action: "Turn on automatic recording below." }),
         },
@@ -148,7 +151,8 @@ export function createDemoCallsApiClient(): DemoCallsApiClient {
     },
     async join(id) {
       const call = find(id, "ringing");
-      const { autoRecord, consentMode, requireConsentConfirmation } = settings;
+      const { autoRecord, consentMode } = settings;
+      const requireConsentConfirmation = needsConfirmation(settings);
       const recording = autoRecord && !requireConsentConfirmation;
       call.state = recording ? "recording" : "active";
       call.recordingStatus = recording ? "recording" : null;

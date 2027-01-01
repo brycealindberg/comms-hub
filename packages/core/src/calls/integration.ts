@@ -36,7 +36,7 @@ function recorderClient(config: CallsConfig, media: LiveKitMediaEngine, send: ty
     reportsStatus: true,
     async startRecording({ id }, notice) {
       const token = media.mintParticipantToken({
-        room: id, identity: "recorder-" + id, hidden: true, recorder: true,
+        room: id, identity: "recorder-" + id, hidden: notice === "off", recorder: true,
         canSubscribe: true, canPublish: notice !== "off", canPublishData: false,
       });
       await post("start", {
@@ -72,7 +72,12 @@ async function diagnostics(config: CallsConfig, send: typeof fetch): Promise<Cal
         method: "GET", signal: AbortSignal.timeout(3000), redirect: "error",
         headers: id === "recorder" ? { Authorization: "Bearer " + required(config.recorderApiKey, "recorderApiKey") } : {},
       });
-      await response.body?.cancel();
+      if (response.ok && (id === "recorder" || id === "whisper")) {
+        const body = await response.json();
+        if (id === "recorder" ? body?.status !== "ok" : body?.ok !== true) return failure;
+      } else {
+        await response.body?.cancel();
+      }
       return response.ok ? { id, label, status: "ready", summary: success } : failure;
     } catch {
       return failure;
@@ -153,7 +158,8 @@ export function createCallsIntegration(hub: CommsHub, send: typeof fetch = fetch
     const policy = config.consentPolicy ?? "announcement";
     const service = new CallsService({
       store, media, mediaDir, livekitUrl, recorder, notifiers,
-      requireNoticeConfirmation: config.requireNoticeConfirmation === true,
+      requireNoticeConfirmation: config.requireNoticeConfirmation ??
+        ((typeof policy === "string" ? policy : policy.mode) !== "off"),
       retentionDays: config.retentionDays ?? 0,
       diagnostics: () => diagnostics(config, send),
       autoRecordDefault: config.autoRecordDefault === true,

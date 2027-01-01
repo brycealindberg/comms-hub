@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import type { CallSetupCheck } from "./types.ts";
 import { CallSelect } from "./CallSelect.tsx";
-import { notices, noticeSettings, type CallSetup } from "./useCallSetup.ts";
+import { currentNotice, notices, noticeSettings, type CallSetup } from "./useCallSetup.ts";
 
 const badges = {
   ready: { label: "Ready", variant: "success" },
@@ -54,18 +54,21 @@ export function CallSetupWizard({ setup }: { setup: CallSetup }) {
     </div>
   );
   if (!status) return <p role="status">Checking your setup…</p>;
-  const { autoRecord, consentMode, requireConsentConfirmation, retentionDays } = status.settings;
+  const { autoRecord, retentionDays } = status.settings;
+  const { requiresConfirmation, preset } = currentNotice(status.settings);
   const busy = testing || saveState === "saving";
   const days = String(retentionDays);
   return (
     <section aria-label="Call setup" className="grid gap-5 rounded-xl border bg-card p-4 text-card-foreground @3xl:grid-cols-2">
       <div className="min-w-0 space-y-3">
         <h2 className="text-lg font-semibold">
-          {ready && autoRecord ? "Automatic call recording is ready" : "One quick check before your first call"}
+          {ready && autoRecord
+            ? requiresConfirmation ? "Call recording is ready" : "Automatic call recording is ready"
+            : "One quick check before your first call"}
         </h2>
         {ready && autoRecord && (
           <p>
-            {requireConsentConfirmation
+            {requiresConfirmation
               ? "We’ll wait for you to confirm everyone agrees before recording."
               : "Answer or start any call. We’ll record it and save a transcript in your inbox showing who said what."}
           </p>
@@ -134,12 +137,21 @@ export function CallSetupWizard({ setup }: { setup: CallSetup }) {
                 aria-disabled={busy}
                 name={noticeGroup}
                 value={value}
-                checked={(requireConsentConfirmation ? "announcement" : consentMode) === value}
+                checked={preset === value}
                 onChange={() => save?.(noticeSettings(value))}
               />
               {label}
             </label>
           ))}
+          {!preset && (
+            <p role="status" className="text-muted-foreground">
+              {requiresConfirmation
+                ? "Current setting: waits for you to confirm before playing a gentle beep."
+                : autoRecord
+                  ? "Current setting: records automatically with an announcement notice."
+                  : "Current setting: choose Start recording to record with an announcement notice."}
+            </p>
+          )}
         </fieldset>
         <div className="space-y-1">
           <p className="font-medium">Keep recordings for</p>

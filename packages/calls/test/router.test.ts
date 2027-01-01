@@ -193,3 +193,25 @@ test("settings routes persist partial changes, reject invalid patches and report
   assert.deepEqual(result.checks, setup.checks);
   assert.equal(store.listCalls().length, 0);
 });
+
+test("switching notices off clears confirmation and rejects explicit contradictions atomically", async t => {
+  const { request, store } = await serverFixture(t);
+  const patch = (body: Partial<CallSettings>) => request("/settings", "calls:dial", "PATCH", JSON.stringify(body));
+  const get = async () => (await request("/settings", "calls:read")).json();
+  const original = { autoRecord: true, consentMode: "beep", requireConsentConfirmation: true, retentionDays: 0 } as const;
+  assert.deepEqual(await (await patch(original)).json(), original);
+  const silent = { ...original, consentMode: "off", requireConsentConfirmation: false };
+  async function rejectConfirmation(change: Partial<CallSettings>) {
+    const rejected = await patch({ ...change, requireConsentConfirmation: true, retentionDays: 1 });
+    assert.equal(rejected.status, 400);
+    assert.deepEqual(await rejected.json(), { error: "Choose a recording notice before requiring confirmation" });
+  }
+  await rejectConfirmation({ consentMode: "off" });
+  assert.deepEqual(await get(), original);
+  assert.deepEqual(await (await patch({ consentMode: "off" })).json(), silent);
+  await rejectConfirmation({});
+  assert.deepEqual(await get(), silent);
+  store.db.exec("UPDATE call_settings SET require_consent_confirmation=1 WHERE id=1");
+  assert.deepEqual(await get(), silent);
+  assert.equal((await (await patch({ consentMode: "beep" })).json()).requireConsentConfirmation, false);
+});

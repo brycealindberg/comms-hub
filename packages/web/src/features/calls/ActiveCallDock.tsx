@@ -23,7 +23,8 @@ export function ActiveCallDock({ controller }: { controller: CallController }) {
   const recording = active?.call.recordingStatus;
   const starting = recording === "starting";
   const capturing = recording === "recording" || (!recording && active?.call.state === "recording");
-  const automatic = active?.requireConsentConfirmation === false;
+  const requiresConfirmation = active?.requireConsentConfirmation && active.consent !== "off";
+  const automatic = !requiresConfirmation && !active?.startedManually;
   const items = [
     { label: "Default speaker", value: "default" },
     ...outputs
@@ -54,11 +55,11 @@ export function ActiveCallDock({ controller }: { controller: CallController }) {
         {active && (
           <div role="status" className="flex flex-wrap items-center gap-2">
             {recording === "failed" && <Badge variant="danger">Recording failed</Badge>}
-            {active.requireConsentConfirmation === true && active.canRecord && active.call.state === "active" && !recording && (
+            {active.canRecord && active.call.state === "active" && !recording && (
               <>
-                <span>Ask everyone if it’s okay to record first.</span>
+                {requiresConfirmation && <span>Ask everyone if it’s okay to record first.</span>}
                 <Button className="min-h-11" variant="outline" disabled={adjusting} onClick={controller.confirmConsent}>
-                  Confirm consent and record
+                  {requiresConfirmation ? "Confirm consent and record" : "Start recording"}
                 </Button>
               </>
             )}
@@ -69,8 +70,8 @@ export function ActiveCallDock({ controller }: { controller: CallController }) {
                     ? automatic ? "Starting recording automatically…" : "Starting recording…"
                     : automatic ? "Recording automatically" : "Recording"}
                 </Badge>
-                {capturing && automatic && active.consent === "beep" && (
-                  <span className="text-xs text-muted-foreground">Gentle beep played</span>
+                {capturing && active.consent === "beep" && (
+                  <span className="text-xs text-muted-foreground">Gentle beep notice enabled</span>
                 )}
               </>
             )}

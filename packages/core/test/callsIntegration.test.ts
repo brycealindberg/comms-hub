@@ -18,6 +18,7 @@ async function setup(t: TestContext, overrides: CallsConfig = {}, failRecorder =
   const audioDir = await mkdtemp(join(tmpdir(), "calls-hub-"));
   const starts: Record<string, string>[] = [];
   const probes: [string, string | null][] = [];
+  const health = { recorder: { status: "ok" }, whisper: { ok: true } };
   const stops: string[] = [];
   const transcribed: string[] = [];
   const hub = createMemoryHub({
@@ -39,6 +40,8 @@ async function setup(t: TestContext, overrides: CallsConfig = {}, failRecorder =
         probes.push([url.href, auth]);
         if (url.host === "matrix.test") throw new Error("private matrix-test");
         if (url.host === "recorder.test" && failRecorder) return new Response("private recorder-test", { status: 503 });
+        if (url.host === "recorder.test") return Response.json(health.recorder);
+        if (url.host === "whisper.test") return Response.json(health.whisper);
         return Response.json({ ok: true });
       }
       if (url.host === "matrix.test") {
@@ -89,7 +92,7 @@ async function setup(t: TestContext, overrides: CallsConfig = {}, failRecorder =
     assert.equal(response.status, 201);
     return "/api/calls/" + (await response.json()).id;
   }
-  return { request, create, hub, starts, stops, transcribed, close, probes };
+  return { request, create, hub, starts, stops, transcribed, close, probes, health };
 }
 
 test("owner joins a LiveKit room, signed webhook ends it and shutdown closes SSE and SQLite", async t => {
@@ -257,8 +260,46 @@ test("calls config resolves named secrets only when enabled and rejects unknown 
   assert.equal(calls.recorderApiKey, "record");
   assert.equal(calls.maxRecordingUploadBytes, 256 * 1024 * 1024);
   assert.equal(calls.autoRecordDefault, false);
-  assert.equal(calls.requireNoticeConfirmation, false);
+  assert.equal(calls.requireNoticeConfirmation, true);
   assert.throws(() => validateConfig({ calls: { enabled: true, consentPolicy: "unknown" } }), /consentPolicy/);
+});
+
+test("legacy configs keep confirmation for audible notices and reject impossible settings", async t => {
+  const { request, create, starts } = await setup(t, { consentPolicy: "announcement", autoRecordDefault: true });
+  const grant = await (await request(await create() + "/join", owner, {})).json();
+  assert.equal(grant.requireConsentConfirmation, true);
+  assert.equal(grant.call.state, "active");
+  assert.equal(starts.length, 0);
+  const resolve = (consentPolicy: CallsConfig["consentPolicy"], requireNoticeConfirmation?: boolean) =>
+    validateConfig({ calls: { enabled: true, consentPolicy, requireNoticeConfirmation } }, {}).calls!;
+  assert.equal(resolve({ mode: "beep" }).requireNoticeConfirmation, true);
+  assert.equal(resolve("off").requireNoticeConfirmation, false);
+  assert.equal(resolve("beep", false).requireNoticeConfirmation, false);
+  assert.throws(() => validateConfig({ calls: { enabled: true, requireNoticeConfirmation: "false" } }, {}),
+    /requireNoticeConfirmation must be a boolean/);
+  assert.throws(() => resolve("off", true), /requireNoticeConfirmation requires a consentPolicy other than off/);
+});
+
+test("manual start rejects a stale notice and accepts the current notice with consent", async t => {
+  const { request, create, starts, hub } = await setup(t, {
+    autoRecordDefault: false, consentPolicy: "beep", requireNoticeConfirmation: false,
+  });
+  const path = await create();
+  const grant = await (await request(path + "/join", owner, {})).json();
+  assert.equal(grant.requireConsentConfirmation, false);
+  assert.equal(grant.consent, "beep");
+  assert.equal(grant.call.state, "active");
+  hub.calls!.service.updateSettings({ consentMode: "announcement" });
+  const confirm = (notice: string) => request(path + "/consent", owner, { granted: true, notice });
+  const stale = await confirm(grant.consent);
+  assert.equal(stale.status, 400);
+  const error = await stale.json();
+  assert.deepEqual(error, { error: "Confirm the required notice", requiredNotice: "announcement" });
+  assert.equal(starts.length, 0);
+  const result = await confirm(error.requiredNotice);
+  assert.equal(result.status, 200);
+  assert.equal((await result.json()).state, "recording");
+  assert.deepEqual(starts.map(start => start.consentNotice), ["announcement"]);
 });
 
 test("audio-only recording is available without Whisper, automatic recording stays opt-in", async t => {
@@ -425,7 +466,7 @@ test("recording completion updates a placeholder and reuses its mix on retry", a
 });
 
 test("joining with a notice starts once and grants the recorder permission to play it", async t => {
-  const { request, create, starts, hub } = await setup(t, { consentPolicy: "announcement" });
+  const { request, create, starts, hub } = await setup(t, { consentPolicy: "announcement", requireNoticeConfirmation: false });
   for (const notice of ["announcement", "beep"] as const) {
     if (notice === "beep") hub.calls!.service.updateSettings({ consentMode: notice });
     const path = await create();
@@ -436,8 +477,10 @@ test("joining with a notice starts once and grants the recorder permission to pl
     const start = starts.at(-1)!;
     assert.equal(start.consentNotice, notice);
     assert.equal(start.consentBeep, true);
-    assert.equal(decode(start.token!).video.canPublish, true);
-    assert.equal(decode(start.token!).video.canPublishData, false);
+    const token = decode(start.token!);
+    assert.equal(token.sub, "recorder-" + grant.call.id);
+    assert.deepEqual(token.video, { roomJoin: true, room: grant.call.id, canPublish: true,
+      canPublishData: false, canSubscribe: true, hidden: false, recorder: true });
   }
   assert.equal(starts.length, 2);
 });
@@ -461,6 +504,21 @@ test("setup probes only send credentials to the recorder and optional outages do
   assert.ok(testResult.testedAt > 0);
   assert.equal(probes.length, 8);
   assert.equal(starts.length, 0);
+});
+
+test("HTTP 200 health probes require a ready recorder and Whisper JSON response", async t => {
+  const { request, health } = await setup(t);
+  const check = async () => {
+    const status: CallSetupStatus = await (await request("/api/calls/setup-status")).json();
+    return [status.ready, status.checks.find(c => c.id === "recorder")?.status,
+      status.checks.find(c => c.id === "whisper")?.status];
+  };
+  health.recorder.status = "loading";
+  health.whisper.ok = false;
+  assert.deepEqual(await check(), [false, "error", "error"]);
+  health.recorder.status = "ok";
+  health.whisper.ok = true;
+  assert.deepEqual(await check(), [true, "ready", "ready"]);
 });
 
 test("self-test reports a failed recorder without exposing its response", async t => {

@@ -101,7 +101,7 @@ export class CallsStore {
     return {
       autoRecord: row.auto_record === 1,
       consentMode: row.consent_mode as CallSettings["consentMode"],
-      requireConsentConfirmation: row.require_consent_confirmation === 1,
+      requireConsentConfirmation: row.consent_mode !== "off" && row.require_consent_confirmation === 1,
       retentionDays: Number(row.retention_days),
     };
   }
@@ -113,12 +113,18 @@ export class CallsStore {
         throw new CallError(400, "Invalid call settings");
       }
       const settings = { ...this.getSettings(defaults), ...patch };
-      const { autoRecord, consentMode, requireConsentConfirmation, retentionDays } = settings;
-      if (typeof autoRecord !== "boolean" || typeof requireConsentConfirmation !== "boolean") {
+      const { autoRecord, consentMode, retentionDays } = settings;
+      if (typeof autoRecord !== "boolean" || typeof settings.requireConsentConfirmation !== "boolean") {
         throw new CallError(400, "Recording and confirmation must be on or off");
       }
       if (!["off", "beep", "announcement"].includes(consentMode)) {
         throw new CallError(400, "Choose off, beep or announcement");
+      }
+      if (consentMode === "off") {
+        if (patch.requireConsentConfirmation === true) {
+          throw new CallError(400, "Choose a recording notice before requiring confirmation");
+        }
+        settings.requireConsentConfirmation = false;
       }
       if (!Number.isInteger(retentionDays) || retentionDays < 0 || retentionDays > 3650) {
         throw new CallError(400, "Choose a whole number of days from 0 to 3650");
@@ -129,7 +135,7 @@ export class CallsStore {
         ON CONFLICT(id) DO UPDATE SET auto_record=excluded.auto_record, consent_mode=excluded.consent_mode,
           require_consent_confirmation=excluded.require_consent_confirmation,
           retention_days=excluded.retention_days, updated_at=excluded.updated_at`)
-        .run(Number(autoRecord), consentMode, Number(requireConsentConfirmation), retentionDays, Date.now());
+        .run(Number(autoRecord), consentMode, Number(settings.requireConsentConfirmation), retentionDays, Date.now());
       return settings;
     });
   }

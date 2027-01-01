@@ -2,6 +2,7 @@ package recorder
 
 import (
 	"context"
+	"errors"
 	"log"
 	"os"
 	"os/exec"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	lksdk "github.com/livekit/server-sdk-go/v2"
+	"github.com/pion/webrtc/v4"
 )
 
 func synthesizeChime(ctx context.Context) (string, error) {
@@ -19,7 +21,7 @@ func synthesizeChime(ctx context.Context) (string, error) {
 		return "", err
 	}
 	const tones = "aevalsrc=0.22*sin(2*PI*880*t):s=48000:d=0.16," +
-		"afade=t=in:d=0.015,afade=t=out:st=0.10:d=0.06,adelay=40[a];" +
+		"afade=t=in:d=0.015,afade=t=out:st=0.10:d=0.06,adelay=350[a];" +
 		"aevalsrc=0.22*sin(2*PI*1175*t):s=48000:d=0.22," +
 		"afade=t=in:d=0.015,afade=t=out:st=0.12:d=0.10,adelay=30[b];" +
 		"[a][b]concat=n=2:v=0:a=1"
@@ -44,8 +46,33 @@ func playRoomChime(ctx context.Context, room *lksdk.Room, ready <-chan struct{})
 		if err != nil {
 			return nil, err
 		}
-		return func() error { return local.UnpublishTrack(pub.SID()) }, nil
+		unpublish := func() error { return local.UnpublishTrack(pub.SID()) }
+		pc := local.GetPublisherPeerConnection()
+		if pc == nil {
+			return unpublish, lksdk.ErrNoPeerConnection
+		}
+		return unpublish, waitForChimePublisher(ctx, pc.ConnectionState)
 	})
+}
+
+func waitForChimePublisher(ctx context.Context, state func() webrtc.PeerConnectionState) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		switch state() {
+		case webrtc.PeerConnectionStateConnected:
+			return nil
+		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
+			return lksdk.ErrNoPeerConnection
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+		}
+	}
 }
 
 func playConsentChime(ctx context.Context, canPublish bool, ready <-chan struct{}, publish func(*lksdk.LocalTrack) (func() error, error)) {
@@ -70,58 +97,54 @@ func playConsentChime(ctx context.Context, canPublish bool, ready <-chan struct{
 	complete := make(chan struct{})
 	var reader *lksdk.ReaderSampleProvider
 	track, err := lksdk.NewLocalFileTrack(name,
-		lksdk.ReaderTrackWithOnWriteComplete(sync.OnceFunc(func() { close(complete) })),
 		func(p *lksdk.ReaderSampleProvider) { reader = p })
 	if err != nil {
 		log.Print("warning: recording chime track creation failed")
 		return
 	}
-	// WARNING: LiveKit attaches the file reader to the track only on bind. Failed publishes can leave it unbound.
+	// WARNING: LiveKit starts the file on bind, which can precede ICE/DTLS
+	// connection by the entire duration of the chime.
+	track.OnBind(nil)
 	defer reader.Close()
 	defer track.Close()
-	publishChime(ctx, complete, func() (func() error, error) { return publish(track) })
+	publishChime(ctx, complete, func() (func() error, error) {
+		unpublish, err := publish(track)
+		if err == nil && ctx.Err() == nil {
+			err = track.StartWrite(reader, sync.OnceFunc(func() { close(complete) }))
+		}
+		return unpublish, err
+	})
 }
 
 func publishChime(ctx context.Context, complete <-chan struct{}, publish func() (func() error, error)) {
 	if ctx.Err() != nil {
 		return
 	}
-	publishing, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	result := make(chan func() error)
-	cleanup := func(unpublish func() error) {
-		if unpublish != nil && unpublish() != nil && ctx.Err() == nil {
-			log.Print("warning: recording chime unpublish failed")
-		}
+	// WARNING: PublishTrack has its own 10s timeout and no context. Keep it on
+	// capture's tracked chime goroutine so cleanup cannot overtake publication.
+	unpublish, err := publish()
+	if unpublish != nil {
+		defer func() {
+			// WARNING: LiveKit Go v2.13.3 compares the cleared sender to a nil backup
+			// track and calls Pion RemoveTrack a second time after successful removal.
+			if err := unpublish(); err != nil && !errors.Is(err, webrtc.ErrSenderNotCreatedByConnection) && ctx.Err() == nil {
+				log.Print("warning: recording chime unpublish failed")
+			}
+		}()
 	}
-	// WARNING: LiveKit PublishTrack has a 10s timeout and no context. A late success still needs cleanup.
-	go func() {
-		unpublish, err := publish()
-		if err != nil {
-			unpublish = nil
-		}
-		select {
-		case result <- unpublish:
-		case <-publishing.Done():
-			cleanup(unpublish)
-		}
-	}()
-	select {
-	case <-publishing.Done():
+	if err != nil || unpublish == nil {
 		if ctx.Err() == nil {
-			log.Print("warning: recording chime publish timed out")
+			log.Print("warning: recording chime publish failed")
 		}
 		return
-	case unpublish := <-result:
-		if unpublish == nil {
-			log.Print("warning: recording chime publish failed")
-			return
-		}
-		defer cleanup(unpublish)
 	}
 	select {
 	case <-ctx.Done():
 	case <-complete:
+		select {
+		case <-ctx.Done():
+		case <-time.After(150 * time.Millisecond):
+		}
 	case <-time.After(2 * time.Second):
 		log.Print("warning: recording chime playback timed out")
 	}

@@ -10,6 +10,7 @@ fail() {
 dry_run=false
 verify_only=false
 start=true
+network=
 options=()
 while (($#)); do
   case "$1" in
@@ -18,6 +19,7 @@ while (($#)); do
     --verify-only) verify_only=true ;;
     --network|--domain|--ip)
       [[ -n ${2:-} && $2 != --* ]] || fail "Give $1 a value. Run ./scripts/setup-calls.sh --help for examples."
+      if [[ $1 == --network ]]; then network=$2; fi
       options+=("$1" "$2")
       shift ;;
     -h|--help)
@@ -48,7 +50,14 @@ if ! "$verify_only"; then
   ./bootstrap.sh --auto "${options[@]}"
   if "$dry_run"; then
     echo "Setup would save private passwords and settings in deploy/calls."
-    if "$start"; then echo "It would start the phone, set up private HTTPS for Tailscale and check all services."; fi
+    if "$start"; then
+      case "$network" in
+        public) https="HTTPS for your domain" ;;
+        tailscale) https="private HTTPS for Tailscale" ;;
+        *) https="HTTPS" ;;
+      esac
+      echo "It would start the phone, set up $https and check all services."
+    fi
     exit 0
   fi
   if ! "$start"; then

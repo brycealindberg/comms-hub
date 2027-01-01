@@ -80,7 +80,7 @@ func (c *capture) checkpoint(track Track) error {
 }
 
 func (c *capture) subscribe(t *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublication, p *lksdk.RemoteParticipant, labels map[string]string) {
-	if t.Kind() != webrtc.RTPCodecTypeAudio {
+	if !isListener(p) || t.Kind() != webrtc.RTPCodecTypeAudio {
 		return
 	}
 	c.mu.Lock()

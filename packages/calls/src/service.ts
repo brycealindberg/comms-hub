@@ -94,10 +94,11 @@ export class CallsService {
   }
 
   private defaultSettings(): CallSettings {
+    const consentMode = this.options.consent?.mode ?? "off";
     return {
       autoRecord: this.options.autoRecordDefault ?? true,
-      consentMode: this.options.consent?.mode ?? "off",
-      requireConsentConfirmation: this.options.requireNoticeConfirmation ?? false,
+      consentMode,
+      requireConsentConfirmation: consentMode !== "off" && this.options.requireNoticeConfirmation === true,
       retentionDays: this.options.retentionDays ?? 0,
     };
   }
@@ -293,7 +294,7 @@ export class CallsService {
         throw new CallError(409, "Recording unavailable");
       }
       const mode = this.notice(call);
-      if (notice !== mode) throw new CallError(400, "Confirm the required notice");
+      if (notice !== mode) throw new CallError(400, "Confirm the required notice", mode);
       return this.startRecording(call, mode);
     });
   }
@@ -313,10 +314,10 @@ export class CallsService {
       if (call.state === "ringing") call = this.publish(this.store.transition(id, "active"));
       const settings = this.getSettings();
       const mode = this.notice(call, settings);
+      const effectiveRequireConfirmation = settings.requireConsentConfirmation && mode !== "off";
       const automatic = Boolean(recorder && settings.autoRecord);
       let recordingFailed = false;
-      if (call.state === "active" && !call.recordingStatus && (record || automatic) &&
-          (!settings.requireConsentConfirmation || mode === "off")) {
+      if (call.state === "active" && !call.recordingStatus && (record || automatic) && !effectiveRequireConfirmation) {
         try {
           call = await this.startRecording(call, mode);
         } catch (error) {
@@ -325,7 +326,7 @@ export class CallsService {
         }
       }
       return { call, room: id, roomName: id, identity, livekitUrl, token, consent: mode,
-        canRecord: Boolean(recorder), recordingFailed, requireConsentConfirmation: settings.requireConsentConfirmation };
+        canRecord: Boolean(recorder), recordingFailed, requireConsentConfirmation: effectiveRequireConfirmation };
     });
   }
 

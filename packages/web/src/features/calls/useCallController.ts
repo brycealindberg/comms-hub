@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { CallJoinGrant, CallRecord, CallRtcAdapter, CallRtcSession, CallsApiClient } from "./types.ts";
+import { needsConfirmation, requestRecording, type JoinedCall } from "./recording.ts";
+import type { CallSettings, CallRecord, CallRtcAdapter, CallRtcSession, CallsApiClient } from "./types.ts";
 import { useRingtone } from "./useRingtone.ts";
 
 interface Connection {
@@ -41,9 +42,13 @@ export function useCallController(client: CallsApiClient, rtc?: CallRtcAdapter) 
   const [loading, setLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
   const [offline, setOffline] = useState(false);
-  const [joined, setJoined] = useState<
-    Pick<CallJoinGrant, "call" | "consent" | "canRecord" | "requireConsentConfirmation">
-  >();
+  const [joined, setJoined] = useState<JoinedCall>();
+  const syncRecordingSettings = useCallback((settings: CallSettings) => {
+    setJoined((current) => {
+      if (!current || current.call.state !== "active" || current.call.recordingStatus) return current;
+      return { ...current, consent: settings.consentMode, requireConsentConfirmation: needsConfirmation(settings) };
+    });
+  }, []);
   const latest = calls.find((call) => call.id === joined?.call.id);
   const active = joined && { ...joined, call: latest?.recordingStatus || latest?.state === "recording" ? latest : joined.call };
   const [connecting, setConnecting] = useState(false);
@@ -189,7 +194,7 @@ export function useCallController(client: CallsApiClient, rtc?: CallRtcAdapter) 
         call: grant.call,
         consent: grant.consent,
         canRecord: grant.canRecord && !!client.confirmConsent,
-        requireConsentConfirmation: grant.requireConsentConfirmation,
+        requireConsentConfirmation: grant.requireConsentConfirmation && grant.consent !== "off",
       });
       if (grant.recordingFailed) setError("Recording didn’t start. The call is still connected.");
       setConnecting(false);
@@ -259,19 +264,19 @@ export function useCallController(client: CallsApiClient, rtc?: CallRtcAdapter) 
     adjusting,
     output,
     outputs,
+    syncRecordingSettings,
     async confirmConsent() {
-      if (!active?.requireConsentConfirmation || !active.canRecord || !client.confirmConsent || adjusting) return;
+      if (!active?.canRecord || !client.confirmConsent || adjusting) return;
       if (active.call.state !== "active" || active.call.recordingStatus) return;
-      const { call, consent } = active;
+      const current = connection.current;
+      if (current?.id !== active.call.id) return;
       setAdjusting(true);
       setError("");
-      try {
-        const updated = await client.confirmConsent(call.id, consent);
-        if (connection.current?.id === call.id) setJoined({ ...active, call: updated });
-      } catch {
-        if (connection.current?.id === call.id) setError("Recording didn’t start. Try again.");
-      } finally {
-        if (connection.current?.id === call.id) setAdjusting(false);
+      const result = await requestRecording(active, client.confirmConsent.bind(client), current.abort.signal);
+      if (result && current === connection.current) {
+        setJoined(result.active);
+        setError(result.error);
+        setAdjusting(false);
       }
     },
     canConnect: !!rtc && !ending,
