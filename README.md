@@ -1,88 +1,115 @@
-# comms-hub
+# Comms Hub
 
-Modular, self-hostable, headless omnichannel communications hub with a typed REST + SSE API, fail-closed outbound safety engine, Mac Edge Worker for macOS-bound channels (iMessage), and pluggable channel adapters.
+**Run one self-hosted inbox for 11 channels.** Search across conversations, see who needs a reply and prepare an answer from the web dashboard, the CLI or an AI agent using MCP. Every outgoing message goes through the same fail-closed safety gate. Give contractors a separate workspace for just the conversations you share.
 
-Built to power **BT3 Mobile & Web**, custom frontends/dashboards, and AI agent CLIs/MCP servers over one unified contract (`@comms-hub/contracts`).
+One Node process stores messages in SQLite with full-text search. You choose the channels, credentials and storage location. Every channel starts disabled. You can try the inbox without connecting an account.
 
-## Architecture
-
-- **`@comms-hub/contracts`**: Zero-dependency, Hermes/React-Native-safe TypeScript wire contract (`msgschema/2`, `ChannelAdapter`, `GateVerdict`, REST + SSE client, client-grouping & "Needs You" helpers).
-- **`@comms-hub/adapter-sdk`**: Plugin authoring utilities (backoff, phone/email normalization, cursor store, reusable `runAdapterConformanceSuite`), a generic `MatrixAdapter` for any bridged protocol, and the config-only `HttpBridgeAdapter`.
-- **`@comms-hub/core`**: Lightweight Node 22+ daemon using built-in `node:sqlite` (WAL + FTS5), central fail-closed Outbound Policy Engine, contact/client router, media/Whisper pipeline, Tailscale/Cloudflare Access auth, and SSE event broker.
-- **`packages/adapters/*`**: Strictly isolated adapters for **WhatsApp** (`mautrix`/`wa-shim`), **Instagram** (Matrix), **Slack** (session bridge), **Gmail** (multi-account OAuth API), **Upwork** (rooms/stories), and **iMessage** (Mac Edge pinned `imsg` or optional `imessage-rs`).
-- **`packages/edge-mac`**: Single macOS LaunchAgent hosting Mac-affinity adapters (iMessage) with durable outbox pull and offline queuing.
-- **`packages/cli`**: Thin `comms-hub` CLI + stdio MCP server over the Hub API.
-- **`packages/react`**: Headless React 19 hooks (`CommsHubProvider`, resumable SSE, optimistic reactions/edits/deletes, fail-closed `useComposer`).
-- **`packages/web`**: Composable **Base UI (`@base-ui/react`) + shadcn/ui** web inbox and reusable component blocks (`src/components/comms/`) supporting dynamic channels, emoji reactions, inline edits/deletes, voice notes, Gmail actions, and offline `?demo=1` mode.
-- **`packages/dashboard`**: Same-origin BFF that serves `@comms-hub/web` (or any custom SPA via `--public-dir <dir> --spa`) while keeping Hub bearer credentials server-side.
+[Quickstart](#quickstart) · [Channel capabilities and risks](docs/channel-matrix.md) · [Migrate from CommsKit](docs/migrating-from-comms-kit.md) · [Integrations](docs/integrations.md)
 
 ## Quickstart
 
-```bash
+Run commands from the repository root with **Node 22.18+** and npm. Choose one column. Docker needs Compose 2.24+ and uses Node on the host for the one-time setup.
+
+| | Docker Compose | Local Node + CLI | Offline demo |
+| --- | --- | --- | --- |
+| First time | `npm ci && npm run cli -- init --yes` | `npm ci && npx --no-install comms-hub init` | `npm --prefix packages/web ci` |
+| Start | `docker compose up` | Load the generated environment below, then `npm run start` | `npm run web:dev` |
+| Try it | [Open the inbox](http://127.0.0.1:4741) | Run `comms-hub doctor` in a second terminal | [Open sample conversations](http://localhost:5173/?demo=1) |
+| What runs | Hub and dashboard | Hub API, optional dashboard | Fictional data in the browser, no Hub or accounts |
+
+`init` creates private `comms.config.json` and `.env` files (mode 0600) and refuses to overwrite either. Keep both out of version control. The demo needs the local development server. The web dashboard supports desktop and mobile browsers. This checkout does not ship an offline PWA.
+
+### Run locally
+
+For a fresh checkout, run these commands in a POSIX shell. If you already ran the setup in the table, skip `npm ci` and `comms-hub init`. Load only a trusted, shell-compatible `.env`, such as the one just generated.
+
+```sh
 npm ci
-cp comms.config.example.json comms.config.json
-export COMMS_HUB_TOKEN="$(openssl rand -hex 32)"
-COMMS_HUB_CONFIG=comms.config.json npm run start
+export PATH="$PWD/node_modules/.bin:$PATH"
+comms-hub init
+set -a
+. ./.env
+set +a
+npm run start
 ```
 
-Verify a change with `npm run lint && npm run typecheck && npm test`. CI also type-checks and builds the web app.
+Wait for the listening address. In a **second terminal** in the same directory, connect the CLI to the running Hub. `doctor` needs the server online.
 
-## Use only what you need
-
-Every channel is off until you enable it in `comms.config.json`, and sending stays off until `allowSends` is `true`. [docs/integrations.md](docs/integrations.md) covers channel selection, Google permissions, fast sync, MCP, REST and OpenAPI, webhooks, custom frontends and the Mac dashboard service (`ops/mac/install-dashboard.sh`).
-
-### Notify agents and apps
-
-Use **Channels & Bridges → Webhooks** to [subscribe to incoming messages](docs/integrations.md#notify-an-agent-or-app) across all channels or filter by channel, account, client, thread, sender, conversation type, attachment or keyword. Test a paused subscription with sample data. Agents without a public URL can [poll individual message receipts](docs/integrations.md#catch-up-without-a-public-endpoint) through MCP or REST and resume after downtime.
-
-### Work with contractors
-
-Give a contractor their own page, and tools for their AI app, with only the conversations you choose. They write drafts, and nothing is sent until you approve it, or you let a person you trust, and their AI app, send on their own. See [Contractor access](docs/integrations.md#contractor-access) for the setup, including [MCP with Cloudflare Access](docs/integrations.md#connect-a-contractors-ai-app).
-
-### Build a custom dashboard or frontend
-
-Run the built-in Base UI + shadcn web app or build your own UI on `@comms-hub/react` and `@comms-hub/contracts`:
-
-```bash
-npm --prefix packages/web ci && npm run web:build
-npm run web:dev   # offline demo at http://localhost:5173/?demo=1
-npm run web:serve # serve dist/ behind @comms-hub/dashboard BFF
+```sh
+export PATH="$PWD/node_modules/.bin:$PATH"
+set -a
+. ./.env
+set +a
+comms-hub doctor
+comms-hub recent
 ```
 
-See [docs/custom-frontends.md](docs/custom-frontends.md) for CSS-variable theming, composable UI blocks, headless `@comms-hub/react` hooks, and `--public-dir` SPA serving.
+An empty inbox is expected before the first sync. To add the dashboard, run `npm --prefix packages/web ci && npm run web:build && npm run web:serve` in the second terminal. The same CLI setup works against a local Compose instance.
 
-## Cached digest
+**Keep port 4741 private.** The dashboard adds the owner's bearer token to API requests. Anyone who can reach it can act as the owner. The Hub listens on `127.0.0.1:4740` by default. Check liveness with `curl http://127.0.0.1:4740/healthz`. Use authenticated `GET /api/health` for channel details.
 
-Use the normal hub bearer credential for `GET /api/digest` or call `client.digest()`. The endpoint reads SQLite thread summaries, latest messages and stored channel health. It makes no upstream requests. `Server-Timing` reports digest processing in milliseconds.
+## Connect a channel
 
-| Parameter | Default | Meaning |
-| --- | --- | --- |
-| `hours` | 24 | Look back this many hours, up to 8760 |
-| `channels` | All enabled | Comma-separated channel IDs |
-| `since` | 0 | Only include messages newer than this epoch millisecond within the window |
-| `includeGroups` | false | Expand group chatter. The response always includes the full group count |
-| `includeAnswered` | false | Include conversations where the owner sent the last message |
-| `limit` | 100 | Maximum per section, from 1 through 1000 |
+1. Check the [channel matrix](docs/channel-matrix.md) for transport requirements and terms of service. **Unofficial bridges can lead to account restrictions or bans.** This repository tests with fake transports. Treat live operation as unverified, particularly for experimental channels.
+2. Follow [channel setup](docs/integrations.md#modular-channel-selection). Set one channel's `enabled` to `true` in `comms.config.json`. Put credentials in the environment variables named by its `*Env` fields. See the [example config](comms.config.example.json). Keep `allowSends` off while checking reads.
+3. Restart the local Hub with the updated environment, or run `docker compose up -d --force-recreate hub`. Run `comms-hub doctor` and compare `comms-hub recent` with the source inbox. A bridge on the host needs an address reachable **from the container**.
+4. Before enabling `allowSends`, stop other senders for that account. Group sends also need `allowGroupSends` where supported. Start with a conversation you control.
 
-`items` contains direct conversations, mentions and asks. `alerts` contains automated notices. The digest excludes muted, snoozed and deleted conversations. Channel counts cover the window before filtering. The item timestamp uses epoch seconds. The cursor and health timestamps use epoch milliseconds. A disconnected adapter or a sync older than ten minutes sets `stale`.
+| Channels | Connection and limits |
+| --- | --- |
+| WhatsApp, Instagram, Slack | Unofficial bridges. WhatsApp supports Matrix or wa-shim, Instagram uses Matrix, and Slack uses a session bridge. |
+| Gmail, Google Chat | Google APIs. Gmail supports multiple OAuth mailboxes. Google Chat uses a user token and is experimental. |
+| iMessage, Upwork | iMessage needs a Mac or compatible daemon. Upwork uses a bridge or edge worker for room messages, with text-only sends. |
+| Calls, Instantly | Calls imports transcripts read-only. Instantly replies to received lead email. |
+| Telegram, Chatwoot | Experimental bot updates or HTTP bridge for Telegram. Chatwoot supports customer replies, private notes and conversation status. |
 
-## Channel setup
+Moving an existing account? Follow the [CommsKit migration guide](docs/migrating-from-comms-kit.md) for command equivalents, offline JSONL import and the single-writer handover.
 
-1. Set WhatsApp `mode` to `matrix` or keep `wa-shim`. Set the Matrix homeserver URL and the environment references in [the example](comms.config.example.json). Configure the management room, bot Matrix ID and comma-separated self puppet IDs. For hosts without private DNS, `homeserverAddress` selects a private IP while HTTPS verifies the original hostname.
-2. Enable Instagram after the owner signs in through the bridge. The hub reads joined Instagram portals without typing indicators or read receipts. It reports a degraded state if there are no portals. Keep sends disabled unless the hub is the sole writer. Gated sends check the bot login, reserve one of 40 writes per rolling day, enforce a 20-second gap and persist restriction holds for 24 hours in `instagram-guard.json` beside the database.
-3. Add each Gmail mailbox to `channels.gmail.accounts` with `email`, a stable `accountId`, `clientIdEnv`, `clientSecretEnv` and `refreshTokenEnv`. Store the referenced values in a private environment file.
-4. For Upwork on a separate host, set `mode` to `edge`. Install the persistent user service from [ops/agent-box-01](ops/agent-box-01) beside a checkout at `~/.local/opt/comms-hub-upwork` with production dependencies. Set `COMMS_HUB_URL` and `COMMS_HUB_EDGE_TOKEN` (and `UPWORK_ALLOW_SENDS=1` / `UPWORK_ALLOW_GROUP_SENDS=1` when outbound sends are enabled) in a mode-600 `~/.config/comms-hub/upwork.env`. The worker polls the Upwork outbox every 2.5s using a crash-safe ledger and direct `mcp2cli` streamable sends against the box OAuth lane, and reads the 100 most recent rooms through `mcp-bridge` each minute without signaling Mac Edge connectivity.
-5. Keep `edge-mac` until the Rust daemon is ready. Set its credential and change `channels.imessage.backend` to `imessage-rs` to route reads and gated sends to the daemon. It accepts bearer-authenticated `GET /health`, `GET /chats?limit=N`, `GET /chats/:chatId/messages?limit=N&since=MS` and `POST /send`. The runner accepts imsg-style chat and message arrays or wrapped lists. Sends use `chatId`, `text` and `clientRequestId` and require a positive acknowledgment.
+## Work from the terminal
 
-## Connect any other platform
+Use `comms-hub --help` for flags or substitute `npm run --silent cli --` for `comms-hub` with the same environment. These commands read the Hub's stored data.
 
-Any other channel id can connect through a Matrix bridge (`mode: "matrix"`), an HTTP bridge in any language (`"http-bridge"`), push webhooks (`"webhook"`), a remote edge worker (`"edge"`) or an in-process JS/TS plugin (`"plugin"`). Each channel reports `displayName`, `transport` and `displayMeta` in `/api/health`, so frontends can render it without a hard-coded channel list. See [docs/plugins-and-bridges.md](docs/plugins-and-bridges.md) for the config and the HTTP contract.
+```sh
+comms-hub digest --hours 8 --channels slack,gmail --json
+comms-hub recent --limit 10
+comms-hub find "launch date"
+comms-hub receipts --json
+```
 
-## Watchdog
+`digest` summarizes conversations and alerts without contacting providers. Check for stale channels before acting. Use `--include-groups` or `--include-answered` to expand the default summary. Use `read <threadId>` for history. `receipts` returns a checkpoint for incoming messages. Save the cursor after processing each page and resume with `receipts --since N`. Start at 0 for all retained receipts.
 
-Install [the watchdog units](ops/core-ops-01) in the hub user's systemd directory. Run `systemctl --user daemon-reload` and `systemctl --user enable --now comms-hub-watchdog.timer`. It checks the loopback health endpoint every five minutes and writes `health.json` and transition-only `watchdog.log` under `~/.local/state/comms-hub`. It restarts an unreachable hub or one with every local cloud poll stalled for more than ten minutes. Restarts are at least 30 minutes apart and limited to two in six hours. An authorization failure or a sleeping edge alone never triggers a restart.
+### Review before sending
 
-## License
+1. Run `comms-hub prepare <threadId> --text "Draft text"`. For files, first run `comms-hub upload <threadId> <filePath>` and add `--attachments <id>` to prepare. Neither command sends the message.
+2. Review the destination, exact text, files and policy findings. The gate checks for secrets, contact holds, newer messages, restricted recipients, style, money and duplicates. A check that errors blocks the send. Prepare again if the draft changes.
+3. Only after approval, use the returned draft ID and SHA-256 text hash with `comms-hub send <draftId> --hash <textHash> --request-id <uuid>`. The CLI generates a UUID if omitted. For retries, supply the same UUID for the same operation. If delivery is uncertain, check the destination and outbox before taking further action.
 
-[MIT](LICENSE)
+`react <messageId> <emoji>`, `edit <messageId> --text "..."` and `delete <messageId>` are **live actions** on supported channels. Use Hub message IDs from a thread read.
 
+## Connect agents and apps
+
+| Goal | Start here |
+| --- | --- |
+| Give an owner agent MCP tools | Run `comms-hub mcp` over stdio or connect to `http://127.0.0.1:4740/api/mcp` with bearer auth. Try `comms_digest`, `comms_read_thread` and `comms_search`. Writes use `comms_prepare_message` and `comms_send_message`. [MCP configuration](docs/integrations.md#mcp) |
+| Build a REST client | Fetch [OpenAPI 3.1](docs/integrations.md#rest-and-openapi-31) from `GET /api/openapi.json`. Subscribe to `GET /api/events` for server-sent events. Use [durable receipts](docs/integrations.md#catch-up-without-a-public-endpoint) to recover after downtime. |
+| Notify a service | Create a paused, metadata-only [webhook](docs/integrations.md#notify-an-agent-or-app). Verify signatures with a sample delivery before enabling it. |
+| Share selected conversations | Set up [contractor access](docs/integrations.md#contractor-access) with a separate listener and Cloudflare Access application. Contractors can submit drafts for approval. Direct sending and AI sending require separate permission. Keep the owner token private. |
+| Extend the Hub | Build a [custom frontend](docs/custom-frontends.md) using the typed client and React hooks, or [add a plugin or bridge](docs/plugins-and-bridges.md). |
+
+```sh
+curl -fsS -H "Authorization: Bearer $COMMS_HUB_TOKEN" http://127.0.0.1:4740/api/openapi.json
+```
+
+## Operate and develop
+
+- **Storage** lives under `./data` for a local install or `/data` in the Compose volume `hub-data`. Back up SQLite and media together while the Hub is stopped. Protect backups like the inbox itself.
+- **Classification** accepts exact domains in `classification.promoDomains`, full addresses in `automatedSenders` and client IDs in `partnerClientIds`. See the [configuration example](comms.config.example.json).
+- **Services** include an optional [Mac dashboard](docs/integrations.md#keep-the-dashboard-running-on-a-mac), [Upwork worker](ops/linux/comms-hub-upwork.service) and [watchdog timer](ops/watchdog/comms-hub-watchdog.timer). Review the [Linux installer](ops/linux/install.sh) before use. It removes remote files absent from the source checkout.
+- **Contributing** starts with the [architecture boundaries](docs/adr/0001-architecture-and-boundaries.md). Use fake transports and fictional data. The scrub check scans tracked paths and current contents, excluding untracked files and Git history.
+
+```sh
+npm ci && npm --prefix packages/web ci
+npm run lint && npm run typecheck && npm test && npm run scrub:check
+```
+
+[MIT license](LICENSE)

@@ -5,7 +5,7 @@ import { createHubServer } from "./server/http.ts";
 import { shutDown } from "./server/shutdown.ts";
 import { CommsHub } from "./supervisor/hub.ts";
 
-// WARNING: Keep this under systemd's 90 s stop limit and the 45 s that ops/core-ops-01/watchdog.ts gives a restart.
+// WARNING: Keep this under systemd's 90 s stop limit and the 45 s that ops/watchdog/watchdog.ts gives a restart.
 const SHUTDOWN_LIMIT_MS = 40_000;
 
 async function main(): Promise<void> {

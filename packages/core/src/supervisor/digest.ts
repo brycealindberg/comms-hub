@@ -185,11 +185,5 @@ export function buildDigest(store: SqliteStore, config: CommsHubConfig, now: num
       item.decision = decision;
     }
   }
-  result.items.sort((a, b) => {
-    const pa = a.decision?.priority ?? 2;
-    const pb = b.decision?.priority ?? 2;
-    if (pa !== pb) return pa - pb;
-    return b.ts - a.ts;
-  });
   return result;
 }

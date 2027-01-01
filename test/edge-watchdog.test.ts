@@ -5,7 +5,7 @@ import { IMessageAdapter } from "@comms-hub/adapter-imessage";
 import { UpworkAdapter, UPWORK_MANIFEST } from "@comms-hub/adapter-upwork";
 import { createHealthSnapshot } from "@comms-hub/adapter-sdk";
 import { createMemoryHub } from "@comms-hub/core";
-import { evaluateHealth, probeHealth } from "../ops/core-ops-01/watchdog.ts";
+import { evaluateHealth, probeHealth } from "../ops/watchdog/watchdog.ts";
 
 test("imessage-rs HTTP runner uses ms cursors, opaque chat ids and idempotent POST", async () => {
   const calls: string[] = [];

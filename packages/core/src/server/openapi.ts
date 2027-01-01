@@ -1,7 +1,10 @@
 import {
   WEBHOOK_FILTER_SCHEMA, WEBHOOK_PAYLOAD_MODE_SCHEMA,
+  CARD_ACTIONS,
+  CLAIM_ASSIGNEE_TYPES, DEFAULT_CLAIM_TTL_MS, MAX_CLAIM_TTL_MS,
   CONTACT_ROLES,
   DECISION_ACTIONS,
+  DECISION_OWNERS,
   NOISE_KINDS,
   THREAD_ACTIONS,
   WEBHOOK_EVENT_TYPES,
@@ -45,7 +48,39 @@ const confirmations = obj({
   "newChatTo?": str,
 });
 
+const actionTarget = { action: oneOf(CARD_ACTIONS), receiptId: str };
+const actionResult = {
+  ...actionTarget, ok: { const: true }, threadId: nullable("string"), idempotent: bool,
+  "snoozedUntil?": epochMs, "mutedHandle?": str, "undoDescriptor?": str,
+};
+
 const SCHEMAS: Readonly<Record<string, Schema>> = {
+  SignActionsRequest: obj({
+    cardId: str, "ttlSeconds?": { ...int, minimum: 1, maximum: 2592000, default: 86400 },
+    items: { ...list(obj({ ...actionTarget, "threadId?": nullable("string") })), minItems: 1, maxItems: 100 },
+  }),
+  SignActionsResponse: obj({
+    ok: { const: true }, descriptors: list(obj({
+      ...actionTarget, threadId: nullable("string"), cardId: str, actionId: str, descriptor: str,
+      expiresAt: { ...int, description: "Epoch seconds." },
+    })),
+  }),
+  ExecuteActionRequest: {
+    ...obj({
+      action: oneOf(["skip", "mark_handled", "mute_sender", "unmute_sender", "snooze"]), descriptor: str,
+      "cardId?": str, "idempotencyKey?": { ...str, pattern: "^[A-Za-z0-9._:-]{1,200}$" },
+      "snoozeUntil?": { oneOf: [epochMs, { ...str, format: "date-time" }], description: "Within the next 366 days." },
+    }),
+    if: { properties: { action: { const: "snooze" } } }, then: { required: ["snoozeUntil"] },
+  },
+  ExecuteActionResponse: obj(actionResult),
+  ExecuteActionBatchRequest: obj({ items: { ...list(ref("ExecuteActionRequest")), minItems: 1, maxItems: 50 } }),
+  ExecuteActionBatchResponse: obj({
+    ok: { const: true }, results: list({ oneOf: [
+      obj({ index: int, ...actionResult }),
+      obj({ index: int, ok: { const: false }, status: int, code: str, message: str }),
+    ] }),
+  }),
   Error: obj({ code: str, message: str, "details?": anyObject }),
   Attachment: obj({
     id: str, "externalId?": nullable("string"), "name?": nullable("string"), "mime?": nullable("string"),
@@ -60,11 +95,21 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     reactions: list(obj({ key: str, "emoji?": str, sender: str, "senderId?": nullable("string"), "ts?": epochMs })),
     attachments: list(ref("Attachment")), truncated: bool, "more?": nullable("string"), "extra?": anyObject,
   }),
+  ThreadClaim: obj({
+    threadId: str, assignee: str, assigneeType: oneOf(CLAIM_ASSIGNEE_TYPES),
+    claimedAt: epochMs, expiresAt: epochMs, note: nullable("string"), issueRef: nullable("string"),
+  }),
+  ClaimThreadRequest: obj({
+    assignee: { ...str, minLength: 1 }, assigneeType: oneOf(CLAIM_ASSIGNEE_TYPES),
+    "ttlMs?": { ...int, minimum: 1, maximum: MAX_CLAIM_TTL_MS, default: DEFAULT_CLAIM_TTL_MS },
+    "note?": str, "issueRef?": str, "force?": { ...bool, description: "Only a human can take over an active claim." },
+  }),
+  ReleaseThreadClaimRequest: obj({ "assignee?": str, "force?": bool }),
   ThreadDecision: obj({
     threadId: str, evaluatedMessageId: str, policyVersion: str,
     tier: oneOf(["deterministic", "fast_model", "deep_model"]), action: oneOf(DECISION_ACTIONS),
     priority: { type: "integer", minimum: 0, maximum: 3 }, confidence: num,
-    owner: oneOf(["bryce", "agent", "team", "other", "none"]), reason: str, signals: list(str),
+    owner: oneOf(DECISION_OWNERS), reason: str, signals: list(str),
     "suggestedReplyIntent?": nullable("string"), "followUpAt?": nullable("integer"),
     "modelId?": nullable("string"), latencyMs: num, createdAt: epochMs, "updatedAt?": epochMs,
   }),
@@ -95,16 +140,18 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     totalUnread: int, totalNeedsReply: int, "totalNeedsYou?": int, "noiseCount?": int,
   }),
   OutboxRecord: obj({
+    "stale?": { const: true }, "staleWarning?": str,
     draftId: str, clientRequestId: nullable("string"), threadId: str, channel: str, targetHost: str,
     state: oneOf(["prepared", "queued", "dispatching", "sent", "uncertain", "failed_before_send", "denied"]),
     text: str, textHash: str, externalMessageId: nullable("string"), error: nullable("string"),
     createdAt: epochMs, updatedAt: epochMs, "kind?": oneOf(["text", "voice"]), "subject?": nullable("string"),
-    "cc?": list(str), "attachmentIds?": list(str), "replyMode?": oneOf(["reply", "reply_all", "forward_draft"]),
+    "cc?": list(str), "attachmentIds?": list(str), "replyMode?": oneOf(["reply", "reply_all", "forward_draft", "private_note"]),
     "source?": nullable("string"), "verdict?": ref("GateVerdict"), "expiresAt?": epochMs,
     "newChatTo?": str,
   }),
   ThreadMessages: obj({
     thread: ref("Thread"), messages: list(ref("Message")), pendingOutbox: list(ref("OutboxRecord")),
+    "deliveryFailures?": list(ref("OutboxRecord")),
     complete: bool, truncated: bool, more: nullable("string"),
   }),
   MarkReadRequest: obj({ "seenMessageId?": str }),
@@ -114,7 +161,7 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     "labels?": list(str), "noiseKind?": orNull(oneOf(NOISE_KINDS)), "clearManualOverride?": bool,
   }),
   ThreadActionRequest: obj({
-    action: oneOf(THREAD_ACTIONS), "label?": str, "subject?": str, "text?": str, "to?": list(str),
+    action: oneOf(THREAD_ACTIONS), "status?": str, "label?": str, "subject?": str, "text?": str, "to?": list(str),
     "replyToId?": str,
   }),
   ThreadActionResponse: obj({
@@ -136,7 +183,7 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     },
     "sinceMessageId?": nullable("string"), "kind?": oneOf(["text", "voice"]),
     "voicePreset?": str, "expressive?": bool, "profileId?": str,
-    "replyMode?": oneOf(["reply", "reply_all", "forward_draft"]), "excludeRecipients?": list(str), "source?": str,
+    "replyMode?": oneOf(["reply", "reply_all", "forward_draft", "private_note"]), "excludeRecipients?": list(str), "source?": str,
   }),
   NewChatOption: obj({
     channel: str, available: bool, reason: nullable("string"), address: nullable("string"),
@@ -144,7 +191,7 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
   }),
   PrepareNewChatRequest: obj({
     channel: str, "contactId?": str, "address?": str, "accountId?": str, text: str, "subject?": nullable("string"),
-    "attachmentIds?": list(str), "profileId?": str, "source?": str,
+    "attachmentIds?": list(str), "sinceMessageId?": nullable("string"), "profileId?": str, "source?": str,
   }),
   PrepareNewChatResponse: {
     allOf: [ref("PrepareMessageResponse"), obj({ address: str, accountId: str, newChat: bool })],
@@ -162,6 +209,7 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     "confirmations?": confirmations,
   }),
   ContractorDraft: obj({
+    "stale?": { const: true }, "staleWarning?": str,
     id: str, personId: str, personName: str, threadId: str, threadTitle: str, channel: str, text: str,
     files: {
       ...list(obj({ id: str, name: str, size: int })), description: "Files that go out with it. Open one with GET /api/attachments/{id}.",
@@ -286,6 +334,7 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     identities: list(ref("ContactIdentity")), updatedAt: epochMs,
   }),
   UpsertContactRequest: obj({
+    "expectedUpdatedAt?": orNull(epochMs),
     "id?": str, displayName: str, "clientId?": nullable("string"), "clientIds?": list(str),
     "role?": orNull(oneOf(CONTACT_ROLES)), "roleTitle?": nullable("string"), "doNotContact?": bool,
     "vipHold?": bool, identities: list(ref("ContactIdentity")),
@@ -317,6 +366,9 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
   }),
   WebhookFilters: WEBHOOK_FILTER_SCHEMA,
   Webhook: obj({
+    "health?": obj({
+      consecutiveFailures: int, lastSuccessAt: nullable("integer"), lastFailureAt: nullable("integer"), deadLetterCount: int,
+    }),
     "filters?": ref("WebhookFilters"), "payloadMode?": WEBHOOK_PAYLOAD_MODE_SCHEMA,
     id: str, url: { type: "string", format: "uri" }, events: webhookEvents, enabled: bool,
     description: nullable("string"), hasSecret: bool, createdAt: epochMs, updatedAt: epochMs,
@@ -334,6 +386,7 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     "description?": nullable("string"),
   }),
   WebhookDelivery: obj({
+    "replayable?": bool,
     id: str, webhookId: str, eventType: oneOf([...WEBHOOK_EVENT_TYPES, "webhook.test"]),
     statusCode: nullable("integer"), ok: bool, attempts: int, error: nullable("string"), deliveredAt: epochMs,
     durationMs: int,
@@ -396,6 +449,27 @@ const MCP: OperationOptions = {
 };
 
 const OPERATIONS: readonly Operation[] = [
+  ["get", "/healthz", "getLiveness", "System", "Process liveness", ok, { security: [] }],
+  ["post", "/api/actions/sign", "signActions", "Actions", "Sign card actions", ref("SignActionsResponse"), {
+    body: body(ref("SignActionsRequest")),
+    description: "Bind each receipt to a card and optional thread. Signing never authorizes an outbound send.",
+    responses: { 404: failure("Thread not found."), 503: failure("Signing key unavailable.") },
+  }],
+  ["post", "/api/actions", "executeAction", "Actions", "Execute one signed action", ref("ExecuteActionResponse"), {
+    body: body(ref("ExecuteActionRequest")),
+    description: "Only skip can omit a thread. Sending requires message preparation and a separate send request.",
+    responses: {
+      403: failure("Forbidden action or descriptor mismatch."), 404: failure("Thread not found."),
+      409: failure("Replay or idempotency conflict."), 422: failure("Action cannot be applied."),
+      503: failure("Signing key unavailable."),
+    },
+  }],
+  ["post", "/api/actions/batch", "executeActionBatch", "Actions", "Execute signed actions in order",
+    ref("ExecuteActionBatchResponse"), {
+      body: body(ref("ExecuteActionBatchRequest")),
+      description: "Each item commits independently. Inspect results by index for individual errors. Sends are forbidden.",
+      responses: { 503: failure("Signing key unavailable.") },
+    }],
   ["get", "/api/health", "getHealth", "System", "Hub and channel health", ref("Health")],
   ["get", "/api/openapi.json", "getOpenApi", "System", "This document", anyObject],
   ["get", "/api/events", "streamEvents", "Events", "Live event stream (Server-Sent Events)", null, {
@@ -424,9 +498,23 @@ const OPERATIONS: readonly Operation[] = [
       409: failure("The cursor is ahead of this hub."),
     },
   }],
+  ["get", "/api/claims", "listClaims", "Threads", "List thread claims", obj({ claims: list(ref("ThreadClaim")) }), {
+    params: [query("activeOnly", { ...bool, default: true }), query("assignee", str), query("threadId", str)],
+    responses: { 400: failure("Invalid filter."), 404: failure("Thread not found.") },
+  }],
+  ["post", "/api/threads/{threadId}/claim", "claimThread", "Threads", "Claim a thread or renew a lease",
+    obj({ claim: ref("ThreadClaim") }), {
+      body: body(ref("ClaimThreadRequest")), responses: { 409: failure("Thread already claimed.") },
+    }],
+  ["delete", "/api/threads/{threadId}/claim", "releaseThreadClaim", "Threads", "Release a thread claim",
+    obj({ released: bool }), {
+      description: "Supply the active assignee or force release. Fields in the JSON body override query parameters.",
+      body: body(ref("ReleaseThreadClaimRequest"), false), params: [query("assignee", str), query("force", bool)],
+      responses: { 409: failure("Assignee does not match the active claim.") },
+    }],
   ["get", "/api/threads", "listThreads", "Threads", "List inbox threads", ref("ThreadList"), {
     params: [
-      query("channel", str), query("clientId", str), query("needsReply", bool), query("needsYou", bool), query("unreadOnly", bool),
+      query("channel", str), query("clientId", str), query("needsReply", bool), query("needsYou", bool), query("decisionAction", oneOf(DECISION_ACTIONS)), query("unreadOnly", bool),
       query("includeSnoozed", bool), query("excludeNoise", bool), query("cursor", str), query("limit", int),
     ],
   }],
@@ -589,6 +677,8 @@ const OPERATIONS: readonly Operation[] = [
   ["post", "/api/clients", "upsertClients", "Contacts", "Create or update one or many client routes", ok, {
     body: body({ oneOf: [ref("UpsertClientRequest"), obj({ clients: list(ref("UpsertClientRequest")) })] }),
   }],
+  ["get", "/api/organize", "getOrganizeSettings", "Contacts", "Read client routes and configured muted handles",
+    obj({ clients: list(ref("UpsertClientRequest")), mutedHandles: list(str) })],
   ["post", "/api/organize", "organize", "Contacts", "Re-route and re-label stored threads", ref("OrganizeResponse"), {
     body: body(ref("OrganizeRequest"), false),
   }],
@@ -626,6 +716,9 @@ const OPERATIONS: readonly Operation[] = [
     obj({ ok: { const: true }, id: str })],
   ["post", "/api/webhooks/{webhookId}/test", "testWebhook", "Webhooks", "Send a signed webhook.test event",
     obj({ ok: bool, delivery: ref("WebhookDelivery") })],
+  ["post", "/api/webhooks/{webhookId}/deliveries/{deliveryId}/replay", "replayWebhookDelivery", "Webhooks",
+    "Requeue a failed delivery with the original ID and payload",
+    obj({ ok: { const: true }, deliveryId: str }), { status: 202 }],
   ["get", "/api/webhooks/{webhookId}/deliveries", "listWebhookDeliveries", "Webhooks", "Recent deliveries",
     obj({ deliveries: list(ref("WebhookDelivery")) }),
     { params: [query("limit", { type: "integer", minimum: 1, maximum: 200, default: 50 })] }],
@@ -677,7 +770,7 @@ function buildPaths(): OpenApiDocument["paths"] {
       responses: {
         ...(response && { [options.status ?? 200]: { description: "Success", content: json(response) } }),
         ...(options.body && { 400: failure("Invalid request.") }),
-        401: failure("Missing or invalid credentials."),
+        ...(options.security?.length !== 0 && { 401: failure("Missing or invalid credentials.") }),
         ...(pathParams.length > 0 && { 404: failure("Not found.") }),
         ...options.responses,
       },
@@ -706,7 +799,7 @@ export function buildOpenApiDocument(version: string): OpenApiDocument {
           description:
             "Verify X-Comms-Hub-Signature-256 as sha256= plus the hex HMAC-SHA256 of the raw body, keyed with the " +
             "signing secret. The body repeats the delivery ID and timestamp, so the signature covers both. Network " +
-            "errors and 5xx responses are retried, up to 3 attempts with the same delivery ID.",
+            "errors, 429 (honoring Retry-After), and 5xx responses are retried, up to 3 attempts with the same delivery ID.",
           security: [],
           parameters: [
             header("X-Comms-Hub-Signature-256", "sha256=<hex>"), header("X-Comms-Hub-Event", "Event type."),

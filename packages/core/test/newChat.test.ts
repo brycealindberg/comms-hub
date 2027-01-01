@@ -125,7 +125,7 @@ const failsWith = (code: string, confirmation?: string) => (err: unknown) => {
 test("lists every channel for a contact, with the account and address or a plain reason, and creates nothing", async (t) => {
   const { hub, contact, sent } = await setup(t);
   contact("c-ada", "Ada", {
-    whatsapp: ADA, gmail: "Ada@Example.test", imessage: "0400 000 000", slack: "U0ADA0001", upwork: "ada", instagram: "ada",
+    whatsapp: ADA, gmail: "Ada@Example.test", imessage: "0491 570 006", slack: "U0ADA0001", upwork: "ada", instagram: "ada",
   });
   const byChannel = Object.fromEntries(hub.newChatOptions({ contactId: "c-ada" }).options.map((o) => [o.channel, o]));
   assert.deepEqual(byChannel.whatsapp, {

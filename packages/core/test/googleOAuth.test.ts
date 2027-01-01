@@ -381,12 +381,15 @@ test("channel catalog lists every channel and connector with its state", async (
     channels: { id: string; enabled: boolean; connected: boolean; setupKind: string; setup: string; channels: string[] }[];
   };
   assert.deepEqual(channels.map((c) => c.id), [
-    "gmail", "whatsapp", "slack", "imessage", "upwork", "matrix", "http-bridge", "webhook", "plugin",
+    "gmail", "whatsapp", "slack", "imessage", "upwork", "calls", "instantly", "telegram", "gchat", "chatwoot",
+    "matrix", "http-bridge", "webhook", "plugin",
   ]);
   assert.ok(channels.every((c) => c.setup.length > 0));
   const byId = Object.fromEntries(channels.map((c) => [c.id, c]));
   assert.equal(byId.gmail!.setupKind, "oauth-google");
   assert.equal(byId.gmail!.enabled, false);
+  assert.equal(byId.calls!.enabled, false);
+  assert.equal(byId.telegram!.enabled, true);
   assert.deepEqual(byId.matrix!.channels, ["instagram", "telegram"]);
   assert.equal(byId.matrix!.enabled, true);
   assert.equal(byId.matrix!.connected, false);

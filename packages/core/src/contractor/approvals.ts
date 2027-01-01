@@ -59,6 +59,7 @@ function toPublic(hub: CommsHub, draft: ContractorDraftRecord): ContractorDraft 
   const recipient = thread?.channel === "gmail" && draft.state === "pending" ? mailRecipient(hub.store, thread) : null;
   return {
     id: draft.id,
+    ...(draft.state === "pending" && hub.queue.draftFreshness(draft)),
     personId: draft.personId,
     personName: draft.personName,
     threadId: draft.threadId,

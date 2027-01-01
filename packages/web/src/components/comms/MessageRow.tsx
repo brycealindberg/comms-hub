@@ -424,7 +424,7 @@ export function MessageRow({
                 size="sm"
                 variant="outline"
                 className={cn(
-                  "min-h-7 rounded-full px-2.5 tabular-nums",
+                  "min-h-8 rounded-full px-2.5 tabular-nums",
                   mine(emoji) && "border-primary/40 bg-accent text-accent-foreground",
                 )}
                 title={list.map((r) => r.sender).join(", ")}
@@ -450,7 +450,7 @@ export function MessageRow({
                 }
               />
             )}
-            <div className="flex max-w-full flex-wrap gap-0.5 opacity-100 sm:opacity-0 sm:group-focus-within:opacity-100 sm:group-hover:opacity-100">
+            <div className="flex max-w-full flex-wrap gap-0.5 opacity-100 sm:[@media(hover:hover)]:opacity-0 sm:[@media(hover:hover)]:group-focus-within:opacity-100 sm:group-hover:opacity-100 [&_button]:min-h-8 [&_button]:min-w-8">
               {canReact && (
                 <>
                   <Button

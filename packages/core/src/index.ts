@@ -7,6 +7,7 @@ export {
   validateConfig,
   type AuthConfig,
   type ChannelConfig,
+  type ClassificationConfig,
   type ClientConfig,
   type CloudflareAccessConfig,
   type CommsHubConfig,
@@ -24,6 +25,8 @@ export {
   type RoutingRuleConfig,
   type ServerConfig,
 } from "./config.ts";
+export { createExtraAdapter } from "./channels/extraAdapters.ts";
+export { QueueService } from "./queue/service.ts";
 export { HubError } from "./errors.ts";
 export {
   ACTION_DESCRIPTOR_VERSION,

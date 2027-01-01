@@ -53,7 +53,7 @@ const THREADS: readonly DemoThread[] = [
     channel: "whatsapp",
     client: NORTHSTAR,
     isGroup: true,
-    decision: ["needs_bryce_today", 1],
+    decision: ["needs_owner_today", 1],
     unread: 2,
     messages: [
       { from: "Maya Okafor", ago: 26 * HOUR, text: "The new dashboard is on staging. Here is how the first screen looks.", more: {
@@ -74,7 +74,7 @@ const THREADS: readonly DemoThread[] = [
     title: "Jonas Weber",
     channel: "whatsapp",
     client: HARBOR,
-    decision: ["needs_bryce_now", 0],
+    decision: ["needs_owner_now", 0],
     unread: 1,
     messages: [
       { from: OWNER, ago: 2 * DAY, text: "Hi Jonas, the intake form is live at https://example.com/intake" },

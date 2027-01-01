@@ -1,4 +1,4 @@
-import type { CommsThread, DecisionAction, ThreadDecision } from "@comms-hub/contracts";
+import { normalizeDecisionAction, type CommsThread, type DecisionAction, type ThreadDecision } from "@comms-hub/contracts";
 
 export interface DecisionBadgeMeta {
   readonly label: string;
@@ -8,10 +8,10 @@ export interface DecisionBadgeMeta {
 
 export function getDecisionBadgeMeta(decision: ThreadDecision | null | undefined): DecisionBadgeMeta | null {
   if (!decision) return null;
-  switch (decision.action) {
-    case "needs_bryce_now":
+  switch (normalizeDecisionAction(decision.action)) {
+    case "needs_owner_now":
       return { label: "P0 Urgent", shortLabel: "P0", variant: "danger" };
-    case "needs_bryce_today":
+    case "needs_owner_today":
       return { label: "P1 Needs you", shortLabel: "P1", variant: "default" };
     case "delegate_or_agent":
       return { label: "P2 Delegate", shortLabel: "P2", variant: "secondary" };
@@ -28,11 +28,12 @@ export function getDecisionBadgeMeta(decision: ThreadDecision | null | undefined
 
 export function shouldShowListDecisionBadge(decision: ThreadDecision | null | undefined): boolean {
   if (!decision) return false;
+  const action = normalizeDecisionAction(decision.action);
   return (
-    decision.action === "needs_bryce_now" ||
-    decision.action === "needs_bryce_today" ||
-    decision.action === "delegate_or_agent" ||
-    decision.action === "waiting_on_other"
+    action === "needs_owner_now" ||
+    action === "needs_owner_today" ||
+    action === "delegate_or_agent" ||
+    action === "waiting_on_other"
   );
 }
 
@@ -49,8 +50,8 @@ export interface FeedbackChoice {
 }
 
 export const DECISION_FEEDBACK_CHOICES: readonly FeedbackChoice[] = [
-  { action: "needs_bryce_now", label: "Urgent" },
-  { action: "needs_bryce_today", label: "Needs me" },
+  { action: "needs_owner_now", label: "Urgent" },
+  { action: "needs_owner_today", label: "Needs me" },
   { action: "fyi_keep", label: "FYI / Done" },
   { action: "defer_snooze", label: "Snooze" },
   { action: "archive_noise", label: "Noise" },

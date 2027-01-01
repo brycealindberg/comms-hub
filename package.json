@@ -29,6 +29,7 @@
     "web:serve": "node packages/dashboard/src/main.ts --public-dir packages/web/dist --spa",
     "edge:mac": "node packages/edge-mac/src/main.ts",
     "cli": "node packages/cli/src/main.ts",
+    "scrub:check": "node scripts/scrub-check.ts",
     "lint": "eslint . --max-warnings 115",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test test/*.test.ts packages/*/test/*.test.ts packages/adapters/*/test/*.test.ts"

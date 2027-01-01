@@ -69,8 +69,9 @@ test("configured direct addresses and mentions promote only matching group messa
     ["Hey ALEX, ready?", false], ["Hi A.J.! Ready?", false], ["Alex thoughts?", false],
     ["@LEAD ready?", true], ["FYI (@team.lead)", true], ["Hi @李!", true],
   ]);
-  assert.deepEqual(digest.groups.map(i => i.text), [
-    "Malex, ready?", "Hi AxJy! Ready?", "FYI @teamXlead", "@leader ready?", "mail@lead", "@Alex, ready?",
+  assert.deepEqual(digest.groups.map(i => [i.text, i.decision?.priority]), [
+    ["Malex, ready?", 1], ["Hi AxJy! Ready?", 1], ["@leader ready?", 1], ["@Alex, ready?", 1],
+    ["FYI @teamXlead", 3], ["mail@lead", 3],
   ]);
 });
 

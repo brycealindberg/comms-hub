@@ -1,9 +1,14 @@
 import { randomUUID } from "node:crypto";
+import { readFile, stat } from "node:fs/promises";
+import { basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   CommsHubApiError,
   CommsHubClient,
   MSGSCHEMA_VERSION,
+  DECISION_ACTIONS,
+  normalizeDecisionAction,
+  MAX_MESSAGE_FILE_BYTES,
   THREAD_ACTIONS,
   type ReplyMode,
   formatRelativeAge,
@@ -26,6 +31,7 @@ import {
 } from "@comms-hub/contracts";
 import type { ChannelCatalogResponse } from "../../core/src/server/authRoutes.ts";
 import { hubRequest, openInBrowser, runGoogleAuth, runHubGoogleAuth, type HubTarget } from "./authGoogle.ts";
+import { diagnostics, initialize } from "./setup.ts";
 import { runStdioMcpServer } from "./mcp.ts";
 
 export const DEFAULT_HUB_URL = "http://127.0.0.1:4740";
@@ -80,6 +86,19 @@ const GLOBAL_FLAGS: Readonly<Record<string, FlagSpec>> = {
 const COMMAND_FLAGS: Readonly<Record<string, Readonly<Record<string, FlagSpec>>>> = {
   health: {},
   doctor: {},
+  init: { dir: { type: "string" }, owner: { type: "string" }, yes: { type: "boolean", alias: "y" }, "non-interactive": { type: "boolean" } },
+  digest: {
+    hours: { type: "string" }, channels: { type: "string" }, limit: { type: "string" },
+    "include-groups": { type: "boolean" }, "include-answered": { type: "boolean" },
+  },
+  recent: { channel: { type: "string" }, limit: { type: "string" } },
+  find: { channel: { type: "string" }, limit: { type: "string" } },
+  receipts: { since: { type: "string" }, limit: { type: "string" }, channel: { type: "string" } },
+  upload: { mime: { type: "string" } },
+  react: { remove: { type: "boolean" } },
+  edit: { text: { type: "string" } },
+  delete: {},
+  feedback: { note: { type: "string" } },
   threads: {
     channel: { type: "string" },
     client: { type: "string" },
@@ -105,6 +124,7 @@ const COMMAND_FLAGS: Readonly<Record<string, Readonly<Record<string, FlagSpec>>>
     to: { type: "string" }, "reply-to": { type: "string" },
   },
   prepare: {
+    attachments: { type: "string" },
     voice: { type: "boolean" },
     expressive: { type: "boolean" },
     "voice-preset": { type: "string" },
@@ -421,7 +441,7 @@ export function formatHealthReport(
     }
     lines.push("");
     if (issues.length === 0) {
-      lines.push("Diagnostics: all checks passed.");
+      lines.push("Diagnostics: no channel issues detected.");
     } else {
       lines.push(`Diagnostics (${issues.length} issue(s)):`);
       for (const issue of issues) {
@@ -671,7 +691,19 @@ Usage:
 
 Commands:
   health                                          Show hub, Mac Edge, and channel health table
-  doctor                                          Run health table plus diagnostic checks
+  init [--dir path] [--owner name] [--yes]        Generate private config and .env with sends off
+  doctor                                          Check configuration, credentials, Hub and writers
+  digest [--hours N] [--channels a,b] [--limit N] Summarize cached activity
+         [--include-groups] [--include-answered]
+  recent [--channel ch] [--limit N]               Recent threads and latest message previews
+  find <query> [--channel ch] [--limit N]         Search message text
+  receipts [--since cursor] [--limit N] [--channel ch]  Omit cursor to checkpoint, use 0 for all
+  upload <threadId> <filePath> [--mime type]      Stage a file without sending
+  react <messageId> <emoji> [--remove]            Add or remove a reaction
+  edit <messageId> --text "..."                   Edit a sent message
+  delete <messageId>                              Delete a sent message
+  feedback <threadId> <action> [--note "..."]     Record a decision
+         ${DECISION_ACTIONS.join(", ")}
   threads [--channel <ch>] [--client <id>]        List unified inbox threads
           [--needs-you] [--unread] [--include-snoozed] [--limit N] [--cursor <c>]
   read <threadId> [--limit N] [--before <c>]      Read msgschema/2 thread history + pending outbox
@@ -681,10 +713,10 @@ Commands:
   rewrite <threadId> --text "..." [--profile <id>] [--instruction "..."]
   action <threadId> <action> [--label "..."] [--subject "..."] [--text "..."] [--to "..."] [--reply-to <id>]
          ${THREAD_ACTIONS.join(", ")}
-  prepare <threadId> --text "..."                 Dry-run outbound policy gate (never sends)
+  prepare <threadId> [--text "..."] [--attachments id,id]                 Dry-run outbound policy gate (never sends)
           [--since <msgId>] [--subject "..."] [--reply-to <msgId>]
           [--voice] [--expressive] [--voice-preset <id>] [--profile <id>]
-          [--reply-mode reply|reply_all|forward_draft] [--exclude-recipients "..."]
+          [--reply-mode reply|reply_all|forward_draft|private_note] [--exclude-recipients "..."]
           [--cc "a@b,c@d"] [--voice-clone] [--source "..."]
   send <draftId> --hash <textHash>                Execute prepared draft via Hub policy gate
        [--request-id <uuid>] [--money-ok] [--dev-ok] [--resend-ok] [--race-ok]
@@ -992,17 +1024,132 @@ export async function runCli(
         return 0;
       }
 
-      case "health":
+      case "init": {
+        if (parsed.positionals.length) throw new CliUsageError("Usage: comms-hub init [--dir path] [--owner name] [--yes]");
+        const files = await initialize(
+          getStringFlag(parsed.flags, "dir") ?? ".", getStringFlag(parsed.flags, "owner"),
+          Boolean(process.stdin.isTTY && !jsonMode && !getBoolFlag(parsed.flags, "yes") &&
+            !getBoolFlag(parsed.flags, "non-interactive")), opts.signal,
+        );
+        if (jsonMode) writeJson(io, files);
+        else io.stdout(`Created ${files.configPath} and ${files.envPath} (0600). All channels and sends are off.\nRun docker compose up --build from the checkout.\n`);
+        return 0;
+      }
+
       case "doctor": {
-        const res = await client.health(opts.signal);
-        if (jsonMode) {
-          writeJson(io, res);
-        } else {
-          io.stdout(formatHealthReport(res, { doctor: command === "doctor", nowMs: now() }));
+        const { token } = resolveHubTarget(parsed.flags, opts);
+        const env = opts.env ?? process.env;
+        let health: HubHealthResponse | undefined;
+        try {
+          const timeout = AbortSignal.timeout(10_000);
+          health = await client.health(opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout);
+        } catch (error) {
+          const { warnings } = diagnostics(env, token);
+          const problem = error instanceof CommsHubApiError && [401, 403].includes(error.status)
+            ? "Authentication failed. Check COMMS_HUB_TOKEN against the Hub configuration."
+            : "Cannot reach the Hub. Check COMMS_HUB_URL and run docker compose ps.";
+          if (jsonMode) writeJson(io, { ok: false, error: problem, warnings });
+          else io.stderr([problem, ...warnings].join("\n") + "\n");
+          return 1;
         }
+        const { warnings, configError } = diagnostics(env, token, health);
+        const ok = health.ok && !configError;
+        if (jsonMode) writeJson(io, { ...health, ok, warnings });
+        else {
+          io.stdout(formatHealthReport(health, { doctor: true, nowMs: now() }));
+          for (const warning of warnings) io.stdout(`- ${warning}\n`);
+        }
+        return ok ? 0 : 1;
+      }
+
+      case "health": {
+        const res = await client.health(opts.signal);
+        if (jsonMode) writeJson(io, res);
+        else io.stdout(formatHealthReport(res, { nowMs: now() }));
         return res.ok ? 0 : 1;
       }
 
+      case "digest": {
+        const res = await client.digest({
+          hours: parseOptionalIntFlag(parsed.flags, "hours", 1),
+          channels: getStringFlag(parsed.flags, "channels"),
+          includeGroups: getBoolFlag(parsed.flags, "include-groups") || undefined,
+          includeAnswered: getBoolFlag(parsed.flags, "include-answered") || undefined,
+          limit: parseOptionalIntFlag(parsed.flags, "limit", 1),
+        }, opts.signal);
+        if (jsonMode) writeJson(io, res);
+        else {
+          io.stdout(`Last ${res.windowHours}h · ${res.items.length} conversations · ${res.alerts.length} alerts · ${res.groupCount} groups\n`);
+          const stale = Object.entries(res.channels).filter(([, info]) => info.stale).map(([id]) => id);
+          if (stale.length) io.stdout(`Stale channels: ${stale.join(", ")}\n`);
+          for (const item of [...res.items, ...res.alerts, ...res.groups]) {
+            io.stdout(`[${item.channel}/${item.category}] ${item.label} · ${item.sender} · ${formatRelativeAge(item.ts * 1000, now())} · ${item.hubThreadId}\n  ${truncateText(item.text, 160)}\n`);
+          }
+        }
+        return 0;
+      }
+
+      case "receipts": {
+        const res = await client.listReceipts({
+          after: parseOptionalIntFlag(parsed.flags, "since", 0), limit: parseOptionalIntFlag(parsed.flags, "limit", 1),
+          channel: getStringFlag(parsed.flags, "channel"),
+        }, opts.signal);
+        if (jsonMode) writeJson(io, res);
+        else {
+          for (const receipt of res.receipts) {
+            io.stdout(`${receipt.seq}  ${receipt.channel}  ${receipt.threadId}  ${receipt.messageId}  ${formatIso(receipt.receivedAt)}\n`);
+          }
+          io.stdout(`Next --since ${res.cursor}${res.hasMore ? " (more available)" : ""}\n`);
+        }
+        return 0;
+      }
+
+      case "upload": {
+        const [threadId, path] = parsed.positionals;
+        if (!threadId || !path || parsed.positionals.length !== 2) throw new CliUsageError("Usage: comms-hub upload <threadId> <filePath> [--mime type]");
+        const file = await stat(path);
+        if (!file.isFile() || file.size > MAX_MESSAGE_FILE_BYTES) throw new CliUsageError("Expected a regular file up to 25 MiB");
+        await client.getThreadMessages(threadId, { limit: 1 }, opts.signal);
+        const { attachment } = await client.uploadAttachment({
+          name: basename(path), mime: getStringFlag(parsed.flags, "mime") ?? "application/octet-stream",
+          bytesBase64: (await readFile(path)).toString("base64"),
+        }, opts.signal);
+        if (jsonMode) writeJson(io, { threadId, attachment });
+        else io.stdout(`Uploaded ${attachment.id}. To prepare it, run comms-hub prepare ${threadId} --attachments ${attachment.id}\n`);
+        return 0;
+      }
+
+      case "react":
+      case "edit":
+      case "delete": {
+        const [id, value] = parsed.positionals;
+        const text = getStringFlag(parsed.flags, "text");
+        const expected = command === "delete" || text !== undefined ? 1 : 2;
+        if (!id || parsed.positionals.length !== expected || (command !== "delete" && !(text ?? value)?.trim())) {
+          throw new CliUsageError(`Usage: comms-hub ${command} <messageId>${command === "edit" ? " --text <text>" : command === "react" ? " <emoji> [--remove]" : ""}`);
+        }
+        const res = command === "react" ? await client.reactMessage(id, {
+          emoji: value!, remove: getBoolFlag(parsed.flags, "remove") || undefined,
+        }, opts.signal) : command === "edit" ? await client.editMessage(id, { text: text ?? value! }, opts.signal)
+          : await client.deleteMessage(id, opts.signal);
+        writeJson(io, res);
+        return res.ok ? 0 : 1;
+      }
+
+      case "feedback": {
+        const [threadId, action] = parsed.positionals;
+        const actualAction = normalizeDecisionAction(action);
+        if (!threadId || !actualAction || parsed.positionals.length !== 2) {
+          throw new CliUsageError(`Usage: comms-hub feedback <threadId> <${DECISION_ACTIONS.join("|")}>`);
+        }
+        const res = await client.submitDecisionFeedback(threadId, {
+          actualAction, source: "cli", note: getStringFlag(parsed.flags, "note"),
+        }, opts.signal);
+        writeJson(io, res);
+        return 0;
+      }
+
+      case "recent":
       case "threads": {
         const res = await client.listThreads(
           {
@@ -1045,6 +1192,7 @@ export async function runCli(
         return 0;
       }
 
+      case "find":
       case "search": {
         const query = parsed.positionals.join(" ").trim();
         if (!query) {
@@ -1112,9 +1260,10 @@ export async function runCli(
             'Usage: comms-hub prepare <threadId> --text "..." [--since <msgId>] [--subject "..."] [--voice-clone]',
           );
         }
-        const text = getStringFlag(parsed.flags, "text");
-        if (text === undefined || text.trim() === "") {
-          throw new CliUsageError('Option --text "..." is required for prepare');
+        const text = getStringFlag(parsed.flags, "text") ?? "";
+        const attachmentIds = getStringFlag(parsed.flags, "attachments")?.split(",").map(id => id.trim()).filter(Boolean);
+        if (!text.trim() && !attachmentIds?.length) {
+          throw new CliUsageError('Option --text "..." is required for prepare without attachments');
         }
         const ccRaw = getStringFlag(parsed.flags, "cc");
         const cc = ccRaw
@@ -1128,6 +1277,7 @@ export async function runCli(
           {
             threadId,
             text,
+            attachmentIds,
             sinceMessageId: getStringFlag(parsed.flags, "since"),
             subject: getStringFlag(parsed.flags, "subject"),
             replyToId: getStringFlag(parsed.flags, "reply-to"),

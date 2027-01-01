@@ -3,6 +3,8 @@ import {
   type CommsContact,
   type CommsMessage,
   type CommsThread,
+  normalizeDecisionAction,
+  type DecisionActionInput,
   type DecisionAction,
   type DecisionOwner,
   type NoiseKind,
@@ -64,11 +66,11 @@ function literalAlternatives(values: readonly string[] = []): string {
   return values.map((v) => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
 }
 
-export function actionPriority(action: DecisionAction): 0 | 1 | 2 | 3 {
-  switch (action) {
-    case "needs_bryce_now":
+export function actionPriority(action: DecisionActionInput): 0 | 1 | 2 | 3 {
+  switch (normalizeDecisionAction(action)) {
+    case "needs_owner_now":
       return 0;
-    case "needs_bryce_today":
+    case "needs_owner_today":
       return 1;
     case "delegate_or_agent":
       return 2;
@@ -80,12 +82,12 @@ export function actionPriority(action: DecisionAction): 0 | 1 | 2 | 3 {
   }
 }
 
-export function actionOwner(action: DecisionAction): DecisionOwner {
-  switch (action) {
-    case "needs_bryce_now":
-    case "needs_bryce_today":
+export function actionOwner(action: DecisionActionInput): DecisionOwner {
+  switch (normalizeDecisionAction(action)) {
+    case "needs_owner_now":
+    case "needs_owner_today":
     case "defer_snooze":
-      return "bryce";
+      return "owner";
     case "delegate_or_agent":
       return "agent";
     case "waiting_on_other":
@@ -217,30 +219,40 @@ export function evaluateDeterministicDecision(
     };
   }
 
+  if (!latestMessage && thread.lastMessageAt === 0 && !thread.needsReply) {
+    signals.push("no_delivered_messages");
+    return {
+      decision: makeDecision("fyi_keep", 0.96, "No delivered messages yet"),
+      needsModel: false,
+      allowNoiseDowngrade: false,
+      floorAction: null,
+    };
+  }
+
   if (isBillingAlertText(combined)) {
     signals.push("billing_alert");
     if (latestMessage && automatedBiller(combined, latestMessage, contacts)) {
       return {
-        decision: makeDecision("needs_bryce_today", 0.96, AUTOMATED_BILLING_REASON, {
+        decision: makeDecision("needs_owner_today", 0.96, AUTOMATED_BILLING_REASON, {
           priority: 2,
           suggestedReplyIntent: "Check billing account and resolve payment issue",
         }),
         needsModel: false,
         allowNoiseDowngrade: false,
-        floorAction: "needs_bryce_today",
+        floorAction: "needs_owner_today",
         automatedBilling: true,
       };
     }
     return {
       decision: makeDecision(
-        "needs_bryce_now",
+        "needs_owner_now",
         0.96,
         URGENT_BILLING_REASON,
         { suggestedReplyIntent: "Check billing account and resolve payment issue" },
       ),
       needsModel: false,
       allowNoiseDowngrade: false,
-      floorAction: "needs_bryce_now",
+      floorAction: "needs_owner_now",
     };
   }
 
@@ -248,14 +260,14 @@ export function evaluateDeterministicDecision(
     signals.push("actionable_alert");
     return {
       decision: makeDecision(
-        "needs_bryce_now",
+        "needs_owner_now",
         0.94,
         "Urgent account or service alert requires immediate action",
         { suggestedReplyIntent: "Investigate alert and restore service or credentials" },
       ),
       needsModel: false,
       allowNoiseDowngrade: false,
-      floorAction: "needs_bryce_now",
+      floorAction: "needs_owner_now",
     };
   }
 
@@ -298,26 +310,26 @@ export function evaluateDeterministicDecision(
   if (hasVip && !thread.isGroup) {
     return {
       decision: makeDecision(
-        "needs_bryce_now",
+        "needs_owner_now",
         0.82,
         `Direct message from VIP contact ${thread.title}`,
       ),
       needsModel: true,
       allowNoiseDowngrade: false,
-      floorAction: "needs_bryce_now",
+      floorAction: "needs_owner_now",
     };
   }
 
   if (isClient && (hasUrgentCue || (hasMoney && directAsk))) {
     return {
       decision: makeDecision(
-        "needs_bryce_now",
+        "needs_owner_now",
         0.78,
         `Urgent client message from ${thread.title}`,
       ),
       needsModel: true,
       allowNoiseDowngrade: false,
-      floorAction: "needs_bryce_today",
+      floorAction: "needs_owner_today",
     };
   }
 
@@ -341,9 +353,9 @@ export function evaluateDeterministicDecision(
       : `Inbound message from ${thread.lastMessageSender || thread.title} to review`;
 
   return {
-    decision: makeDecision("needs_bryce_today", 0.65, fallbackReason),
+    decision: makeDecision("needs_owner_today", 0.65, fallbackReason),
     needsModel: true,
     allowNoiseDowngrade: !protectedHuman,
-    floorAction: hasVip || (isClient && directAsk) ? "needs_bryce_today" : null,
+    floorAction: hasVip || (isClient && directAsk) ? "needs_owner_today" : null,
   };
 }

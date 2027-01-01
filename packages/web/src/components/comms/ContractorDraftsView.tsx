@@ -198,6 +198,7 @@ function DraftCard({
   const requestId = useRef<string | null>(null);
   const titleId = useId();
   const textId = useId();
+  const warningId = useId();
   const nobodyToAnswer = draft.channel === "gmail" && !draft.recipient;
 
   useEffect(() => setDelivery(draft.delivery), [draft.delivery]);
@@ -291,10 +292,18 @@ function DraftCard({
               </AlertDescription>
             </Alert>
           )}
+          {draft.staleWarning && (
+            <Alert variant="warning" id={warningId}>
+              <AlertTriangleIcon aria-hidden="true" />
+              <AlertTitle>Check this draft</AlertTitle>
+              <AlertDescription>{draft.staleWarning}</AlertDescription>
+            </Alert>
+          )}
           <Field>
             <FieldLabel htmlFor={textId}>Reply to send</FieldLabel>
             <Textarea
               id={textId}
+              aria-describedby={draft.staleWarning ? warningId : undefined}
               dir="auto"
               value={text}
               disabled={busy !== null}

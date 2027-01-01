@@ -108,6 +108,8 @@ export interface PolicyConfig {
 }
 
 export interface MediaConfig {
+  readonly transcriptionConcurrency?: number;
+  readonly transcriptionBackoffMs?: number;
   readonly maxAttachmentBytes: number;
   readonly whisperUrl: string;
   readonly ttsUrl: string;
@@ -210,11 +212,18 @@ export interface WebhooksConfig {
   readonly allowedPrivateUrls?: readonly string[];
 }
 
+export interface ClassificationConfig {
+  readonly promoDomains?: readonly string[];
+  readonly automatedSenders?: readonly string[];
+  readonly partnerClientIds?: readonly string[];
+}
+
 export interface CommsHubConfig {
   readonly webhooks: WebhooksConfig;
   readonly voice?: VoiceConfig;
   readonly style?: StyleConfig;
   readonly decision?: DecisionConfig;
+  readonly classification?: ClassificationConfig;
   readonly version: string;
   readonly server: ServerConfig;
   readonly auth: AuthConfig;
@@ -234,6 +243,7 @@ export interface CommsHubConfigInput {
   readonly voice?: VoiceConfig;
   readonly style?: StyleConfig;
   readonly decision?: DecisionConfig;
+  readonly classification?: ClassificationConfig;
   readonly version?: string;
   readonly server?: Partial<ServerConfig>;
   readonly auth?: Omit<Partial<AuthConfig>, "cloudflareAccess"> & {
@@ -297,6 +307,9 @@ const DEFAULT_CHANNELS: Readonly<Record<string, ChannelConfig>> = {
     hostAffinity: "mac",
     pollIntervalMs: 4000,
   },
+  ...Object.fromEntries(["calls", "instantly", "telegram", "gchat", "chatwoot"].map(id => [
+    id, { enabled: false, allowSends: false, allowGroupSends: false, hostAffinity: "cloud", pollIntervalMs: 30000 },
+  ])),
 };
 
 function parseGateMode(raw: unknown): GateMode {
@@ -452,15 +465,16 @@ export function validateConfig(
   }
   const input = (raw ?? {}) as CommsHubConfigInput;
 
-  const port = asNonNegativeInt(input.server?.port, 4740, "server.port");
+  const portOverride = env.COMMS_HUB_PORT?.trim();
+  const port = asNonNegativeInt(portOverride ? Number(portOverride) : input.server?.port, 4740, "server.port");
   if (port > 65535) {
     throw new Error("Invalid config: server.port must be <= 65535");
   }
   const server: ServerConfig = {
-    host: input.server?.host ?? "127.0.0.1",
+    host: env.COMMS_HUB_HOST?.trim() || (input.server?.host ?? "127.0.0.1"),
     port,
-    dbPath: input.server?.dbPath ?? ":memory:",
-    mediaDir: input.server?.mediaDir ?? ":memory:",
+    dbPath: env.COMMS_HUB_DB_PATH?.trim() || (input.server?.dbPath ?? ":memory:"),
+    mediaDir: env.COMMS_HUB_MEDIA_DIR?.trim() || (input.server?.mediaDir ?? ":memory:"),
     insecureTestMode: Boolean(input.server?.insecureTestMode ?? false),
   };
 
@@ -537,6 +551,8 @@ export function validateConfig(
   };
 
   const media: MediaConfig = {
+    transcriptionConcurrency: asPositiveInt(input.media?.transcriptionConcurrency, 2, "media.transcriptionConcurrency"),
+    transcriptionBackoffMs: asPositiveInt(input.media?.transcriptionBackoffMs, 1000, "media.transcriptionBackoffMs"),
     maxAttachmentBytes: asPositiveInt(
       input.media?.maxAttachmentBytes,
       MAX_MESSAGE_FILE_BYTES,
@@ -612,7 +628,7 @@ export function validateConfig(
         ...base,
         ...rawCh,
         enabled: Boolean(rawCh.enabled ?? base.enabled),
-        allowSends: Boolean(rawCh.allowSends ?? base.allowSends),
+        allowSends: id !== "calls" && Boolean(rawCh.allowSends ?? base.allowSends),
         allowGroupSends: Boolean(rawCh.allowGroupSends ?? base.allowGroupSends ?? false),
         hostAffinity: rawCh.hostAffinity ?? base.hostAffinity ?? "cloud",
         pollIntervalMs:
@@ -626,6 +642,10 @@ export function validateConfig(
   const selfHandles = Array.isArray(input.selfHandles)
     ? input.selfHandles.map((s) => String(s).trim()).filter(Boolean)
     : [];
+  const rules = input.classification;
+  if (rules !== undefined && (!rules || typeof rules !== "object" || Array.isArray(rules))) {
+    throw new Error("Invalid config: classification must be an object");
+  }
   const mutedHandles = Array.isArray(input.mutedHandles)
     ? input.mutedHandles.map((s) => String(s).trim()).filter(Boolean)
     : [];
@@ -634,6 +654,11 @@ export function validateConfig(
     voice,
     style,
     decision,
+    classification: rules && {
+      promoDomains: asStringList(rules.promoDomains, "classification.promoDomains"),
+      automatedSenders: asStringList(rules.automatedSenders, "classification.automatedSenders"),
+      partnerClientIds: asStringList(rules.partnerClientIds, "classification.partnerClientIds"),
+    },
     version: input.version ?? HUB_VERSION,
     server,
     auth,

@@ -9,6 +9,7 @@ import {
 
 export interface ConformanceFixture {
   readonly adapter: ChannelAdapter;
+  readonly readOnly?: boolean;
   readonly sampleThreadExternalId: string;
   readonly sampleSendRequest: AdapterSendRequest;
 }
@@ -56,8 +57,15 @@ export function runAdapterConformanceSuite(
   });
 
   test(`${suiteName} conformance: send respects idempotency key and returns receipt`, async () => {
-    const { adapter, sampleSendRequest } = await createFixture();
+    const { adapter, sampleSendRequest, readOnly } = await createFixture();
     const first = await adapter.send(sampleSendRequest);
+    if (readOnly) {
+      assert.equal(adapter.manifest.capabilities.reply, false);
+      assert.equal((await adapter.health()).allowSends, false);
+      assert.equal(first.outcome, "failed_before_send");
+      assert.equal((await adapter.send(sampleSendRequest)).outcome, "failed_before_send");
+      return;
+    }
     assert.equal(first.outcome, "sent");
     assert.ok(first.externalMessageId, "sent outcome should return externalMessageId");
     const second = await adapter.send(sampleSendRequest);

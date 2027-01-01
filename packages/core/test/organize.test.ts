@@ -11,6 +11,7 @@ import {
   createHubServer,
   createMemoryHub,
   SqliteStore,
+  validateConfig,
 } from "../src/index.ts";
 
 function inbound(
@@ -155,6 +156,44 @@ test("self_notes handle does not poison Gmail threads with external senders, whi
   assert.equal(promoEmail.needsReply, false);
 
   assert.equal(pureSelf.clientId, "self_notes");
+});
+
+test("classification rules apply to incoming mail and reorganization without hiding alerts", (t) => {
+  const hub = createMemoryHub({ config: {
+    classification: {
+      promoDomains: [" Offers.Example "],
+      automatedSenders: [" Desk+Bot@Service.Test "],
+      partnerClientIds: ["ally"],
+    },
+    clients: [{ id: "ally", name: "Ally", rules: [{ channel: "gmail", domain: "ally.test" }] }],
+  } });
+  t.after(() => hub.stop());
+  const mail = (id: string, address: string, text?: string) =>
+    hub.store.ingestEvent(inbound("gmail", id, { senderId: address, sender: "Pat", text })).thread!;
+  const promo = mail("sale", "pat@OFFERS.example");
+  assert.equal(promo.noiseKind, "promo");
+  assert.equal(promo.needsReply, false);
+  const automated = mail("system", "desk+bot@service.test");
+  assert.equal(automated.noiseKind, "automated");
+  assert.equal(mail("other", "desk@service.test").needsReply, true);
+  assert.equal(mail("similar", "pat@otheroffers.example").needsReply, true);
+  assert.equal(mail("generic", "no-reply@service.test").noiseKind, "automated");
+  assert.equal(mail("news", "pat@news.shop.test").noiseKind, "promo");
+  const billing = mail("bill", "pat@offers.example", "Payment failed");
+  assert.ok(billing.labels?.includes("Billing Alert"));
+  assert.equal(billing.noiseKind ?? null, null);
+  const partner = mail("work", "pat@ally.test");
+  assert.equal(partner.contactRole, "partner");
+  assert.ok(partner.labels?.includes("Partner"));
+  hub.reorganize({ force: true });
+  assert.equal(hub.store.getThread(promo.id)?.noiseKind, "promo");
+  assert.equal(hub.store.getThread(automated.id)?.noiseKind, "automated");
+});
+
+test("classification rejects malformed JSON rules", () => {
+  for (const classification of [null, [], "bad", { promoDomains: 1 }, { automatedSenders: [false] }]) {
+    assert.throws(() => validateConfig({ classification }, {}), /Invalid config: classification/);
+  }
 });
 
 test("classifier suppresses promos, shortcodes, RCS bots, OTPs, TestFlight, WhatsApp Status Broadcast, and calendar RSVPs while protecting billing and client alerts", () => {
@@ -600,22 +639,22 @@ test("needsYou keeps only chats triage gave to the owner, and drops untriaged hi
     if (!action) return thread!.id;
     hub.store.upsertThreadDecision({
       threadId: thread!.id, evaluatedMessageId: "m", policyVersion: "v1", tier: "fast_model", action,
-      priority: 1, confidence: 1, owner: "bryce", reason: "", signals: [], latencyMs: 0, createdAt: triagedAt,
+      priority: 1, confidence: 1, owner: "owner", reason: "", signals: [], latencyMs: 0, createdAt: triagedAt,
     });
     return thread!.id;
   };
-  add("now", "needs_bryce_now");
-  add("today-but-old", "needs_bryce_today", 60);
+  add("now", "needs_owner_now");
+  add("today-but-old", "needs_owner_today", 60);
   add("untriaged-new", null);
   add("untriaged-history", null, 60);
   add("fyi", "fyi_keep");
   add("agent", "delegate_or_agent");
-  hub.store.updateThreadState(add("muted", "needs_bryce_now"), { muted: true });
-  hub.store.updateThreadState(add("snoozed", "needs_bryce_now"), { snoozedUntil: now + 60_000 });
+  hub.store.updateThreadState(add("muted", "needs_owner_now"), { muted: true });
+  hub.store.updateThreadState(add("snoozed", "needs_owner_now"), { snoozedUntil: now + 60_000 });
   hub.store.updateThreadState(add("snooze-over", "defer_snooze", 1, now - 9), { snoozedUntil: now - 1 });
   hub.store.updateThreadState(add("deferred-after-snooze", "defer_snooze"), { snoozedUntil: now - 1 });
   add("deferred-by-triage", "defer_snooze");
-  add("answered", "needs_bryce_now");
+  add("answered", "needs_owner_now");
   hub.store.ingestEvent(inbound("imessage", "answered", { isFromMe: true, text: "Done", ts: now }));
 
   const page = await invokeServer(handler, "GET", "/api/threads?needsYou=true&limit=1");
@@ -702,4 +741,43 @@ test("the owner's reply clears unread whatever count the channel reports", (t) =
   const upgraded = new SqliteStore(path);
   assert.equal(upgraded.getThread(id)!.unreadCount, 0);
   upgraded.close();
+});
+
+test("owner can read, edit and reapply organization settings without losing other matchers", async (t) => {
+  const hub = createMemoryHub({ config: { auth: { bearerToken: "test-token" } } });
+  t.after(() => hub.stop());
+  const handler = createHubServer(hub);
+  const rule = { channel: "gmail", accountId: "work", domain: "example.com", externalThreadId: "123",
+    handlePattern: "^accounts", titlePattern: "^Invoices", priority: 0 };
+  const client = { id: "org", name: "Example", slug: "example", repoPath: null, rules: [rule] };
+  const mutedHandles = ["notifications@example.com"];
+  const saved = await invokeServer(handler, "POST", "/api/organize", { clients: [client], mutedHandles });
+  assert.equal(saved.status, 200);
+  const read = await invokeServer(handler, "GET", "/api/organize");
+  assert.equal(read.status, 200);
+  assert.deepEqual(read.json.mutedHandles, mutedHandles);
+  assert.deepEqual((read.json.clients as { id: string }[]).find(c => c.id === client.id), client);
+  await invokeServer(handler, "POST", "/api/organize", { clients: [{ ...client, rules: [] }] });
+  const updated = await invokeServer(handler, "GET", "/api/organize");
+  assert.deepEqual(updated.json.mutedHandles, mutedHandles);
+  assert.deepEqual((updated.json.clients as { id: string }[]).find(c => c.id === client.id), { ...client, rules: [] });
+});
+
+test("editing organization contacts rejects stale snapshots and normalized identity transfers", async (t) => {
+  const hub = createMemoryHub({ config: { auth: { bearerToken: "test-token" } } });
+  t.after(() => hub.stop());
+  const handler = createHubServer(hub);
+  const contact = hub.upsertContact({
+    displayName: "Example", doNotContact: true,
+    identities: [{ channel: "gmail", handle: "person@example.com" }],
+  });
+  const result = await invokeServer(handler, "POST", "/api/organize", {
+    contacts: [{ ...contact, doNotContact: false, expectedUpdatedAt: contact.updatedAt - 1 }],
+  });
+  assert.equal(result.status, 409);
+  const collision = await invokeServer(handler, "POST", "/api/organize", {
+    contacts: [{ displayName: "Other", expectedUpdatedAt: null, identities: [{ channel: "gmail", handle: "PERSON@example.com" }] }],
+  });
+  assert.equal(collision.status, 409);
+  assert.deepEqual(hub.listContacts().contacts, [contact]);
 });

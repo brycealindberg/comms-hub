@@ -9,7 +9,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 
-import { formatStatusLabel } from "./channelMeta";
+import { setupChannels, SetupChecklist } from "./SetupChecklist";
 import {
   CodeSnippet,
   GoogleAccountList,
@@ -46,29 +46,12 @@ function Notice({ title, children }: { title: string; children: string }) {
   );
 }
 
-const BUILT_IN_CHANNELS: readonly { id: string; name: string; setup: string }[] = [
-  { id: "gmail", name: "Gmail", setup: "Connect an account under Google Permissions, then set channels.gmail.enabled." },
-  { id: "whatsapp", name: "WhatsApp / Matrix", setup: "Set channels.whatsapp.enabled with a Matrix bridge or wa-shim." },
-  { id: "slack", name: "Slack", setup: "Set channels.slack.enabled and point it at your Slack bridge." },
-  { id: "imessage", name: "iMessage", setup: "Run the Mac Edge worker and set channels.imessage.enabled." },
-  { id: "upwork", name: "Upwork", setup: "Set channels.upwork.enabled with the Upwork bridge or edge worker." },
-];
-
 const CUSTOM_CHANNELS: readonly { transport: string; name: string; setup: string }[] = [
   { transport: "matrix-bridge", name: "Custom Matrix bridge", setup: 'Add any channel id with mode "matrix".' },
   { transport: "http-bridge", name: "Custom HTTP bridge", setup: 'Add any channel id with mode "http-bridge".' },
   { transport: "webhook", name: "Push webhook", setup: 'Add any channel id with mode "webhook".' },
   { transport: "plugin", name: "Plugin", setup: 'Add any channel id with mode "plugin" and a module.' },
 ];
-
-function imessageNote(channel: AdapterHealth): string {
-  if (channel.capabilities.react || channel.capabilities.edit) {
-    return "Tapbacks or edits are reported as available by this backend.";
-  }
-  return channel.allowSends
-    ? "SIP active: sends & attachments enabled; tapbacks/edits require macOS SIP off."
-    : "SIP active: attachments supported, sends are off (allowSends); tapbacks/edits require macOS SIP off.";
-}
 
 function ChannelRow({
   name,
@@ -93,43 +76,33 @@ function ChannelRow({
 }
 
 function ChannelsOverview({ channels }: { channels: readonly AdapterHealth[] }) {
-  const builtInIds = new Set(BUILT_IN_CHANNELS.map((c) => c.id));
+  const builtInIds = new Set<string>(setupChannels.map(([id]) => id));
   return (
-    <Card size="sm">
-      <CardHeader>
-        <CardTitle>Modular channels</CardTitle>
-        <CardDescription>Enable only what you use in comms.config.json.</CardDescription>
-      </CardHeader>
-      <CardContent>
-        <ul className="divide-y divide-border">
-          {BUILT_IN_CHANNELS.map((entry) => {
-            const live = channels.find((c) => c.channel === entry.id);
-            const detail = !live ? entry.setup : entry.id === "imessage" ? imessageNote(live) : "Enabled on this hub.";
-            return (
-              <ChannelRow
-                key={entry.id}
-                name={entry.name}
-                detail={detail}
-                active={Boolean(live)}
-                badge={live ? formatStatusLabel(live.status) : "Available"}
-              />
-            );
-          })}
-          {CUSTOM_CHANNELS.map((entry) => {
-            const live = channels.filter((c) => !builtInIds.has(c.channel) && c.transport === entry.transport);
-            return (
-              <ChannelRow
-                key={entry.transport}
-                name={entry.name}
-                detail={live.length > 0 ? live.map((c) => c.displayName ?? c.channel).join(", ") : entry.setup}
-                active={live.length > 0}
-                badge={live.length > 0 ? "Active" : "Available"}
-              />
-            );
-          })}
-        </ul>
-      </CardContent>
-    </Card>
+    <>
+      <SetupChecklist channels={channels} />
+      <Card size="sm">
+        <CardHeader>
+          <CardTitle>Custom connections</CardTitle>
+          <CardDescription>Add a bridge, webhook or plugin for other channels.</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <ul className="divide-y divide-border">
+            {CUSTOM_CHANNELS.map((entry) => {
+              const live = channels.filter((c) => !builtInIds.has(c.channel) && c.transport === entry.transport);
+              return (
+                <ChannelRow
+                  key={entry.transport}
+                  name={entry.name}
+                  detail={live.length > 0 ? live.map((c) => c.displayName ?? c.channel).join(", ") : entry.setup}
+                  active={live.length > 0}
+                  badge={live.length > 0 ? "Active" : "Available"}
+                />
+              );
+            })}
+          </ul>
+        </CardContent>
+      </Card>
+    </>
   );
 }
 
