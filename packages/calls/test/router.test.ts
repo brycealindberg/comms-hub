@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { test, type TestContext } from "node:test";
 import { CallsService, CallsStore, createCallsRouter, PerTrackWhisperTranscriber,
-  type CallScope, type CompletedCall } from "../src/index.ts";
+  type CallScope, type CallSettings, type CompletedCall } from "../src/index.ts";
 import { decode, form, livekit, ring, webhookToken } from "./fixtures.ts";
 
 async function serverFixture(t: TestContext) {
@@ -56,6 +56,8 @@ test("all routes reject absent, throwing and wrong-scope credentials before acti
     ["GET", "", "calls:join"], ["GET", "/events", "calls:ingest"], ["GET", "/id", "calls:dial"],
     ["POST", "/dial", "calls:join"], ["POST", "/id/join", "calls:read"],
     ["POST", "/id/hangup", "calls:dial"], ["POST", "/id/decline", "calls:read"],
+    ["GET", "/settings", "calls:dial"], ["PATCH", "/settings", "calls:read"],
+    ["GET", "/setup-status", "calls:join"], ["POST", "/self-test", "calls:read"],
     ["POST", "/devices", "calls:read"], ["DELETE", "/devices/id", "calls:join"],
     ["POST", "/id/recordings", "calls:join"],
   ] as const;
@@ -161,4 +163,55 @@ test("call detail retains recorder offsets including the zero-based mix", async 
   const detail = await (await request("/" + id, "calls:read")).json();
   assert.deepEqual(Object.fromEntries(detail.tracks.map((track: { name: string; startedAtMs: number }) =>
     [track.name, track.startedAtMs])), { "track-1.ogg": 30000, "call.ogg": 0 });
+});
+
+test("settings routes persist partial changes, reject invalid patches and report missing services", async t => {
+  const { request, store } = await serverFixture(t);
+  const defaults = { autoRecord: true, consentMode: "off", requireConsentConfirmation: false, retentionDays: 0 };
+  const get = async () => (await request("/settings", "calls:read")).json();
+  const patch = (body: string) => request("/settings", "calls:dial", "PATCH", body);
+  assert.deepEqual(await get(), defaults);
+  assert.deepEqual(await (await patch('{"autoRecord":false,"retentionDays":3650}')).json(),
+    { ...defaults, autoRecord: false, retentionDays: 3650 });
+  const expected: CallSettings = { autoRecord: false, consentMode: "beep", requireConsentConfirmation: true, retentionDays: 3650 };
+  assert.deepEqual(await (await patch('{"consentMode":"beep","requireConsentConfirmation":true}')).json(), expected);
+  for (const body of ["", "{", "null", "[]", '{"autoRecord":"false"}', '{"requireConsentConfirmation":1}',
+    '{"consentMode":null}', '{"consentMode":"other"}', '{"retentionDays":"1"}', '{"retentionDays":1.5}',
+    '{"retentionDays":-1}', '{"autoRecord":true,"retentionDays":3651}', '{"recorderUrl":"private"}']) {
+    assert.equal((await patch(body)).status, 400, body);
+  }
+  assert.deepEqual(await get(), expected);
+  const reopened = new CallsService({ store: new CallsStore(store.db), media: livekit() });
+  assert.deepEqual(reopened.getSettings(), expected);
+  assert.throws(() => store.saveSettings({ retentionDays: NaN }, expected), { status: 400 });
+  const setup = await (await request("/setup-status", "calls:read")).json();
+  assert.equal(setup.ready, false);
+  assert.equal(setup.livekitPublicUrl, null);
+  assert.deepEqual(setup.settings, expected);
+  const result = await (await request("/self-test", "calls:dial", "POST")).json();
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.checks, setup.checks);
+  assert.equal(store.listCalls().length, 0);
+});
+
+test("switching notices off clears confirmation and rejects explicit contradictions atomically", async t => {
+  const { request, store } = await serverFixture(t);
+  const patch = (body: Partial<CallSettings>) => request("/settings", "calls:dial", "PATCH", JSON.stringify(body));
+  const get = async () => (await request("/settings", "calls:read")).json();
+  const original = { autoRecord: true, consentMode: "beep", requireConsentConfirmation: true, retentionDays: 0 } as const;
+  assert.deepEqual(await (await patch(original)).json(), original);
+  const silent = { ...original, consentMode: "off", requireConsentConfirmation: false };
+  async function rejectConfirmation(change: Partial<CallSettings>) {
+    const rejected = await patch({ ...change, requireConsentConfirmation: true, retentionDays: 1 });
+    assert.equal(rejected.status, 400);
+    assert.deepEqual(await rejected.json(), { error: "Choose a recording notice before requiring confirmation" });
+  }
+  await rejectConfirmation({ consentMode: "off" });
+  assert.deepEqual(await get(), original);
+  assert.deepEqual(await (await patch({ consentMode: "off" })).json(), silent);
+  await rejectConfirmation({});
+  assert.deepEqual(await get(), silent);
+  store.db.exec("UPDATE call_settings SET require_consent_confirmation=1 WHERE id=1");
+  assert.deepEqual(await get(), silent);
+  assert.equal((await (await patch({ consentMode: "beep" })).json()).requireConsentConfirmation, false);
 });

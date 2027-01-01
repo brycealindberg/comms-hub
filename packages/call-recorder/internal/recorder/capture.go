@@ -80,7 +80,7 @@ func (c *capture) checkpoint(track Track) error {
 }
 
 func (c *capture) subscribe(t *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublication, p *lksdk.RemoteParticipant, labels map[string]string) {
-	if t.Kind() != webrtc.RTPCodecTypeAudio {
+	if !isListener(p) || t.Kind() != webrtc.RTPCodecTypeAudio {
 		return
 	}
 	c.mu.Lock()
@@ -192,6 +192,10 @@ func usable(p *rtp.Packet, last uint32, count int64) bool {
 	return len(p.Payload) > 0 && (count == 0 || int32(p.Timestamp-last) > 0)
 }
 
+func isListener(p *lksdk.RemoteParticipant) bool {
+	return p.Kind() != lksdk.ParticipantEgress && !p.Permissions().GetRecorder()
+}
+
 func (c *capture) join(ctx context.Context, r Request, grace time.Duration) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -206,8 +210,15 @@ func (c *capture) join(ctx context.Context, r Request, grace time.Duration) erro
 	disconnected := make(chan struct{})
 	cb := lksdk.NewRoomCallback()
 	cb.OnDisconnected = sync.OnceFunc(func() { close(disconnected) })
-	cb.OnParticipantConnected = func(*lksdk.RemoteParticipant) { notify() }
-	cb.OnParticipantDisconnected = cb.OnParticipantConnected
+	ready := make(chan struct{})
+	listenerReady := sync.OnceFunc(func() { close(ready) })
+	cb.OnParticipantConnected = func(p *lksdk.RemoteParticipant) {
+		if isListener(p) {
+			listenerReady()
+		}
+		notify()
+	}
+	cb.OnParticipantDisconnected = func(*lksdk.RemoteParticipant) { notify() }
 	cb.OnReconnecting = notify
 	cb.OnReconnected = notify
 	cb.OnTrackSubscribed = func(t *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublication, p *lksdk.RemoteParticipant) {
@@ -221,7 +232,21 @@ func (c *capture) join(ctx context.Context, r Request, grace time.Duration) erro
 	room := lksdk.NewRoom(cb)
 	err := room.JoinWithToken(r.LiveKitURL, r.Token, lksdk.WithAutoSubscribe(true))
 	if err == nil {
+		if r.noticeEnabled() {
+			for _, p := range room.GetRemoteParticipants() {
+				if isListener(p) {
+					listenerReady()
+					break
+				}
+			}
+			c.wg.Add(1)
+			go func() {
+				defer c.wg.Done()
+				playRoomChime(ctx, room, ready)
+			}()
+		}
 		waitForEnd(ctx, room, changed, disconnected, grace)
+		cancel()
 	}
 	c.mu.Lock()
 	c.closed = true
@@ -247,7 +272,7 @@ func waitForEnd(ctx context.Context, room *lksdk.Room, changed, disconnected <-c
 			return false
 		}
 		for _, p := range room.GetRemoteParticipants() {
-			if p.Kind() != lksdk.ParticipantEgress && !p.Permissions().GetRecorder() {
+			if isListener(p) {
 				return false
 			}
 		}

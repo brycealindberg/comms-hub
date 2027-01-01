@@ -5,8 +5,6 @@ import { CallSelect } from "./CallSelect.tsx";
 import { formatCallTime } from "./timing.ts";
 import type { CallController } from "./useCallController.ts";
 
-const notices = { off: "Off", beep: "Beep", announcement: "Announcement" };
-
 export function ActiveCallDock({ controller }: { controller: CallController }) {
   const {
     active,
@@ -22,8 +20,13 @@ export function ActiveCallDock({ controller }: { controller: CallController }) {
     hangup,
   } = controller;
   if (!active && !connecting) return null;
+  const recording = active?.call.recordingStatus;
+  const starting = recording === "starting";
+  const capturing = recording === "recording" || (!recording && active?.call.state === "recording");
+  const requiresConfirmation = active?.requireConsentConfirmation && active.consent !== "off";
+  const automatic = !requiresConfirmation && !active?.startedManually;
   const items = [
-    { label: "System output", value: "default" },
+    { label: "Default speaker", value: "default" },
     ...outputs
       .filter((device) => device.deviceId !== "default")
       .map((device, index) => ({
@@ -37,7 +40,7 @@ export function ActiveCallDock({ controller }: { controller: CallController }) {
       aria-label="Call controls"
       className="sticky top-2 z-20 flex flex-wrap items-center gap-3 rounded-xl border bg-card p-3 text-card-foreground shadow-md"
     >
-      <div className="flex min-w-0 flex-1 flex-col gap-1">
+      <div className="flex min-w-0 flex-1 basis-64 flex-col gap-1">
         <div className="flex items-center gap-3">
           <span aria-live="polite" className="truncate font-semibold">
             {active ? active.call.contact : "Connecting…"}
@@ -51,25 +54,25 @@ export function ActiveCallDock({ controller }: { controller: CallController }) {
         </div>
         {active && (
           <div role="status" className="flex flex-wrap items-center gap-2">
-            {active.call.recordingStatus === "starting" && <span>Starting recording…</span>}
-            {active.call.recordingStatus === "failed" && <Badge variant="danger">Recording failed</Badge>}
-            {active.call.state === "active" && !active.call.recordingStatus && active.canRecord && (
+            {recording === "failed" && <Badge variant="danger">Recording failed</Badge>}
+            {active.canRecord && active.call.state === "active" && !recording && (
               <>
-                <span className="text-sm">
-                  {active.consent === "off" ? "Get everyone’s consent first."
-                    : `Give the ${notices[active.consent].toLowerCase()} and get everyone’s consent first.`}
-                </span>
-                <Button variant="outline" disabled={adjusting} onClick={controller.confirmConsent}>
-                  Confirm consent and record
+                {requiresConfirmation && <span>Ask everyone if it’s okay to record first.</span>}
+                <Button className="min-h-11" variant="outline" disabled={adjusting} onClick={controller.confirmConsent}>
+                  {requiresConfirmation ? "Confirm consent and record" : "Start recording"}
                 </Button>
               </>
             )}
-            {active.call.state === "recording" && active.call.recordingStatus !== "starting" && (
+            {(starting || capturing) && (
               <>
-                <Badge variant="danger">Recording · Per-Track Opus</Badge>
-                <span className="text-xs text-muted-foreground">
-                  Consent notice · {notices[active.consent]}
-                </span>
+                <Badge variant={starting ? "secondary" : "success"}>
+                  {starting
+                    ? automatic ? "Starting recording automatically…" : "Starting recording…"
+                    : automatic ? "Recording automatically" : "Recording"}
+                </Badge>
+                {capturing && active.consent === "beep" && (
+                  <span className="text-xs text-muted-foreground">Gentle beep notice enabled</span>
+                )}
               </>
             )}
           </div>

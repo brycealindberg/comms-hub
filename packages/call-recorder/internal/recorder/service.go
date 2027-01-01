@@ -25,6 +25,7 @@ type Request struct {
 	CallbackURL       string            `json:"callbackUrl"`
 	CallbackToken     string            `json:"callbackToken"`
 	ConsentBeep       bool              `json:"consentBeep"`
+	ConsentNotice     string            `json:"consentNotice,omitempty"`
 	ParticipantLabels map[string]string `json:"participantLabels"`
 }
 
@@ -45,7 +46,16 @@ func validURL(raw string, livekit bool) bool {
 	return u.Scheme == "https" || u.Scheme == "http" || (livekit && (u.Scheme == "ws" || u.Scheme == "wss"))
 }
 
+func (r Request) noticeEnabled() bool {
+	return r.ConsentBeep || (r.ConsentNotice != "" && r.ConsentNotice != "off")
+}
+
 func (r Request) Validate() error {
+	switch r.ConsentNotice {
+	case "", "off", "beep", "announcement":
+	default:
+		return errors.New("invalid consentNotice")
+	}
 	if !validID.MatchString(r.CallID) || strings.TrimSpace(r.RoomName) == "" || !validURL(r.LiveKitURL, true) {
 		return errors.New("invalid callId, roomName or livekitUrl")
 	}
@@ -58,17 +68,22 @@ func (r Request) Validate() error {
 		data, err := base64.RawURLEncoding.DecodeString(parts[1])
 		var claims struct {
 			Video struct {
-				Room             string
-				Hidden, RoomJoin bool
-				CanSubscribe     *bool
+				Room                       string
+				Hidden, Recorder, RoomJoin bool
+				CanSubscribe               *bool
 			}
 		}
 		if err == nil && json.Unmarshal(data, &claims) == nil {
 			v := claims.Video
-			if v.Hidden && v.RoomJoin && v.Room == r.RoomName && (v.CanSubscribe == nil || *v.CanSubscribe) {
+			canSubscribe := v.CanSubscribe == nil || *v.CanSubscribe
+			allowedRole := v.Hidden || (r.noticeEnabled() && v.Recorder)
+			if v.RoomJoin && v.Room == r.RoomName && canSubscribe && allowedRole {
 				return nil
 			}
 		}
+	}
+	if r.noticeEnabled() {
+		return errors.New("expected a hidden subscriber or recorder token for this LiveKit room")
 	}
 	return errors.New("expected a hidden LiveKit subscriber token for this room")
 }

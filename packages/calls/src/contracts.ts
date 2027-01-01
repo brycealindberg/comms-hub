@@ -5,6 +5,35 @@ export interface ConsentPolicy {
   overrides?: Readonly<Record<string, ConsentMode>>;
 }
 
+export interface CallSettings {
+  autoRecord: boolean;
+  consentMode: ConsentMode;
+  requireConsentConfirmation: boolean;
+  retentionDays: number;
+}
+
+export interface CallSetupCheck {
+  id: "livekit" | "recorder" | "whisper" | "apns" | "matrix" | "autoRecord";
+  label: string;
+  status: "ready" | "attention" | "optional" | "error";
+  summary: string;
+  action?: string;
+}
+
+export interface CallSetupStatus {
+  ready: boolean;
+  livekitPublicUrl: string | null;
+  checks: CallSetupCheck[];
+  settings: CallSettings;
+}
+
+export interface CallSelfTestResult {
+  ok: boolean;
+  testedAt: number;
+  summary: string;
+  checks: CallSetupCheck[];
+}
+
 export type CallState = "ringing" | "active" | "recording" | "transcribing"
   | "completed" | "missed" | "declined" | "failed";
 export interface Call {
@@ -15,6 +44,8 @@ export interface Call {
   contact: string;
   matrixCallId?: string | null;
   state: CallState;
+  autoRecord?: boolean;
+  requireConsentConfirmation?: boolean;
   recordingStatus?: "starting" | "recording" | "processing" | "failed" | "completed" | null;
   recordingUpdatedAt?: number | null;
   recordingStage?: "requested" | "audio_persisted" | "transcribed" | "ingested" | null;
@@ -115,8 +146,12 @@ export interface CompletedCall {
 }
 export class CallError extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  readonly requiredNotice?: ConsentMode;
+  readonly requireConsentConfirmation?: boolean;
+  constructor(status: number, message: string, policy?: { requiredNotice: ConsentMode; requireConsentConfirmation: boolean }) {
     super(message);
     this.status = status;
+    this.requiredNotice = policy?.requiredNotice;
+    this.requireConsentConfirmation = policy?.requireConsentConfirmation;
   }
 }

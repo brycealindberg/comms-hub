@@ -1,6 +1,6 @@
 # LiveKit call recorder
 
-This service subscribes silently to Opus audio. It writes one Ogg file per subscription without transcoding. After capture, FFmpeg applies each track's start delay and mixes the tracks into a 64 kbps Opus file. No browser or external egress service is required.
+This service subscribes to Opus audio and can play a short recording chime when it joins. It writes one Ogg file per subscription without transcoding. After capture, FFmpeg applies each track's start delay and mixes the tracks into a 64 kbps Opus file. No browser or external egress service is required.
 
 ## Run
 
@@ -34,15 +34,20 @@ All routes require `Authorization: Bearer <RECORDER_API_KEY>`. Bind with `RECORD
   "callId": "demo-1",
   "roomName": "demo",
   "livekitUrl": "wss://example.com",
-  "token": "<hidden subscriber JWT>",
+  "token": "<visible recorder JWT>",
   "callbackUrl": "https://example.com/api/calls/demo-1/recording-complete",
   "callbackToken": "<callback bearer>",
-  "consentBeep": false,
+  "consentNotice": "beep",
   "participantLabels": {"caller": "Caller", "agent": "Agent"}
 }
 ```
 
-Issue a LiveKit token with `video.roomJoin`, the matching `video.room`, `hidden: true`, `recorder: true`, `canSubscribe: true`, and both publishing permissions disabled. LiveKit verifies the JWT. The recorder publishes nothing. The call controller handles consent and any audible beep. The optional `consentBeep` field records the controller's indication in metadata.
+Issue a LiveKit token with `video.roomJoin: true`, the matching `video.room`, `canSubscribe: true` and `canPublishData: false`. LiveKit verifies the JWT.
+
+- For silent recordings, set `hidden: true` and `canPublish: false`.
+- For audible notices, set `hidden: false`, `recorder: true` and `canPublish: true` so WebRTC clients can receive and play the chime track.
+
+Both `consentNotice: "beep"` and `"announcement"` request the same two-tone chime. An omitted or empty notice or `"off"` is silent unless the legacy `consentBeep` flag is true. The recorder waits up to 1.5 seconds for a listener, publishes the chime once and removes the track. Missing permission or playback failure logs a warning while recording continues. Metadata records whether a chime was requested. It cannot confirm that anyone heard it or gave consent.
 
 Use a unique call ID of 1–128 ASCII letters, digits, underscores, dots or hyphens, with no leading dot. Start near participant arrival. An empty room, including a newly joined one, ends capture after `EMPTY_ROOM_GRACE_MS` (default 3000). SIGTERM and SIGINT also finalize. Allow time for mixing and delivery before force-stopping the container. A call with no audio fails.
 

@@ -7,3 +7,5 @@ export * from "./CallRecordingPlayer.tsx";
 export * from "./CallsPanel.tsx";
 export * from "./timing.ts";
 export * from "./livekitAdapter.ts";
+export * from "./CallSetupWizard.tsx";
+export { useCallSetup, type CallSetup } from "./useCallSetup.ts";

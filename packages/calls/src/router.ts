@@ -22,9 +22,9 @@ async function readBody(request: IncomingMessage, limit = 65536) {
   return Buffer.concat(chunks);
 }
 
-async function json(request: IncomingMessage): Promise<Record<string, unknown>> {
+async function json(request: IncomingMessage, allowEmpty = true): Promise<Record<string, unknown>> {
   const body = await readBody(request);
-  if (!body.length) return {};
+  if (!body.length && allowEmpty) return {};
   try {
     const data = JSON.parse(body.toString());
     if (data && typeof data === "object" && !Array.isArray(data)) return data;
@@ -113,6 +113,26 @@ export function createCallsRouter(service: CallsService, auth: CallsAuth, focus?
         if (!scopes.includes(scope)) throw new CallError(403, "Forbidden");
       }
       const [, , , id, action, ...extra] = path.split("/");
+      if (id === "settings" || id === "setup-status" || id === "self-test") {
+        if (action !== undefined) throw new CallError(404, "Unknown route");
+        if (method === "GET" && id === "settings") {
+          requireScope("calls:read");
+          return send(service.getSettings());
+        }
+        if (method === "PATCH" && id === "settings") {
+          requireScope("calls:dial");
+          return send(service.updateSettings(await json(request, false)));
+        }
+        if (method === "GET" && id === "setup-status") {
+          requireScope("calls:read");
+          return send(await service.getSetupStatus());
+        }
+        if (method === "POST" && id === "self-test") {
+          requireScope("calls:dial");
+          return send(await service.runSelfTest());
+        }
+        throw new CallError(405, "Method not allowed");
+      }
       if (method === "GET" && id && ((action === "audio" && !extra.length) ||
           (action === "tracks" && extra.length === 2 && extra[1] === "audio"))) {
         requireScope("calls:read");
@@ -126,7 +146,10 @@ export function createCallsRouter(service: CallsService, auth: CallsAuth, focus?
       if (extra.length) throw new CallError(404, "Unknown route");
       if (method === "GET" && !action) {
         requireScope("calls:read");
-        if (!id) return send(service.store.listCalls());
+        if (!id) {
+          const settings = service.getSettings();
+          return send(service.store.listCalls().map(call => service.withConfirmation(call, settings)));
+        }
         if (id === "events") {
           stream(service, response);
           return true;
@@ -140,7 +163,7 @@ export function createCallsRouter(service: CallsService, auth: CallsAuth, focus?
             if (track.name === "call.ogg") call.audioUrl = prefix + "/audio";
           }
         }
-        return send(call);
+        return send(service.withConfirmation(call));
       }
       if (method === "POST" && (!id || id === "dial") && !action) {
         requireScope("calls:dial");
@@ -189,8 +212,9 @@ export function createCallsRouter(service: CallsService, auth: CallsAuth, focus?
         }
         if (action === "consent") {
           const data = await json(request);
-          if (data.granted !== true) throw new CallError(400, "Consent required");
-          return send(await service.confirmConsent(id, data.notice));
+          const confirmed = data.granted === true;
+          if (!confirmed && data.manual !== true) throw new CallError(400, "Explicit consent confirmation is required");
+          return send(await service.confirmConsent(id, data.notice, confirmed));
         }
         if (action === "decline") return send(await service.decline(id));
         if (action === "hangup" || action === "end") {
@@ -201,7 +225,10 @@ export function createCallsRouter(service: CallsService, auth: CallsAuth, focus?
       throw new CallError(404, "Unknown route");
     } catch (error) {
       if (response.headersSent || response.destroyed) return true;
-      if (error instanceof CallError) return send({ error: error.message }, error.status);
+      if (error instanceof CallError) {
+        return send({ error: error.message, requiredNotice: error.requiredNotice,
+          requireConsentConfirmation: error.requireConsentConfirmation }, error.status);
+      }
       return send({ error: "Call operation failed" }, 500);
     }
   };

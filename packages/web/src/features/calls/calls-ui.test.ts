@@ -2,9 +2,17 @@ import assert from "node:assert/strict";
 import { resolveObjectURL } from "node:buffer";
 import { EventEmitter } from "node:events";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createServer } from "vite";
 
 import { createDemoCallsApiClient, createHttpCallsApiClient } from "./api.ts";
 import { createLiveKitCallRtcAdapter, type LiveKitSdkLike } from "./livekitAdapter.ts";
+import { checkMicrophone, noticeSettings, testSetup, type CallSetup } from "./useCallSetup.ts";
+import type { CallController } from "./useCallController.ts";
+import type { CallSettings } from "./types.ts";
+import { requestRecording } from "./recording.ts";
 import { activeTurnIndex, formatCallTime, recordingTime, trackTime } from "./timing.ts";
 
 test("clock truncates fractional seconds and handles unknown durations", () => {
@@ -342,6 +350,31 @@ test("LiveKit joins, publishes the mic, switches devices, counts peers and repor
   assert.equal(disconnects(), 0);
 });
 
+test("LiveKit plays recorder notice audio without counting recorders as people", async () => {
+  const { adapter, grant, options, room, events } = fakeLiveKit();
+  const recorder = { identity: "recorder-sample" };
+  room.remoteParticipants.set("notice", recorder);
+  room.remoteParticipants.set("other", { permissions: { recorder: true } });
+  const session = await adapter.connect(grant, options);
+  const notice = { ...fakeTrack(), name: "recording-notice" };
+  room.emit("trackSubscribed", notice, {}, recorder);
+  room.remoteParticipants.set("guest", { identity: "guest", permissions: { recorder: false } });
+  room.emit("participantConnected");
+  room.emit("reconnected");
+  assert.deepEqual(events, [0, 1, "reconnected", 1]);
+  assert.deepEqual(notice.events, ["attach"]);
+  await session.disconnect();
+  assert.deepEqual(notice.events, ["attach", "detach", "remove"]);
+});
+
+test("LiveKit counts size-only participant collections", async () => {
+  const { adapter, grant, options, room, events } = fakeLiveKit();
+  Object.defineProperty(room, "remoteParticipants", { value: { size: 2 } });
+  const session = await adapter.connect(grant, options);
+  assert.deepEqual(events, [2]);
+  await session.disconnect();
+});
+
 test("LiveKit owns one element per audio track and cleans up on unsubscribe and local disconnect", async () => {
   const { adapter, grant, options, room, disconnects, events, connections } = fakeLiveKit();
   const session = await adapter.connect(grant, options);
@@ -442,4 +475,398 @@ test("late speaker playback, transcript seeks and track switches share the recor
   assert.equal(trackTime(recorded, 0), 35);
   assert.equal(trackTime(recorded, 12000), 23);
   assert.equal(trackTime(recorded, 30000, 4), 4);
+});
+
+test("setup reads and tests with fresh credentials and saves only the chosen settings", async () => {
+  const demo = createDemoCallsApiClient();
+  const requests: string[] = [];
+  const patches: Partial<CallSettings>[] = [];
+  const signal = new AbortController().signal;
+  const client = createHttpCallsApiClient({
+    baseUrl: "/api/",
+    getToken: () => "sample-" + requests.length,
+    fetch: async (url, init) => {
+      const headers = new Headers(init?.headers);
+      assert.equal(headers.get("authorization"), "Bearer sample-" + requests.length);
+      requests.push(init?.method + " " + url);
+      if (init?.method === "GET") {
+        assert.equal(init.signal, signal);
+        return Response.json(await demo.getSetupStatus());
+      }
+      assert.equal(headers.get("content-type"), "application/json");
+      const body = JSON.parse(String(init?.body));
+      if (init?.method === "PATCH") {
+        patches.push(body);
+        return Response.json(await demo.updateSettings(body));
+      }
+      assert.deepEqual(body, {});
+      return Response.json(await demo.runSelfTest());
+    },
+  });
+  assert.equal((await client.getSetupStatus(signal)).ready, true);
+  assert.equal((await client.runSelfTest()).ok, true);
+  assert.equal((await client.updateSettings({ autoRecord: false })).autoRecord, false);
+  for (const notice of ["beep", "announcement", "off"] as const) {
+    await client.updateSettings(noticeSettings(notice));
+  }
+  for (const retentionDays of [0, 30, 90, 365]) {
+    assert.equal((await client.updateSettings({ retentionDays })).retentionDays, retentionDays);
+  }
+  assert.deepEqual(patches, [
+    { autoRecord: false },
+    { consentMode: "beep", requireConsentConfirmation: false },
+    { consentMode: "announcement", requireConsentConfirmation: true },
+    { consentMode: "off", requireConsentConfirmation: false },
+    { retentionDays: 0 }, { retentionDays: 30 }, { retentionDays: 90 }, { retentionDays: 365 },
+  ]);
+  assert.deepEqual(requests, [
+    "GET /api/calls/setup-status", "POST /api/calls/self-test",
+    ...patches.map(() => "PATCH /api/calls/settings"),
+  ]);
+});
+
+test("Test my setup checks the microphone, releases every track and runs the self-test even on denial", async (t) => {
+  const client = createDemoCallsApiClient();
+  const run = t.mock.method(client, "runSelfTest");
+  const stop = t.mock.fn();
+  const devices = {
+    async getUserMedia(options: MediaStreamConstraints) {
+      assert.deepEqual(options, { audio: true });
+      return { getTracks: () => [{ stop }, { stop }] };
+    },
+  } as unknown as MediaDevices;
+  const success = await testSetup(client, devices);
+  assert.equal(success.microphone, "");
+  assert.equal(success.result?.ok, true);
+  assert.equal(stop.mock.callCount(), 2);
+  const denied = await testSetup(client, {
+    async getUserMedia() { throw new DOMException("denied", "NotAllowedError"); },
+  } as unknown as MediaDevices);
+  assert.match(denied.microphone, /Allow microphone access/);
+  assert.equal(denied.result?.ok, true);
+  assert.equal(run.mock.callCount(), 2);
+  assert.match(await checkMicrophone({} as MediaDevices), /browser/);
+  client.runSelfTest = async () => { throw new Error("unavailable"); };
+  const failed = await testSetup(client, devices);
+  assert.equal(failed.result, undefined);
+  assert.equal(stop.mock.callCount(), 4);
+});
+
+test("demo reflects automatic, confirmation-first and disabled recording on new joins", async () => {
+  const client = createDemoCallsApiClient();
+  const join = () => client.join(client.simulateRing().id);
+  const first = await join();
+  assert.equal(first.call.recordingStatus, "recording");
+  assert.equal(first.requireConsentConfirmation, false);
+  assert.equal(first.consent, "beep");
+  await client.hangup(first.call.id);
+  await client.updateSettings(noticeSettings("announcement"));
+  const manual = await join();
+  assert.equal(manual.call.state, "active");
+  assert.equal(manual.requireConsentConfirmation, true);
+  assert.equal((await client.confirmConsent(manual.call.id, manual.consent)).recordingStatus, "recording");
+  await client.hangup(manual.call.id);
+  await client.updateSettings(noticeSettings("off"));
+  const silent = await join();
+  assert.equal(silent.consent, "off");
+  assert.equal(silent.call.recordingStatus, "recording");
+  await client.hangup(silent.call.id);
+  await client.updateSettings({ autoRecord: false });
+  assert.equal((await client.runSelfTest()).ok, false);
+  assert.equal((await join()).call.recordingStatus, null);
+  assert.equal((await createDemoCallsApiClient().getSetupStatus()).ready, true);
+});
+
+test("only consent 400s with a valid notice can request a retry", async () => {
+  for (const [status, requiredNotice] of [[400, "unknown"], [403, "off"], [400, null]] as const) {
+    const client = createHttpCallsApiClient({
+      baseUrl: "",
+      fetch: async () => Response.json({ error: "private", requiredNotice }, { status }),
+    });
+    await assert.rejects(client.confirmConsent("id", "beep"), { message: "Call request failed (" + status + ")" });
+  }
+});
+
+async function recordingFixture(confirmation: boolean, changes: CallSettings["consentMode"][]) {
+  const demo = createDemoCallsApiClient();
+  await demo.updateSettings({ autoRecord: false, requireConsentConfirmation: confirmation });
+  const active = await demo.join(demo.simulateRing().id);
+  const notices: string[] = [];
+  const client = createHttpCallsApiClient({
+    baseUrl: "",
+    fetch: async (url, init) => {
+      assert.equal(url, "/api/calls/" + active.call.id + "/consent");
+      const body = JSON.parse(String(init?.body));
+      const { notice } = body;
+      const gated = confirmation && notice !== "off";
+      assert.deepEqual(body, gated ? { granted: true, notice } : { manual: true, notice });
+      notices.push(notice);
+      const requiredNotice = changes.shift();
+      if (requiredNotice) return Response.json({ error: "changed", requiredNotice }, { status: 400 });
+      await demo.updateSettings({ consentMode: notice });
+      return Response.json(await demo.confirmConsent(active.call.id, notice, gated));
+    },
+  });
+  const abort = new AbortController();
+  const start = (joined: Parameters<typeof requestRecording>[0] = active) =>
+    requestRecording(joined, client.confirmConsent, abort.signal);
+  return { start, notices, abort };
+}
+
+test("manual start records with one click, retrying a changed notice at most once", async () => {
+  for (const changes of [[], ["announcement"], ["off"]] as CallSettings["consentMode"][][]) {
+    const expected = ["beep", ...changes];
+    const { start, notices } = await recordingFixture(false, changes);
+    const result = await start();
+    assert.deepEqual(notices, expected);
+    assert.equal(result?.active.consent, expected.at(-1));
+    assert.equal(result?.active.call.recordingStatus, "recording");
+    assert.equal(result?.active.startedManually, true);
+    assert.equal(result?.error, "");
+  }
+  const { start, notices } = await recordingFixture(false, ["announcement", "off"]);
+  const result = await start();
+  assert.deepEqual(notices, ["beep", "announcement"]);
+  assert.equal(result?.active.consent, "off");
+  assert.match(result!.error, /Start recording/);
+});
+
+test("a notice change during confirmation updates the next click without recording early", async () => {
+  for (const changed of ["announcement", "off"] as const) {
+    const { start, notices } = await recordingFixture(true, [changed]);
+    const first = await start();
+    assert.ok(first);
+    assert.deepEqual(notices, ["beep"]);
+    assert.equal(first.active.consent, changed);
+    assert.equal(first.active.requireConsentConfirmation, changed !== "off");
+    assert.match(first.error, changed === "off" ? /Start recording/ : /Confirm consent and record/);
+    const second = await start(first.active);
+    assert.deepEqual(notices, ["beep", changed]);
+    assert.equal(second?.active.call.recordingStatus, "recording");
+    assert.equal(second?.error, "");
+  }
+});
+
+test("hanging up during a notice change cancels the recording retry", async () => {
+  const { start, notices, abort } = await recordingFixture(false, ["announcement"]);
+  const pending = start();
+  abort.abort();
+  assert.equal(await pending, undefined);
+  assert.deepEqual(notices, ["beep"]);
+});
+
+test("silent demo calls bypass confirmation even if the stored flag is set", async () => {
+  const client = createDemoCallsApiClient();
+  await client.updateSettings({ consentMode: "off", requireConsentConfirmation: true });
+  assert.equal((await client.getSetupStatus()).ready, true);
+  const grant = await client.join(client.simulateRing().id);
+  assert.equal(grant.requireConsentConfirmation, false);
+  assert.equal(grant.call.recordingStatus, "recording");
+});
+
+test("rendered setup and recording controls", async (t) => {
+  const root = fileURLToPath(new URL("../../../", import.meta.url));
+  const vite = await createServer({
+    root,
+    configFile: false,
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+    resolve: { alias: { "@": root + "src" } },
+    esbuild: { jsx: "automatic" },
+  });
+  t.after(() => vite.close());
+  const { CallSetupWizard, ActiveCallDock, IncomingCallBanner } = await vite.ssrLoadModule("/src/features/calls/index.ts");
+  const client = createDemoCallsApiClient();
+  const status = await client.getSetupStatus();
+  const setup: CallSetup = {
+    status, checks: status.checks, ready: true, loadFailed: false, retry() {},
+    feedback: undefined, testing: false, saveState: "idle", async save() {}, async runTest() {},
+  };
+  const wizard = (patch: Partial<CallSetup>) =>
+    renderToStaticMarkup(createElement(CallSetupWizard, { setup: { ...setup, ...patch } }));
+
+  await t.test("ready setup shows the test, switch and recording choices", () => {
+    const html = wizard({});
+    assert.match(html, /Automatic call recording is ready/);
+    assert.match(html, /Test my setup/);
+    assert.match(html, /role="switch"/);
+    assert.match(html, /aria-checked="true"/);
+    assert.match(html, /Recording notice/);
+    assert.match(html, /Automatic gentle beep \(Recommended\)/);
+    assert.match(html, /Ask me to confirm before recording/);
+    assert.match(html, /Automatic without a beep/);
+    assert.match(html, /Keep recordings for/);
+    assert.match(html, />Ready</);
+    assert.match(html, />Optional</);
+  });
+
+  await t.test("setup and incoming calls agree on all notice and confirmation combinations", () => {
+    const controller = {
+      incoming: { ...client.simulateRing(), autoRecord: undefined, requireConsentConfirmation: undefined },
+      canConnect: true,
+    };
+    for (const [consentMode, requireConsentConfirmation, preset, confirm] of [
+      ["beep", false, "beep", false],
+      ["beep", true, null, true],
+      ["announcement", false, null, false],
+      ["announcement", true, "announcement", true],
+      ["off", false, "off", false],
+      ["off", true, "off", false],
+    ] as const) {
+      const settings = { ...status.settings, consentMode, requireConsentConfirmation };
+      const html = wizard({ status: { ...status, settings } });
+      const incoming = renderToStaticMarkup(createElement(IncomingCallBanner, { controller, settings }));
+      const checked = [...html.matchAll(/<input [^>]*type="radio"[^>]*>/g)]
+        .filter(([tag]) => tag.includes("checked=")).map(([tag]) => tag.match(/value="([^"]+)"/)?.[1]);
+      assert.deepEqual(checked, preset ? [preset] : []);
+      assert.equal(html.includes("Automatic call recording is ready"), !confirm);
+      assert.equal(html.includes("We’ll wait for you to confirm"), confirm);
+      assert.equal(html.includes("Answer or start any call"), !confirm);
+      assert.equal(incoming.includes("You’ll confirm before recording"), confirm);
+      assert.equal(incoming.includes("Recording starts when you answer"), !confirm);
+      if (preset) assert.doesNotMatch(html, /Current setting/);
+      else if (confirm) assert.match(html, /Current setting: .*confirm.*gentle beep/);
+      else assert.match(html, /Current setting: .*automatically.*announcement/);
+    }
+    const settings = { ...status.settings, autoRecord: false, consentMode: "announcement" as const };
+    assert.match(wizard({ status: { ...status, settings } }), /Current setting: .*Start recording.*announcement/);
+    const incoming = renderToStaticMarkup(createElement(IncomingCallBanner, { controller, settings }));
+    assert.doesNotMatch(incoming, /Recording starts when you answer|You’ll confirm/);
+  });
+
+  await t.test("incoming contact overrides take precedence over global confirmation in either direction", () => {
+    for (const [consentMode, willConfirm] of [["off", true], ["announcement", false]] as const) {
+      const settings = { ...status.settings, consentMode, requireConsentConfirmation: !willConfirm };
+      const incoming = { ...client.simulateRing(), contact: "alice", requireConsentConfirmation: willConfirm };
+      const html = renderToStaticMarkup(createElement(IncomingCallBanner, { controller: { incoming }, settings }));
+      assert.equal(html.includes("You’ll confirm before recording."), willConfirm);
+      assert.equal(html.includes("Recording starts when you answer."), !willConfirm);
+    }
+  });
+
+  await t.test("enabling confirmation mid-call stops manual start until the dock gets an explicit click", async () => {
+    for (const consentMode of ["beep", "announcement"] as const) {
+      const demo = createDemoCallsApiClient();
+      await demo.updateSettings({ autoRecord: false });
+      const grant = await demo.join(demo.simulateRing().id);
+      await demo.updateSettings({ consentMode, requireConsentConfirmation: true });
+      const bodies: unknown[] = [];
+      const http = createHttpCallsApiClient({
+        baseUrl: "",
+        fetch: async (_url, init) => {
+          const body = JSON.parse(String(init?.body));
+          bodies.push(body);
+          try {
+            return Response.json(await demo.confirmConsent(grant.call.id, body.notice, body.granted === true));
+          } catch (error) {
+            return Response.json(error, { status: 400 });
+          }
+        },
+      });
+      const dock = (active: Parameters<typeof requestRecording>[0]) => renderToStaticMarkup(
+        createElement(ActiveCallDock, { controller: { active, outputs: [], output: "default", elapsed: 0 } }),
+      );
+      const signal = new AbortController().signal;
+      assert.match(dock(grant), /Start recording/);
+      const first = await requestRecording(grant, http.confirmConsent, signal);
+      assert.deepEqual(bodies, [{ manual: true, notice: "beep" }]);
+      assert.equal((await demo.getCall(grant.call.id)).state, "active");
+      assert.ok(first);
+      assert.equal(first.active.consent, consentMode);
+      assert.match(first.error, /Recording now requires confirmation/);
+      assert.match(dock(first.active), /Ask everyone if it’s okay to record first.*Confirm consent and record/);
+      const second = await requestRecording(first.active, http.confirmConsent, signal);
+      assert.deepEqual(bodies, [{ manual: true, notice: "beep" }, { granted: true, notice: consentMode }]);
+      assert.equal(second?.active.call.recordingStatus, "recording");
+      assert.equal(second?.error, "");
+    }
+  });
+
+  await t.test("attention and errors show actionable checks and recovery messages", () => {
+    const html = wizard({
+      ready: false,
+      checks: [
+        { id: "livekit", status: "error", label: "LiveKit", summary: "SFU error", action: "Check WebSocket." },
+        { id: "recorder", status: "error", label: "Recording", summary: "Unavailable", action: "Try again." },
+        { id: "autoRecord", status: "attention", label: "Automatic recording", summary: "Off" },
+      ],
+      saveState: "failed",
+      feedback: { microphone: "Allow microphone access." },
+    });
+    assert.match(html, /One quick check before your first call/);
+    assert.match(html, />Issue</);
+    assert.match(html, /Call audio/);
+    assert.doesNotMatch(html, /LiveKit|SFU|WebSocket/);
+    assert.match(html, /Try again/);
+    assert.match(html, /Needs attention/);
+    assert.match(html, /Allow microphone access/);
+    assert.match(html, /role="alert"/);
+    assert.match(html, /Couldn’t save/);
+    assert.doesNotMatch(html, /Automatic call recording is ready/);
+  });
+
+  await t.test("the dock asks only when confirmation is required and never while capture starts", async () => {
+    const grant = await client.join(client.simulateRing().id);
+    function dock(required: boolean, recordingStatus: typeof grant.call.recordingStatus, consent = grant.consent) {
+      const active = {
+        ...grant, consent, requireConsentConfirmation: required,
+        call: { ...grant.call, state: recordingStatus === "recording" ? "recording" : "active", recordingStatus },
+      };
+      const controller = { active, outputs: [], output: "default", elapsed: 0 } as unknown as CallController;
+      return renderToStaticMarkup(createElement(ActiveCallDock, { controller }));
+    }
+    const unavailable = { active: { ...grant, canRecord: false, call: { ...grant.call, state: "active", recordingStatus: null } },
+      outputs: [], output: "default", elapsed: 0 };
+    assert.doesNotMatch(renderToStaticMarkup(createElement(ActiveCallDock, { controller: unavailable })),
+      /Start recording|Confirm consent/);
+    assert.match(dock(false, null), /Start recording/);
+    assert.doesNotMatch(dock(false, null), /Confirm consent|Ask everyone/);
+    assert.match(dock(true, null, "off"), /Start recording/);
+    assert.doesNotMatch(dock(true, null, "off"), /Confirm consent|Ask everyone/);
+    assert.match(dock(true, null), /Ask everyone if it’s okay to record first/);
+    for (const state of ["starting", "recording", "failed", "processing", "completed"] as const) {
+      assert.doesNotMatch(dock(false, state), /Start recording|Confirm consent/);
+    }
+    assert.match(dock(true, null), /Confirm consent and record/);
+    assert.doesNotMatch(dock(true, "starting"), /Confirm consent/);
+    assert.match(dock(false, "starting"), /Starting recording automatically/);
+    assert.match(dock(false, "recording"), /Recording automatically/);
+    assert.match(dock(false, "recording"), /Gentle beep notice enabled/);
+    assert.doesNotMatch(dock(false, "recording"), /Gentle beep played/);
+    assert.doesNotMatch(dock(false, "recording", "off"), /Gentle beep/);
+    assert.match(dock(true, "recording"), /Recording/);
+    assert.doesNotMatch(dock(true, "recording"), /Recording automatically|Confirm consent/);
+    assert.doesNotMatch(dock(false, "failed"), /Confirm consent|Recording automatically|Gentle beep/);
+  });
+
+  await t.test("incoming banner follows live per-call autoRecord and demo updates republish ringing calls", async () => {
+    const freshDemo = createDemoCallsApiClient();
+    const updates: Array<{ type: string; autoRecord?: boolean; requireConsentConfirmation?: boolean }> = [];
+    const unsubscribe = freshDemo.subscribeCallEvents(({ type, call }) => {
+      updates.push({ type, autoRecord: call.autoRecord, requireConsentConfirmation: call.requireConsentConfirmation });
+    });
+    const ringing = freshDemo.simulateRing();
+    assert.equal(ringing.autoRecord, true);
+    assert.equal(ringing.requireConsentConfirmation, false);
+    updates.length = 0;
+    await freshDemo.updateSettings({ autoRecord: false, consentMode: "announcement", requireConsentConfirmation: true });
+    assert.deepEqual(updates, [{ type: "updated", autoRecord: false, requireConsentConfirmation: true }]);
+    updates.length = 0;
+    await freshDemo.updateSettings({ autoRecord: true, consentMode: "announcement", requireConsentConfirmation: true });
+    assert.deepEqual(updates, [{ type: "updated", autoRecord: true, requireConsentConfirmation: true }]);
+    unsubscribe();
+
+    const staleOff = { autoRecord: false, consentMode: "beep" as const, requireConsentConfirmation: false, retentionDays: 0 };
+    const staleOn = { autoRecord: true, consentMode: "beep" as const, requireConsentConfirmation: false, retentionDays: 0 };
+    const liveOnBanner = renderToStaticMarkup(createElement(IncomingCallBanner, {
+      controller: { incoming: { ...ringing, autoRecord: true, requireConsentConfirmation: false }, canConnect: true } as unknown as CallController,
+      settings: staleOff,
+    }));
+    assert.match(liveOnBanner, /Recording starts when you answer/);
+    const liveOffBanner = renderToStaticMarkup(createElement(IncomingCallBanner, {
+      controller: { incoming: { ...ringing, autoRecord: false, requireConsentConfirmation: false }, canConnect: true } as unknown as CallController,
+      settings: staleOn,
+    }));
+    assert.doesNotMatch(liveOffBanner, /Recording starts when you answer|You’ll confirm before recording/);
+  });
 });

@@ -1,3 +1,4 @@
+import { recordingPolicyFrom } from "./recording.ts";
 import type { CallJoinGrant, CallRecord, CallRingEvent, CallTrack, CallsApiClient } from "./types.ts";
 
 export { createDemoCallsApiClient, type DemoCallsApiClient } from "./demo.ts";
@@ -78,13 +79,14 @@ export function createHttpCallsApiClient(options: HttpCallsOptions): Required<Ca
     accept: string,
     signal?: AbortSignal,
     body?: object,
+    method = body ? "POST" : "GET",
   ) {
     signal?.throwIfAborted();
     const headers = new Headers({ Accept: accept });
     if (token) headers.set("Authorization", "Bearer " + token);
     if (body) headers.set("Content-Type", "application/json");
     const response = await send(base + path, {
-      method: body ? "POST" : "GET",
+      method,
       headers,
       signal: signal ?? AbortSignal.timeout(30000),
       redirect: "error",
@@ -94,6 +96,10 @@ export function createHttpCallsApiClient(options: HttpCallsOptions): Required<Ca
       if (response.status === 404 || (await response.json().catch(() => null))?.error === "calls_disabled") {
         throw new CallsDisabledError("Calls are disabled");
       }
+    }
+    if (response.status === 400 && path.endsWith("/consent") && method === "POST") {
+      const policy = recordingPolicyFrom(await response.json().catch(() => null));
+      if (policy) throw Object.assign(new Error("Recording notice changed"), policy);
     }
     if (!response.ok) throw new Error("Call request failed (" + response.status + ")");
     return response;
@@ -108,6 +114,17 @@ export function createHttpCallsApiClient(options: HttpCallsOptions): Required<Ca
   const audioPath = (id: string, trackId?: string) =>
     path(id) + (trackId === undefined ? "" : "/tracks" + path(trackId)) + "/audio";
   return {
+    async getSetupStatus(signal) {
+      return (await request("/setup-status", signal)).json();
+    },
+    async updateSettings(patch) {
+      const token = await options.getToken?.();
+      const response = await sendRequest("/settings", token, "application/json", undefined, patch, "PATCH");
+      return response.json();
+    },
+    async runSelfTest() {
+      return (await request("/self-test", undefined, {})).json();
+    },
     async listCalls(signal) {
       const data: unknown = await (await request("", signal)).json();
       if (!Array.isArray(data)) throw new Error("Call history unavailable");
@@ -143,8 +160,9 @@ export function createHttpCallsApiClient(options: HttpCallsOptions): Required<Ca
     async join(id) {
       return (await request(path(id) + "/join", undefined, {})).json() as Promise<CallJoinGrant>;
     },
-    async confirmConsent(id, notice) {
-      return (await request(path(id) + "/consent", undefined, { granted: true, notice })).json() as Promise<CallRecord>;
+    async confirmConsent(id, notice, confirmed = true) {
+      const body = confirmed ? { granted: true, notice } : { manual: true, notice };
+      return (await request(path(id) + "/consent", undefined, body)).json() as Promise<CallRecord>;
     },
     async decline(id) {
       await request(path(id) + "/decline", undefined, {});
@@ -186,3 +204,5 @@ export function createHttpCallsApiClient(options: HttpCallsOptions): Required<Ca
     },
   };
 }
+
+export { createHttpCallsApiClient as createCallsApiClient };

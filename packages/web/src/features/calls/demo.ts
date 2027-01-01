@@ -1,4 +1,5 @@
-import type { CallRecord, CallRingEvent, CallsApiClient, CallRtcAdapter, CallTrack } from "./types.ts";
+import type { CallRecord, CallRingEvent, CallsApiClient, CallRtcAdapter, CallTrack, CallSettings, CallSetupStatus } from "./types.ts";
+import { needsConfirmation } from "./recording.ts";
 import { demoAudio } from "./demoAudio.ts";
 
 const turns = [
@@ -16,12 +17,47 @@ const turns = [
 ];
 
 export interface DemoCallsApiClient extends CallsApiClient {
+  getSetupStatus(signal?: AbortSignal): Promise<CallSetupStatus>;
+  updateSettings(patch: Partial<CallSettings>): Promise<CallSettings>;
+  runSelfTest: NonNullable<CallsApiClient["runSelfTest"]>;
+  confirmConsent: NonNullable<CallsApiClient["confirmConsent"]>;
   simulateRing(): CallRecord;
   rtc: CallRtcAdapter;
 }
 
 export function createDemoCallsApiClient(): DemoCallsApiClient {
   const listeners = new Set<(event: CallRingEvent) => void>();
+  let settings: CallSettings = {
+    autoRecord: true,
+    consentMode: "beep",
+    requireConsentConfirmation: false,
+    retentionDays: 90,
+  };
+  function setup(): CallSetupStatus {
+    const requiresConfirmation = needsConfirmation(settings);
+    const ready = settings.autoRecord && !requiresConfirmation;
+    return {
+      ready,
+      livekitPublicUrl: null,
+      settings: { ...settings },
+      checks: [
+        { id: "livekit", label: "Calls", status: "ready", summary: "You can make and answer calls." },
+        { id: "recorder", label: "Recording", status: "ready", summary: "Your calls can be saved." },
+        { id: "whisper", label: "Transcripts", status: "ready", summary: "You’ll see who said what in your inbox." },
+        { id: "apns", label: "iPhone alerts", status: "optional", summary: "You can answer here without phone alerts." },
+        { id: "matrix", label: "WhatsApp", status: "optional", summary: "You can make calls without WhatsApp." },
+        {
+          id: "autoRecord",
+          label: "Automatic recording",
+          status: ready ? "ready" : "attention",
+          summary: !settings.autoRecord ? "Automatic recording is off."
+            : requiresConfirmation ? "Recording waits for your confirmation."
+            : "Recording starts when you join.",
+          ...(!settings.autoRecord && { action: "Turn on automatic recording below." }),
+        },
+      ],
+    };
+  }
   let sequence = 0;
   const calls: CallRecord[] = [];
   function create(
@@ -62,8 +98,15 @@ export function createDemoCallsApiClient(): DemoCallsApiClient {
     if (!call || (state && call.state !== state)) throw new Error("Call unavailable");
     return call;
   }
+  function snapshot(call: CallRecord) {
+    return {
+      ...structuredClone(call),
+      autoRecord: settings.autoRecord,
+      requireConsentConfirmation: needsConfirmation(settings),
+    };
+  }
   function notify(type: CallRingEvent["type"], call: CallRecord) {
-    for (const listener of listeners) listener({ type, call: structuredClone(call) });
+    for (const listener of listeners) listener({ type, call: snapshot(call) });
   }
   function finish(call: CallRecord, state: CallRecord["state"]) {
     call.state = state;
@@ -72,16 +115,37 @@ export function createDemoCallsApiClient(): DemoCallsApiClient {
   }
 
   return {
+    async getSetupStatus(signal) {
+      signal?.throwIfAborted();
+      return setup();
+    },
+    async updateSettings(patch) {
+      settings = { ...settings, ...patch };
+      if (settings.consentMode === "off") settings.requireConsentConfirmation = false;
+      for (const call of calls) {
+        if (call.state === "ringing" && call.endedAt === null) notify("updated", call);
+      }
+      return { ...settings };
+    },
+    async runSelfTest() {
+      const { ready, checks } = setup();
+      return {
+        ok: ready,
+        testedAt: Date.now(),
+        summary: ready ? "Your demo setup is ready." : "Check your recording settings below.",
+        checks,
+      };
+    },
     rtc: {
       async connect() {
         return { async setMuted() {}, disconnect() {} };
       },
     },
     async listCalls() {
-      return structuredClone(calls);
+      return calls.map(snapshot);
     },
     async getCall(id) {
-      return structuredClone(find(id));
+      return snapshot(find(id));
     },
     async getTrack(id, name: CallTrack["name"]) {
       const track = find(id).tracks?.find((item) => item.name === name);
@@ -91,16 +155,36 @@ export function createDemoCallsApiClient(): DemoCallsApiClient {
     simulateRing() {
       const call = create("whatsapp", "Test line", "incoming", "ringing");
       notify("ring", call);
-      return structuredClone(call);
+      return snapshot(call);
     },
     async dial({ sourceId, contact }) {
-      return structuredClone(create(sourceId, contact, "outgoing", "ringing"));
+      return snapshot(create(sourceId, contact, "outgoing", "ringing"));
     },
     async join(id) {
-      find(id, "ringing").state = "recording";
-      const call = structuredClone(find(id));
+      const call = find(id, "ringing");
+      const { autoRecord, consentMode } = settings;
+      const requireConsentConfirmation = needsConfirmation(settings);
+      const recording = autoRecord && !requireConsentConfirmation;
+      call.state = recording ? "recording" : "active";
+      call.recordingStatus = recording ? "recording" : null;
       notify("updated", call);
-      return { call, room: id, token: "demo", consent: "beep" };
+      return {
+        call: snapshot(call), room: id, token: "demo", consent: consentMode,
+        canRecord: true, requireConsentConfirmation,
+      };
+    },
+    async confirmConsent(id, notice, confirmed = true) {
+      const call = find(id, "active");
+      const requireConsentConfirmation = needsConfirmation(settings);
+      const policy = { requiredNotice: settings.consentMode, requireConsentConfirmation };
+      if (!confirmed && requireConsentConfirmation) {
+        throw Object.assign(new Error("Confirm consent before recording"), policy);
+      }
+      if (notice !== settings.consentMode) throw Object.assign(new Error("Confirm the required notice"), policy);
+      call.state = "recording";
+      call.recordingStatus = "recording";
+      notify("updated", call);
+      return snapshot(call);
     },
     async decline(id) {
       finish(find(id, "ringing"), "declined");
@@ -108,6 +192,11 @@ export function createDemoCallsApiClient(): DemoCallsApiClient {
     async hangup(id) {
       const call = find(id);
       if (call.endedAt !== null) throw new Error("Call already ended");
+      if (call.recordingStatus === "recording") {
+        call.recordingStatus = "completed";
+        call.tracks = structuredClone(sample.tracks);
+        call.transcript = structuredClone(sample.transcript);
+      }
       finish(call, "completed");
     },
     subscribeCallEvents(listener) {

@@ -2,15 +2,19 @@ import { useEffect } from "react";
 import { PhoneIncoming, Phone, PhoneOff } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { needsConfirmation } from "./recording.ts";
 import { channelLabel } from "./channels.ts";
+import type { CallSettings } from "./types.ts";
 import type { CallController } from "./useCallController.ts";
 
 export function IncomingCallBanner({
   controller,
   channel,
+  settings,
 }: {
   controller: CallController;
   channel?: string;
+  settings?: CallSettings;
 }) {
   const { incoming, answer, decline, declining, canConnect } = controller;
 
@@ -46,6 +50,8 @@ export function IncomingCallBanner({
   }, [incoming, answer, decline, declining, canConnect]);
 
   if (!incoming) return null;
+  const willAutoRecord = incoming.autoRecord ?? Boolean(settings?.autoRecord);
+  const willConfirm = incoming.requireConsentConfirmation ?? (settings ? needsConfirmation(settings) : false);
   return (
     <aside
       aria-label="Incoming call"
@@ -56,6 +62,13 @@ export function IncomingCallBanner({
         <div className="min-w-0 flex-1">
           <p className="text-xs text-muted-foreground">Incoming call</p>
           <p className="truncate font-semibold">{incoming.contact}</p>
+          {willAutoRecord && (
+            <p className="text-sm">
+              {willConfirm
+                ? "You’ll confirm before recording."
+                : "Recording starts when you answer."}
+            </p>
+          )}
         </div>
         <Badge variant="secondary">{channel ?? channelLabel(incoming.sourceId)}</Badge>
       </div>

@@ -67,7 +67,15 @@ Moving an existing account? Follow the [CommsKit migration guide](docs/migrating
 
 ## Self-Hosted Calls & Automatic Recording
 
-Enable the optional [Web Phone and recording stack](docs/calls.md) for LiveKit rooms, MatrixRTC, per-speaker Opus audio and local Whisper transcripts. Completed recordings appear in inbox search under `calls`. Calls and automatic recording are off by default. Obtain consent from every participant before recording.
+Run this from the repository root on a Linux server with Docker Compose v2 and Python 3.
+
+```sh
+./scripts/setup-calls.sh
+```
+
+Setup finds Tailscale or asks how you want to connect. It creates passwords, starts the [Web Phone](docs/calls.md) and checks the services. Open the printed address and sign in as `operator` with `WEB_PHONE_PASSWORD` from `deploy/calls/.env`.
+
+**Get everyone’s consent before joining.** New Calls installations record automatically with a gentle beep. For manual confirmation, open **Calls → Setup & Auto-Record → Recording notice → Ask me to confirm before recording**. Search `calls` in the inbox for saved recordings and local Whisper transcripts.
 
 ## Work from the terminal
 

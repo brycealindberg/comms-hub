@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { CallError, type Call, type CallDevice, type CallState, type CallTrack,
+import { CallError, type Call, type CallDevice, type CallSettings, type CallState, type CallTrack,
   type NotifierKind, type Transcript } from "./contracts.ts";
 
 const transitions: Record<CallState, CallState[]> = {
@@ -79,6 +79,64 @@ export class CallsStore {
           INSERT INTO calls_migrations VALUES (4);
         `);
       }
+      if (!this.db.prepare("SELECT 1 FROM calls_migrations WHERE version=5").get()) {
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS call_settings (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            auto_record INTEGER NOT NULL,
+            consent_mode TEXT NOT NULL,
+            require_consent_confirmation INTEGER NOT NULL,
+            retention_days INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+          ) STRICT;
+          INSERT INTO calls_migrations VALUES (5);
+        `);
+      }
+    });
+  }
+
+  getSettings(defaults: CallSettings): CallSettings {
+    const row = this.db.prepare("SELECT * FROM call_settings WHERE id=1").get();
+    if (!row) return defaults;
+    return {
+      autoRecord: row.auto_record === 1,
+      consentMode: row.consent_mode as CallSettings["consentMode"],
+      requireConsentConfirmation: row.consent_mode !== "off" && row.require_consent_confirmation === 1,
+      retentionDays: Number(row.retention_days),
+    };
+  }
+
+  saveSettings(patch: Partial<CallSettings>, defaults: CallSettings): CallSettings {
+    return this.transaction(() => {
+      if (!patch || typeof patch !== "object" || Array.isArray(patch) ||
+          Object.keys(patch).some(key => !["autoRecord", "consentMode", "requireConsentConfirmation", "retentionDays"].includes(key))) {
+        throw new CallError(400, "Invalid call settings");
+      }
+      const settings = { ...this.getSettings(defaults), ...patch };
+      const { autoRecord, consentMode, retentionDays } = settings;
+      if (typeof autoRecord !== "boolean" || typeof settings.requireConsentConfirmation !== "boolean") {
+        throw new CallError(400, "Recording and confirmation must be on or off");
+      }
+      if (!["off", "beep", "announcement"].includes(consentMode)) {
+        throw new CallError(400, "Choose off, beep or announcement");
+      }
+      if (consentMode === "off") {
+        if (patch.requireConsentConfirmation === true) {
+          throw new CallError(400, "Choose a recording notice before requiring confirmation");
+        }
+        settings.requireConsentConfirmation = false;
+      }
+      if (!Number.isInteger(retentionDays) || retentionDays < 0 || retentionDays > 3650) {
+        throw new CallError(400, "Choose a whole number of days from 0 to 3650");
+      }
+      this.db.prepare(`INSERT INTO call_settings
+        (id, auto_record, consent_mode, require_consent_confirmation, retention_days, updated_at)
+        VALUES (1, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET auto_record=excluded.auto_record, consent_mode=excluded.consent_mode,
+          require_consent_confirmation=excluded.require_consent_confirmation,
+          retention_days=excluded.retention_days, updated_at=excluded.updated_at`)
+        .run(Number(autoRecord), consentMode, Number(settings.requireConsentConfirmation), retentionDays, Date.now());
+      return settings;
     });
   }
 
