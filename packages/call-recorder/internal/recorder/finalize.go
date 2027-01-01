@@ -28,7 +28,7 @@ func (cfg Config) Record(ctx context.Context, r Request) error {
 	if err := os.Mkdir(filepath.Join(dir, "tracks"), 0700); err != nil {
 		return err
 	}
-	m := &manifest{Metadata: Metadata{CallID: r.CallID, RoomName: r.RoomName, StartedAtMS: started.UnixMilli(), ConsentBeep: r.ConsentBeep},
+	m := &manifest{Metadata: Metadata{CallID: r.CallID, RoomName: r.RoomName, StartedAtMS: started.UnixMilli(), ConsentBeep: r.noticeEnabled()},
 		CallbackURL: r.CallbackURL, CallbackToken: r.CallbackToken, Stage: "capturing"}
 	if err := m.save(dir); err != nil {
 		return err

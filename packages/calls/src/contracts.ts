@@ -5,6 +5,35 @@ export interface ConsentPolicy {
   overrides?: Readonly<Record<string, ConsentMode>>;
 }
 
+export interface CallSettings {
+  autoRecord: boolean;
+  consentMode: ConsentMode;
+  requireConsentConfirmation: boolean;
+  retentionDays: number;
+}
+
+export interface CallSetupCheck {
+  id: "livekit" | "recorder" | "whisper" | "apns" | "matrix" | "autoRecord";
+  label: string;
+  status: "ready" | "attention" | "optional" | "error";
+  summary: string;
+  action?: string;
+}
+
+export interface CallSetupStatus {
+  ready: boolean;
+  livekitPublicUrl: string | null;
+  checks: CallSetupCheck[];
+  settings: CallSettings;
+}
+
+export interface CallSelfTestResult {
+  ok: boolean;
+  testedAt: number;
+  summary: string;
+  checks: CallSetupCheck[];
+}
+
 export type CallState = "ringing" | "active" | "recording" | "transcribing"
   | "completed" | "missed" | "declined" | "failed";
 export interface Call {

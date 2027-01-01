@@ -276,3 +276,34 @@ test("hangup during a retry preserves the processing checkpoint and a later deli
   assert.deepEqual(completed.transcript, pending.transcript);
   assert.equal(attempts, 2);
 });
+
+test("live consent settings protect joins and confirmation while contact overrides take precedence", async t => {
+  const starts: string[] = [];
+  const service = setup(t, {
+    consent: { mode: "off", overrides: { alice: "beep" } },
+    recorder: {
+      async startRecording(_, mode) { starts.push(mode); },
+      async stopRecording() {},
+      parseRecordingIngest: parseNativeRecording,
+    },
+  });
+  service.updateSettings({ autoRecord: false, consentMode: "announcement" });
+  const first = await service.handleEvent(ring);
+  assert.ok(first);
+  assert.equal((await service.join(first.id, "one")).consent, "beep");
+  assert.deepEqual(starts, []);
+  service.updateSettings({ autoRecord: true });
+  await service.join(first.id, "two");
+  assert.deepEqual(starts, ["beep"]);
+  const second = await service.handleEvent({ ...ring, eventId: "e2", externalId: "other", contact: "bob" });
+  assert.ok(second);
+  service.updateSettings({ requireConsentConfirmation: true });
+  const grant = await service.join(second.id, "one", true);
+  assert.equal(grant.requireConsentConfirmation, true);
+  assert.equal(grant.consent, "announcement");
+  assert.equal(grant.call.state, "active");
+  service.updateSettings({ consentMode: "beep" });
+  await assert.rejects(service.confirmConsent(second.id, "announcement"), { status: 400 });
+  await service.confirmConsent(second.id, "beep");
+  assert.deepEqual(starts, ["beep", "beep"]);
+});

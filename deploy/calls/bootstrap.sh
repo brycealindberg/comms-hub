@@ -3,19 +3,28 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")"
 umask 077
 
-exec python3 - "$@" <<'PY'
+exec python3 - "$@" 3<&0 <<'PY'
 import argparse
 import ipaddress
+import json
 import os
 from pathlib import Path
 import re
+import secrets
 from string import Template
 import subprocess
+import sys
 import tempfile
 
 parser = argparse.ArgumentParser(prog="./bootstrap.sh")
 parser.add_argument("--network", choices=["tailscale", "public"])
+parser.add_argument("--auto", action="store_true", help="Find this computer on Tailscale or ask for its address")
+parser.add_argument("--domain", help="Web Phone hostname without https://")
+parser.add_argument("--ip", help="IPv4 address for calls")
+parser.add_argument("--dry-run", action="store_true", help="Preview setup without writing files")
 args = parser.parse_args()
+sys.stdin = os.fdopen(3)
+tailnet = ipaddress.ip_network("100.64.0.0/10")
 env = Path(".env")
 runtime = Path(".runtime")
 
@@ -40,27 +49,91 @@ def parse(text):
     return values
 
 
+def tailscale_address():
+    try:
+        status = json.loads(subprocess.check_output(
+            ["tailscale", "status", "--json"], stderr=subprocess.DEVNULL, timeout=5))
+        if status.get("BackendState", "Running") != "Running":
+            return None, None
+        node = status["Self"]
+        addresses = node.get("TailscaleIPs") or status.get("TailscaleIPs", [])
+        for address in addresses:
+            if ipaddress.ip_address(address) in tailnet:
+                return node.get("DNSName", "").rstrip(".").lower(), address
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None, None
+
+
+def ask(question):
+    if not sys.stdin.isatty():
+        parser.error("Pass --network tailscale or --network public with --domain HOST --ip IPV4.")
+    print(question, file=sys.stderr, end=" ", flush=True)
+    answer = sys.stdin.readline().strip()
+    if not answer:
+        parser.error("No answer received. Run setup again when you have the details.")
+    return answer
+
+
 defaults = parse(Path(".env.example").read_text())
 source = (env if env.exists() else Path(".env.example")).read_text()
 values = {**defaults, **parse(source)}
-network = args.network or values["COMMS_CALLS_NETWORK"]
+network = args.network
+domain = args.domain or os.getenv("CALLS_DOMAIN")
+address = args.ip or os.getenv("CALLS_NODE_IP")
+if not args.auto:
+    network = network or values["COMMS_CALLS_NETWORK"]
+    domain = domain or values["CALLS_DOMAIN"]
+    address = address or values["CALLS_NODE_IP"]
+else:
+    saved = values["COMMS_CALLS_NETWORK"]
+    if env.exists() and (values["CALLS_DOMAIN"], values["CALLS_NODE_IP"]) != (
+        defaults["CALLS_DOMAIN"], defaults["CALLS_NODE_IP"]
+    ):
+        network = network or saved
+        if network == saved:
+            domain = domain or values["CALLS_DOMAIN"]
+            address = address or values["CALLS_NODE_IP"]
+    if network != "public" and not (network and domain and address):
+        dns, ipv4 = tailscale_address()
+        if ipv4:
+            network = "tailscale"
+            domain = domain or dns
+            address = address or ipv4
+    if not network:
+        if args.dry_run and not sys.stdin.isatty() and not (domain or address):
+            print("Setup would ask you to choose private Tailscale or a public domain and enter the server address.")
+            sys.exit(0)
+        choice = ask("Who can reach this phone? Enter 1 for private Tailscale or 2 for a public domain.")
+        network = {"1": "tailscale", "2": "public"}.get(choice, choice.lower())
+    if network in ("tailscale", "public"):
+        kind = "Tailscale" if network == "tailscale" else "public"
+        if not domain and not address:
+            pair = ask(f"What are this computer's {kind} hostname and IPv4 address? Separate them with a space.").split()
+            if len(pair) != 2:
+                parser.error("Enter the hostname followed by a space and the IPv4 address.")
+            domain, address = pair
+        elif not domain:
+            domain = ask(f"What is this computer's {kind} hostname, without https://?")
+        elif not address:
+            address = ask(f"What is this computer's {kind} IPv4 address?")
 if network not in ("tailscale", "public"):
     parser.error("Choose --network tailscale or --network public")
 values["COMMS_CALLS_NETWORK"] = network
-domain = values["CALLS_DOMAIN"] = os.getenv("CALLS_DOMAIN", values["CALLS_DOMAIN"])
+values["CALLS_DOMAIN"] = domain
 if len(domain) > 253 or "." not in domain or any(
     not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
     for label in domain.split(".")
 ):
     parser.error("Set CALLS_DOMAIN to a DNS name without a scheme or path")
 try:
-    ip = ipaddress.IPv4Address(os.getenv("CALLS_NODE_IP", values["CALLS_NODE_IP"]))
+    ip = ipaddress.IPv4Address(address)
 except ValueError:
     parser.error("Set CALLS_NODE_IP to the server's advertised IPv4 address")
 private = network == "tailscale"
-if private and ip not in ipaddress.ip_network("100.64.0.0/10"):
+if private and ip not in tailnet:
     parser.error("Tailscale requires the local tailnet IPv4 address")
-if not private and (ip in ipaddress.ip_network("100.64.0.0/10") or ip.is_loopback
+if not private and (ip in tailnet or ip.is_loopback
                     or ip.is_unspecified or ip.is_multicast):
     parser.error("Public mode requires the VPS IPv4 address")
 values.update(
@@ -71,6 +144,7 @@ values.update(
 )
 for key, choices in {
     "SIP_ALLOW_PRIVATE": ("true", "false"),
+    "COMMS_CALLS_REQUIRE_CONFIRMATION": ("true", "false"),
     "COMMS_CALLS_AUTO_RECORD": ("true", "false"),
     "COMMS_CALLS_CONSENT": ("off", "beep", "announcement"),
     "WHISPER_MODEL": ("base", "small"),
@@ -78,9 +152,13 @@ for key, choices in {
     if values[key] not in choices:
         parser.error(f"{key} must be one of {', '.join(choices)}")
 
+if args.dry_run:
+    print(f"Would prepare {network} calls at https://{domain}/ using {ip}. No files changed.")
+    sys.exit(0)
+
 for key, default in defaults.items():
     if default == "REPLACE_ME" and values[key] in ("", default):
-        values[key] = subprocess.check_output(["openssl", "rand", "-hex", "32"], text=True).strip()
+        values[key] = secrets.token_hex(32)
 
 render = dict(values, CADDY_SITE="http://:80" if private else domain)
 templates = {p.stem: Template(p.read_text()).substitute(render) for p in Path(".").glob("*.tmpl")}
@@ -97,6 +175,8 @@ for name, text in templates.items():
 (runtime / "whatsapp").mkdir(exist_ok=True, mode=0o700)
 
 print(f"Rendered {network} configuration in {Path.cwd()}.")
+if args.auto:
+    sys.exit(0)
 if domain == "calls.example.com" or str(ip) == "100.64.0.10":
     print("Replace example CALLS_DOMAIN and CALLS_NODE_IP in .env and run ./bootstrap.sh again.")
 print("Run from deploy/calls after installing the calls-enabled Hub, Web Phone and recorder sources:")

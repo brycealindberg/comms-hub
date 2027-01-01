@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import {
   AudioLines,
   Bell,
   BellOff,
+  ChevronDown,
   Phone,
   PhoneIncoming,
   PhoneOutgoing,
@@ -15,6 +16,8 @@ import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { ActiveCallDock } from "./ActiveCallDock.tsx";
 import { CallRecordingPlayer } from "./CallRecordingPlayer.tsx";
+import { CallSetupWizard } from "./CallSetupWizard.tsx";
+import { useCallSetup } from "./useCallSetup.ts";
 import { CallSelect } from "./CallSelect.tsx";
 import { IncomingCallBanner } from "./IncomingCallBanner.tsx";
 import { createDemoCallsApiClient, type DemoCallsApiClient } from "./api.ts";
@@ -85,7 +88,7 @@ function RecordingDetail({ client, call }: { client: CallsApiClient; call: CallR
     return (
       <div role="alert">
         Couldn’t load the recording.{" "}
-        <Button variant="outline" onClick={() => setAttempt((n) => n + 1)}>
+        <Button className="min-h-11" variant="outline" onClick={() => setAttempt((n) => n + 1)}>
           Retry
         </Button>
       </div>
@@ -123,6 +126,13 @@ export function CallsPanel({ client: supplied, rtc, background, channels = defau
     dial,
     retryHangup,
   } = controller;
+  const setup = useCallSetup(client, !background || !!incoming);
+  const setupId = useId();
+  const [expanded, setExpanded] = useState<boolean>();
+  useEffect(() => {
+    if (setup.ready === false) setExpanded(true);
+  }, [setup.ready]);
+  const showSetup = expanded ?? setup.ready === false;
   const [target, setTarget] = useState("");
   const [sourceId, setSourceId] = useState(channels[0]?.value ?? "");
   const [selection, setSelection] = useState<string>();
@@ -135,6 +145,7 @@ export function CallsPanel({ client: supplied, rtc, background, channels = defau
     <>
       <IncomingCallBanner
         controller={controller}
+        settings={setup.status?.settings}
         channel={incoming && channelLabel(incoming.sourceId, channels)}
       />
       <ActiveCallDock controller={controller} />
@@ -142,7 +153,7 @@ export function CallsPanel({ client: supplied, rtc, background, channels = defau
         <div role="alert" className="flex flex-wrap items-center gap-2 text-destructive">
           {error}
           {retryHangup && (
-            <Button variant="outline" onClick={retryHangup}>
+            <Button className="min-h-11" variant="outline" onClick={retryHangup}>
               Retry hangup
             </Button>
           )}
@@ -170,6 +181,25 @@ export function CallsPanel({ client: supplied, rtc, background, channels = defau
           {demo && <Badge variant="outline">Demo</Badge>}
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {client.getSetupStatus && (
+            <Button
+              variant="outline"
+              className="min-h-11"
+              aria-expanded={showSetup}
+              aria-controls={setupId}
+              onClick={() => setExpanded(!showSetup)}
+            >
+              <span aria-hidden className={cn(
+                "size-2.5 rounded-full",
+                setup.ready == null ? "bg-muted-foreground" : setup.ready ? "bg-status-success-foreground" : "bg-status-warning-foreground",
+              )} />
+              Setup &amp; Auto-Record
+              <span className="sr-only">
+                {setup.ready == null ? "Checking" : setup.ready ? "Ready" : "Needs attention"}
+              </span>
+              <ChevronDown aria-hidden className={cn(showSetup && "rotate-180")} />
+            </Button>
+          )}
           {demo && (
             <Button
               variant="outline"
@@ -194,8 +224,13 @@ export function CallsPanel({ client: supplied, rtc, background, channels = defau
       </header>
       {ringtone.blocked && <p role="alert">Sound is blocked. Allow audio in your browser to hear calls.</p>}
       {offline && <p role="status">Reconnecting to call updates…</p>}
-      {!demo && !rtc && <p role="status">Calling is unavailable until an audio adapter is connected.</p>}
+      {!demo && !rtc && <p role="status">Calling isn’t available on this device.</p>}
       {controls}
+      {client.getSetupStatus && (
+        <div id={setupId} hidden={!showSetup}>
+          {showSetup && <CallSetupWizard setup={setup} />}
+        </div>
+      )}
       <form
         aria-label="Dial"
         className="flex flex-wrap items-center gap-2 rounded-xl border bg-card p-3"
@@ -206,7 +241,7 @@ export function CallsPanel({ client: supplied, rtc, background, channels = defau
       >
         <CallSelect
           label="Call channel"
-          items={channels}
+          items={channels.map(({ value }) => ({ value, label: channelLabel(value, channels) }))}
           value={sourceId}
           onChange={setSourceId}
           disabled={busy}
@@ -215,9 +250,9 @@ export function CallsPanel({ client: supplied, rtc, background, channels = defau
           <Input
             required
             maxLength={1024}
-            aria-label="Call target"
+            aria-label={demo ? "Number or room" : "Room name"}
             className="min-h-11"
-            placeholder={demo ? "Number or room" : "Room label"}
+            placeholder={demo ? "Number or room" : "Room name"}
             value={target}
             onChange={(event) => setTarget(event.target.value)}
             spellCheck={false}

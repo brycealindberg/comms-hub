@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { database } from "./contractorHelpers.ts";
 import { credentials, decode, webhookToken } from "../../calls/test/fixtures.ts";
+import type { CallSetupStatus, CallSelfTestResult } from "@comms-hub/calls";
 import { MatrixAdapter } from "@comms-hub/adapter-sdk";
 import { CallsAdapter } from "@comms-hub/adapter-calls";
 import { createHubServer, createMemoryHub, validateConfig, type CallsConfig } from "../src/index.ts";
@@ -16,6 +17,7 @@ const rtcUrl = "wss://rtc.example.test";
 async function setup(t: TestContext, overrides: CallsConfig = {}, failRecorder = false) {
   const audioDir = await mkdtemp(join(tmpdir(), "calls-hub-"));
   const starts: Record<string, string>[] = [];
+  const probes: [string, string | null][] = [];
   const stops: string[] = [];
   const transcribed: string[] = [];
   const hub = createMemoryHub({
@@ -33,6 +35,12 @@ async function setup(t: TestContext, overrides: CallsConfig = {}, failRecorder =
     fetchImpl: async (input, init) => {
       const url = new URL(String(input));
       const auth = new Headers(init?.headers).get("authorization");
+      if (url.pathname === "/" || url.pathname === "/health" || url.pathname === "/_matrix/client/versions") {
+        probes.push([url.href, auth]);
+        if (url.host === "matrix.test") throw new Error("private matrix-test");
+        if (url.host === "recorder.test" && failRecorder) return new Response("private recorder-test", { status: 503 });
+        return Response.json({ ok: true });
+      }
       if (url.host === "matrix.test") {
         if (url.pathname === "/_matrix/federation/v1/openid/userinfo") {
           return Response.json({ sub: "@" + url.searchParams.get("access_token") + ":example.test" });
@@ -81,7 +89,7 @@ async function setup(t: TestContext, overrides: CallsConfig = {}, failRecorder =
     assert.equal(response.status, 201);
     return "/api/calls/" + (await response.json()).id;
   }
-  return { request, create, hub, starts, stops, transcribed, close };
+  return { request, create, hub, starts, stops, transcribed, close, probes };
 }
 
 test("owner joins a LiveKit room, signed webhook ends it and shutdown closes SSE and SQLite", async t => {
@@ -105,6 +113,8 @@ test("owner joins a LiveKit room, signed webhook ends it and shutdown closes SSE
   const start = starts[0]!;
   assert.equal(start.callbackUrl, "https://hub.test" + path + "/recording-complete");
   assert.equal(start.callbackToken, key);
+  assert.equal(start.consentNotice, "off");
+  assert.equal(start.consentBeep, false);
   assert.equal(start.livekitUrl, credentials.url);
   assert.equal(start.callId, grant.call.id);
   assert.equal(start.roomName, grant.call.id);
@@ -208,7 +218,8 @@ test("recorder-only multipart ingest stores seekable audio and indexes speaker t
 });
 
 test("notice requires affirmative confirmation and upload limit is independent of normal JSON", async t => {
-  const { request, create, starts } = await setup(t, { consentPolicy: "announcement", maxRecordingUploadBytes: 120 });
+  const { request, create, starts } = await setup(t, { consentPolicy: "announcement",
+    requireNoticeConfirmation: true, maxRecordingUploadBytes: 120 });
   const path = await create();
   const { call } = await (await request(path + "/join", owner, { record: true })).json();
   assert.equal(call.state, "active");
@@ -246,6 +257,7 @@ test("calls config resolves named secrets only when enabled and rejects unknown 
   assert.equal(calls.recorderApiKey, "record");
   assert.equal(calls.maxRecordingUploadBytes, 256 * 1024 * 1024);
   assert.equal(calls.autoRecordDefault, false);
+  assert.equal(calls.requireNoticeConfirmation, false);
   assert.throws(() => validateConfig({ calls: { enabled: true, consentPolicy: "unknown" } }), /consentPolicy/);
 });
 
@@ -410,4 +422,77 @@ test("recording completion updates a placeholder and reuses its mix on retry", a
   assert.equal(messages.length, 1);
   assert.deepEqual(messages[0]!.attachments.map(a => a.id), [ids[0]]);
   assert.match(messages[0]!.text, /Telescope/);
+});
+
+test("joining with a notice starts once and grants the recorder permission to play it", async t => {
+  const { request, create, starts, hub } = await setup(t, { consentPolicy: "announcement" });
+  for (const notice of ["announcement", "beep"] as const) {
+    if (notice === "beep") hub.calls!.service.updateSettings({ consentMode: notice });
+    const path = await create();
+    const grant = await (await request(path + "/join", owner, {})).json();
+    assert.equal(grant.requireConsentConfirmation, false);
+    assert.equal(grant.call.recordingStatus, "starting");
+    await request(path + "/join", owner, {});
+    const start = starts.at(-1)!;
+    assert.equal(start.consentNotice, notice);
+    assert.equal(start.consentBeep, true);
+    assert.equal(decode(start.token!).video.canPublish, true);
+    assert.equal(decode(start.token!).video.canPublishData, false);
+  }
+  assert.equal(starts.length, 2);
+});
+
+test("setup probes only send credentials to the recorder and optional outages do not block calls", async t => {
+  const { request, probes, starts, hub } = await setup(t, { livekitPublicUrl: rtcUrl + "/room?token=private" });
+  const status: CallSetupStatus = await (await request("/api/calls/setup-status")).json();
+  assert.equal(status.ready, true);
+  assert.equal(status.livekitPublicUrl, rtcUrl + "/room");
+  assert.deepEqual(probes.sort(), [
+    ["https://example.com/", null], ["https://matrix.test/_matrix/client/versions", null],
+    ["https://recorder.test/health", "Bearer " + key], ["https://whisper.test/health", null],
+  ]);
+  assert.equal(status.checks.find(c => c.id === "apns")?.status, "optional");
+  assert.equal(status.checks.find(c => c.id === "matrix")?.status, "attention");
+  assert.doesNotMatch(JSON.stringify(status), /private|matrix-test|recorder-test|test-secret/);
+  hub.calls!.service.updateSettings({ autoRecord: false });
+  const testResult: CallSelfTestResult = await (await request("/api/calls/self-test", owner, {})).json();
+  assert.equal(testResult.ok, false);
+  assert.equal(testResult.checks.find(c => c.id === "autoRecord")?.status, "attention");
+  assert.ok(testResult.testedAt > 0);
+  assert.equal(probes.length, 8);
+  assert.equal(starts.length, 0);
+});
+
+test("self-test reports a failed recorder without exposing its response", async t => {
+  const { request } = await setup(t, { matrixHomeserverUrl: undefined }, true);
+  const result: CallSelfTestResult = await (await request("/api/calls/self-test", owner, {})).json();
+  assert.equal(result.ok, false);
+  assert.equal(result.checks.find(c => c.id === "recorder")?.status, "error");
+  assert.equal(result.checks.find(c => c.id === "matrix")?.status, "optional");
+  assert.doesNotMatch(JSON.stringify(result), /private|recorder-test|test-secret/);
+});
+
+test("hourly cleanup honors retention enabled after startup", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { hub, close } = await setup(t);
+  const service = hub.calls!.service;
+  async function seed(days: number) {
+    const { id } = service.store.createCall({ sourceId: "webrtc", externalId: "room", direction: "incoming", contact: "A" });
+    service.store.transition(id, "active");
+    service.store.transition(id, "completed");
+    service.store.db.prepare("UPDATE calls SET endedAt=? WHERE id=?").run(Date.now() - days * 86400000, id);
+    service.store.saveTracks(id, [{ name: "call.ogg", size: 4, speaker: null, startedAtMs: 0 }]);
+    const dir = join(service.mediaDir!, id);
+    await mkdir(dir);
+    const file = join(dir, "call.ogg");
+    await writeFile(file, "OggS");
+    return file;
+  }
+  const old = await seed(2);
+  const recent = await seed(0);
+  service.updateSettings({ retentionDays: 1 });
+  t.mock.timers.tick(3600000);
+  await close();
+  await assert.rejects(readFile(old), { code: "ENOENT" });
+  assert.equal(await readFile(recent, "utf8"), "OggS");
 });

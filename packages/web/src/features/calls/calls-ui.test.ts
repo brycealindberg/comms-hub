@@ -2,9 +2,16 @@ import assert from "node:assert/strict";
 import { resolveObjectURL } from "node:buffer";
 import { EventEmitter } from "node:events";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createServer } from "vite";
 
 import { createDemoCallsApiClient, createHttpCallsApiClient } from "./api.ts";
 import { createLiveKitCallRtcAdapter, type LiveKitSdkLike } from "./livekitAdapter.ts";
+import { checkMicrophone, noticeSettings, testSetup, type CallSetup } from "./useCallSetup.ts";
+import type { CallController } from "./useCallController.ts";
+import type { CallSettings } from "./types.ts";
 import { activeTurnIndex, formatCallTime, recordingTime, trackTime } from "./timing.ts";
 
 test("clock truncates fractional seconds and handles unknown durations", () => {
@@ -442,4 +449,185 @@ test("late speaker playback, transcript seeks and track switches share the recor
   assert.equal(trackTime(recorded, 0), 35);
   assert.equal(trackTime(recorded, 12000), 23);
   assert.equal(trackTime(recorded, 30000, 4), 4);
+});
+
+test("setup reads and tests with fresh credentials and saves only the chosen settings", async () => {
+  const demo = createDemoCallsApiClient();
+  const requests: string[] = [];
+  const patches: Partial<CallSettings>[] = [];
+  const signal = new AbortController().signal;
+  const client = createHttpCallsApiClient({
+    baseUrl: "/api/",
+    getToken: () => "sample-" + requests.length,
+    fetch: async (url, init) => {
+      const headers = new Headers(init?.headers);
+      assert.equal(headers.get("authorization"), "Bearer sample-" + requests.length);
+      requests.push(init?.method + " " + url);
+      if (init?.method === "GET") {
+        assert.equal(init.signal, signal);
+        return Response.json(await demo.getSetupStatus());
+      }
+      assert.equal(headers.get("content-type"), "application/json");
+      const body = JSON.parse(String(init?.body));
+      if (init?.method === "PATCH") {
+        patches.push(body);
+        return Response.json(await demo.updateSettings(body));
+      }
+      assert.deepEqual(body, {});
+      return Response.json(await demo.runSelfTest());
+    },
+  });
+  assert.equal((await client.getSetupStatus(signal)).ready, true);
+  assert.equal((await client.runSelfTest()).ok, true);
+  assert.equal((await client.updateSettings({ autoRecord: false })).autoRecord, false);
+  for (const notice of ["beep", "announcement", "off"] as const) {
+    await client.updateSettings(noticeSettings(notice));
+  }
+  for (const retentionDays of [0, 30, 90, 365]) {
+    assert.equal((await client.updateSettings({ retentionDays })).retentionDays, retentionDays);
+  }
+  assert.deepEqual(patches, [
+    { autoRecord: false },
+    { consentMode: "beep", requireConsentConfirmation: false },
+    { consentMode: "announcement", requireConsentConfirmation: true },
+    { consentMode: "off", requireConsentConfirmation: false },
+    { retentionDays: 0 }, { retentionDays: 30 }, { retentionDays: 90 }, { retentionDays: 365 },
+  ]);
+  assert.deepEqual(requests, [
+    "GET /api/calls/setup-status", "POST /api/calls/self-test",
+    ...patches.map(() => "PATCH /api/calls/settings"),
+  ]);
+});
+
+test("Test my setup checks the microphone, releases every track and runs the self-test even on denial", async (t) => {
+  const client = createDemoCallsApiClient();
+  const run = t.mock.method(client, "runSelfTest");
+  const stop = t.mock.fn();
+  const devices = {
+    async getUserMedia(options: MediaStreamConstraints) {
+      assert.deepEqual(options, { audio: true });
+      return { getTracks: () => [{ stop }, { stop }] };
+    },
+  } as unknown as MediaDevices;
+  const success = await testSetup(client, devices);
+  assert.equal(success.microphone, "");
+  assert.equal(success.result?.ok, true);
+  assert.equal(stop.mock.callCount(), 2);
+  const denied = await testSetup(client, {
+    async getUserMedia() { throw new DOMException("denied", "NotAllowedError"); },
+  } as unknown as MediaDevices);
+  assert.match(denied.microphone, /Allow microphone access/);
+  assert.equal(denied.result?.ok, true);
+  assert.equal(run.mock.callCount(), 2);
+  assert.match(await checkMicrophone({} as MediaDevices), /browser/);
+  client.runSelfTest = async () => { throw new Error("unavailable"); };
+  const failed = await testSetup(client, devices);
+  assert.equal(failed.result, undefined);
+  assert.equal(stop.mock.callCount(), 4);
+});
+
+test("demo reflects automatic, confirmation-first and disabled recording on new joins", async () => {
+  const client = createDemoCallsApiClient();
+  const join = () => client.join(client.simulateRing().id);
+  const first = await join();
+  assert.equal(first.call.recordingStatus, "recording");
+  assert.equal(first.requireConsentConfirmation, false);
+  assert.equal(first.consent, "beep");
+  await client.hangup(first.call.id);
+  await client.updateSettings(noticeSettings("announcement"));
+  const manual = await join();
+  assert.equal(manual.call.state, "active");
+  assert.equal(manual.requireConsentConfirmation, true);
+  assert.equal((await client.confirmConsent(manual.call.id, manual.consent)).recordingStatus, "recording");
+  await client.hangup(manual.call.id);
+  await client.updateSettings(noticeSettings("off"));
+  const silent = await join();
+  assert.equal(silent.consent, "off");
+  assert.equal(silent.call.recordingStatus, "recording");
+  await client.hangup(silent.call.id);
+  await client.updateSettings({ autoRecord: false });
+  assert.equal((await client.runSelfTest()).ok, false);
+  assert.equal((await join()).call.recordingStatus, null);
+  assert.equal((await createDemoCallsApiClient().getSetupStatus()).ready, true);
+});
+
+test("rendered setup and recording controls", async (t) => {
+  const root = fileURLToPath(new URL("../../../", import.meta.url));
+  const vite = await createServer({
+    root,
+    configFile: false,
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+    resolve: { alias: { "@": root + "src" } },
+    esbuild: { jsx: "automatic" },
+  });
+  t.after(() => vite.close());
+  const { CallSetupWizard, ActiveCallDock } = await vite.ssrLoadModule("/src/features/calls/index.ts");
+  const client = createDemoCallsApiClient();
+  const status = await client.getSetupStatus();
+  const setup: CallSetup = {
+    status, checks: status.checks, ready: true, loadFailed: false, retry() {},
+    feedback: undefined, testing: false, saveState: "idle", async save() {}, async runTest() {},
+  };
+  const wizard = (patch: Partial<CallSetup>) =>
+    renderToStaticMarkup(createElement(CallSetupWizard, { setup: { ...setup, ...patch } }));
+
+  await t.test("ready setup shows the test, switch and recording choices", () => {
+    const html = wizard({});
+    assert.match(html, /Automatic call recording is ready/);
+    assert.match(html, /Test my setup/);
+    assert.match(html, /role="switch"/);
+    assert.match(html, /aria-checked="true"/);
+    assert.match(html, /Recording notice/);
+    assert.match(html, /Automatic gentle beep \(Recommended\)/);
+    assert.match(html, /Ask me to confirm before recording/);
+    assert.match(html, /Automatic without a beep/);
+    assert.match(html, /Keep recordings for/);
+    assert.match(html, />Ready</);
+    assert.match(html, />Optional</);
+  });
+
+  await t.test("attention and errors show actionable checks and recovery messages", () => {
+    const html = wizard({
+      ready: false,
+      checks: [
+        { id: "livekit", status: "error", label: "LiveKit", summary: "SFU error", action: "Check WebSocket." },
+        { id: "recorder", status: "error", label: "Recording", summary: "Unavailable", action: "Try again." },
+        { id: "autoRecord", status: "attention", label: "Automatic recording", summary: "Off" },
+      ],
+      saveState: "failed",
+      feedback: { microphone: "Allow microphone access." },
+    });
+    assert.match(html, /One quick check before your first call/);
+    assert.match(html, />Issue</);
+    assert.match(html, /Call audio/);
+    assert.doesNotMatch(html, /LiveKit|SFU|WebSocket/);
+    assert.match(html, /Try again/);
+    assert.match(html, /Needs attention/);
+    assert.match(html, /Allow microphone access/);
+    assert.match(html, /role="alert"/);
+    assert.match(html, /Couldn’t save/);
+    assert.doesNotMatch(html, /Automatic call recording is ready/);
+  });
+
+  await t.test("the dock asks only when confirmation is required and never while capture starts", async () => {
+    const grant = await client.join(client.simulateRing().id);
+    function dock(required: boolean, recordingStatus: typeof grant.call.recordingStatus, consent = grant.consent) {
+      const active = {
+        ...grant, consent, requireConsentConfirmation: required,
+        call: { ...grant.call, state: recordingStatus === "recording" ? "recording" : "active", recordingStatus },
+      };
+      const controller = { active, outputs: [], output: "default", elapsed: 0 } as unknown as CallController;
+      return renderToStaticMarkup(createElement(ActiveCallDock, { controller }));
+    }
+    assert.doesNotMatch(dock(false, null), /Confirm consent/);
+    assert.match(dock(true, null), /Confirm consent and record/);
+    assert.doesNotMatch(dock(true, "starting"), /Confirm consent/);
+    assert.match(dock(false, "starting"), /Starting recording automatically/);
+    assert.match(dock(false, "recording"), /Recording automatically/);
+    assert.match(dock(false, "recording"), /Gentle beep played/);
+    assert.doesNotMatch(dock(false, "recording", "off"), /Gentle beep/);
+    assert.doesNotMatch(dock(true, "recording"), /Recording automatically|Confirm consent/);
+    assert.doesNotMatch(dock(false, "failed"), /Confirm consent|Recording automatically|Gentle beep/);
+  });
 });

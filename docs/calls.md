@@ -1,8 +1,52 @@
 # CommsHub Calls
 
-Run a Web Phone, record each speaker and search the transcript on your own hardware. A browser and microphone are enough. The core path needs no cloud speech key, hosted SFU or paid calling API.
+## One-Command Setup (`./scripts/setup-calls.sh`)
 
-**Before you start** — Use a checkout with the calls-enabled Hub, Web Phone and `packages/call-recorder/Dockerfile`. An older Hub can pass its health check while rejecting `/api/calls`. The [WhatsApp integration](#whatsapp-and-matrixrtc) needs a dedicated Matrix account in each call room.
+Run this from the repository root on the computer that will host your Web Phone.
+
+```sh
+./scripts/setup-calls.sh
+```
+
+Use a Linux computer with Bash, Python 3, Docker Engine and Docker Compose v2. Start with two CPU cores and 4 GiB of RAM. The first run downloads the images and a speech model. You won’t need a cloud speech key or a paid calling service.
+
+1. **Choose how to connect.** For private calls, sign in to Tailscale on the server and your browser device. Enable MagicDNS and HTTPS. Setup finds the server and turns on Tailscale Serve. If it can’t find Tailscale, choose private or public access and enter your hostname and IPv4 address. For public access, [point your domain at the server first](#public-vps-with-automatic-https).
+2. **Sign in.** Setup creates private passwords, starts the services and checks them. Open the printed HTTPS address as `operator`. Find `WEB_PHONE_PASSWORD` in `deploy/calls/.env` on the server. Keep that file private.
+3. **Check your microphone.** Open **Calls → Setup & Auto-Record → Test my setup**. Allow microphone access if your browser asks.
+
+**Get everyone’s consent before you join.** On new installations the recorder starts automatically when you join, with a gentle beep and no extra click. A beep doesn’t establish consent. If you need to ask first, choose **Recording notice → Ask me to confirm before recording** before joining. Recording will wait for your confirmation.
+
+## Setup & Auto-Record
+
+Use **Record every call automatically** to turn automatic recording on or off. Choose **Automatic gentle beep** to return to the default. **Keep recordings for** sets how long audio stays on the server. Changes are saved for the next call.
+
+The wizard uses these authenticated Hub requests. The browser checks the microphone separately.
+
+| Request | What it does |
+| --- | --- |
+| `GET /api/calls/setup-status` | Shows readiness, individual service checks and current settings. |
+| `PATCH /api/calls/settings` | Saves changes. Send `{"consentMode":"announcement","requireConsentConfirmation":true}` for manual confirmation, or `{"autoRecord":true,"consentMode":"beep","requireConsentConfirmation":false}` for automatic recording with a beep. |
+| `POST /api/calls/self-test` | Repeats the service checks without making or recording a call. |
+
+The initial Compose settings are `COMMS_CALLS_AUTO_RECORD=true`, `COMMS_CALLS_CONSENT=beep` and `COMMS_CALLS_REQUIRE_CONFIRMATION=false`. Set the last value to `true` with a non-silent notice to require confirmation on a fresh installation. In a Hub configuration file the equivalent field is `calls.requireNoticeConfirmation`. Saved wizard settings take precedence over these defaults.
+
+## Check or repeat setup
+
+- `./scripts/setup-calls.sh --dry-run` previews setup without changing files or starting services.
+- `./scripts/setup-calls.sh --no-start` creates the settings without starting Docker services. Rerun without this flag to start.
+- `./scripts/setup-calls.sh --verify-only` checks the running stack. It verifies LiveKit, recorder access with and without a key, Whisper and Hub readiness. Manual confirmation or disabled auto-recording can make the Hub report that automatic recording needs attention.
+
+For another deployment, run the verifier with Node.js 22.18+ from a trusted host that can reach the services. Use a private file containing `RECORDER_API_KEY` and `COMMS_HUB_TOKEN` as separate `KEY=value` lines. Omit `--hub-url` to skip the Hub check. Use HTTPS beyond loopback.
+
+```bash
+./deploy/calls/probes/verify-calls-stack.sh --env-file deploy/calls/.env \
+  --livekit-url http://127.0.0.1:7880 --recorder-url http://127.0.0.1:8091 \
+  --whisper-url http://127.0.0.1:8000 --hub-url http://127.0.0.1:4740
+```
+
+The example assumes local listeners. The default stack keeps these endpoints inside Docker. Use `--verify-only` there.
+
+## How calls work
 
 ```mermaid
 flowchart LR
@@ -18,57 +62,43 @@ flowchart LR
   stt --> archive[Speaker timeline and playback]
 ```
 
-All five interfaces are swappable. A recorder joins once with a hidden, subscribe-only room token. It writes one Ogg Opus file per audio track and can mix them for playback. Skipping a headless Chrome recording session keeps the recorder's target near **40 MB RAM** before mixing. Budget extra for FFmpeg, concurrent calls and transcription.
+All five interfaces are swappable. The recorder joins once with a hidden room token that permits publishing audio only when a notice is requested. It writes one Ogg Opus file per audio track and can mix them for playback. Skipping a headless Chrome recording session keeps the recorder's target near **40 MB RAM** before mixing. Budget extra for FFmpeg, concurrent calls and transcription.
 
 Track identity gives you speaker labels even during overlap. Transcribe the individual tracks and apply their start offsets before merging. Whisper estimates segment boundaries in seconds. A shared microphone or a mixed SIP leg still counts as one speaker.
 
-## Five-minute setup
+## Network and maintenance
 
-Allow extra time for the first image builds and model download. Use a Linux host with Docker Engine, Compose v2, Bash, Python 3 and OpenSSL. Start with two CPU cores and 4 GiB RAM. The stack starts its own Hub and dashboard with named volumes. It leaves the root Compose project alone.
-
-Run these once from the repository root in a fresh shell. Shell exports override Compose's env file.
-
-```bash
-cd deploy/calls
-test -f ../../packages/call-recorder/Dockerfile
-calls() {
-  docker compose --env-file .env -f docker-compose.calls.yml \
-    --profile calls --profile public-tls "$@"
-}
-```
+The stack starts its own Hub and dashboard with named volumes. It leaves the root Compose project alone. Existing credentials and recording preferences survive setup. The installer stores the settings and generated files under `deploy/calls` with owner-only access.
 
 ### Tailscale with zero public ports
 
-1. Join the host and browser device to the same tailnet. Enable HTTPS for Tailscale Serve. Use the host's actual Serve DNS name for `CALLS_DOMAIN`.
-2. Run the following in `deploy/calls`.
-
-```bash
-CALLS_DOMAIN="$(tailscale status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')" \
-CALLS_NODE_IP="$(tailscale ip -4)" ./bootstrap.sh --network tailscale
-calls up -d --build --wait
-tailscale serve --bg http://127.0.0.1:8080
-```
-
-3. Open the HTTPS address printed by Serve. Sign in as `operator` with `WEB_PHONE_PASSWORD` from the local `.env`. Allow microphone access.
+Use `./scripts/setup-calls.sh --network tailscale` to require private access. The server needs a Tailscale IPv4 address and its MagicDNS hostname. Leave HTTPS port 443 available for the Web Phone.
 
 Here `public-tls` adds Caddy for routing only. Caddy binds to loopback and Serve terminates TLS. Media binds only to the tailnet IPv4. Restrict tailnet access to TCP 443 and 7881 plus UDP 7882 and 3478 for authorized devices. Keep public ingress closed, including Docker forwarding rules. Use Serve, never Funnel.
 
 ### Public VPS with automatic HTTPS
 
-1. Point a DNS A record at the VPS. Set the example domain and IPv4 below to your own. Forward TCP 80/443 to Caddy, TCP 7881 and UDP 7882 to LiveKit, and UDP 3478 to its built-in STUN/TURN listener. Leave 7880 private. On a NAT host, forward the same ports without remapping.
-2. Run these commands instead of the Tailscale steps.
+Point your domain’s DNS A record at the server. Forward TCP 80/443 to Caddy, TCP 7881 and UDP 7882 to LiveKit, and UDP 3478 to its built-in STUN/TURN listener. Leave 7880 private. On a NAT host, forward the same ports without remapping. Replace the sample hostname and address below with your own.
 
 ```bash
-CALLS_DOMAIN=calls.example.com CALLS_NODE_IP=203.0.113.10 ./bootstrap.sh --network public
-calls up -d --build --wait
-calls ps
+./scripts/setup-calls.sh --network public --domain calls.example.com --ip 203.0.113.10
 ```
 
-3. Open your HTTPS URL and sign in as `operator` with `WEB_PHONE_PASSWORD`. Caddy obtains and renews a certificate through ACME. It routes `/livekit/sfu/*` to LiveKit, `/livekit/jwt/*` to MatrixRTC authorization, and the Web Phone to the dashboard.
+Caddy obtains and renews a certificate through ACME. It routes `/livekit/sfu/*` to LiveKit, `/livekit/jwt/*` to MatrixRTC authorization, and the Web Phone to the dashboard.
 
 Both modes set `rtc.node_ip` explicitly, disable automatic external IP discovery and advertise the local STUN listener. An empty STUN list in LiveKit can select public defaults. The core needs no external API for media or transcription. Image and model downloads, public certificates, tailnet coordination and optional phone networks have their own connectivity requirements.
 
 ### Verify a call
+
+For the maintenance commands below, define this helper from the repository root in a fresh shell. Shell exports override Compose’s env file.
+
+```bash
+cd deploy/calls
+calls() {
+  docker compose --env-file .env -f docker-compose.calls.yml \
+    --profile calls --profile public-tls "$@"
+}
+```
 
 1. Check `calls ps`. Use `calls logs --tail=50 livekit call-recorder whisper` for startup failures. Never share unredacted logs or expanded Compose configuration.
 2. Visit `/api/calls` on the signed-in origin. Expect a JSON list. A 401 or 404 here means the Hub token mapping or calls router needs integration.
@@ -83,8 +113,8 @@ For an existing hub, copy the top-level `calls` block from [the example](../comm
 **The Compose operator has full owner access to this hub.** Keep the dashboard private behind Caddy authentication. The dashboard injects the owner bearer token server-side and forwards audio ranges. Never share operator credentials with callers. Matrix participants authenticate separately through OpenID.
 
 1. Open **Calls** to answer a MatrixRTC ring or create a WebRTC room. A room label identifies the conversation. Starting a room does not place a phone call or invite a remote participant. A bridge or trusted integration must connect the other party.
-2. Get all participants’ consent. Deliver any configured notice yourself. The Go recorder publishes no audio. Click **Confirm consent and record** after the notice, or send `POST /api/calls/:id/consent` with `{"granted":true,"notice":"announcement"}` using the effective notice mode. With `beep` or `announcement`, capture waits for confirmation even if automatic recording is enabled.
-3. For calls with prior consent where no notice is required, set `autoRecordDefault` to true and `consentPolicy` to `"off"`. In Compose these are `COMMS_CALLS_AUTO_RECORD=true` and `COMMS_CALLS_CONSENT=off`. A hub join starts the recorder once. Issuing a Matrix grant alone never starts capture.
+2. With everyone’s prior consent, join the room. A Hub join starts automatic capture once. Issuing a Matrix grant alone never starts capture.
+3. In manual confirmation mode, deliver the notice and confirm consent in the Web Phone or send `POST /api/calls/:id/consent` with `{"granted":true,"notice":"announcement"}` using the effective notice mode.
 4. Hang up to finalize. Search the inbox or use `comms_search` with channel `calls`. Each message uses the contact thread and a stable `livekit:<callId>` identifier. `comms_read_thread` returns the speaker transcript and mixed audio attachment.
 
 | Endpoint | Authentication and behavior |
@@ -94,7 +124,7 @@ For an existing hub, copy the top-level `calls` block from [the example](../comm
 | `/api/calls/:id/audio` and `/:id/tracks/:name/audio` | Owner auth. Ogg playback supports full 200 and single-range 206 responses. Invalid ranges return 416. |
 | `/api/calls/webhook/livekit` | LiveKit signs the raw event digest. A room-finished event also initiates finalization. |
 | `/api/calls/:id/recording-status` | Recorder bearer key only. POST `{"status":"recording"}` once audio starts or `{"status":"failed"}` on failure. |
-| `/api/calls/:id/recording-complete` | Recorder bearer key only. The hub sends this URL and a hidden subscribe-only grant to `recorderUrl/recordings/start`. |
+| `/api/calls/:id/recording-complete` | Recorder bearer key only. The hub sends this URL and a hidden room grant to `recorderUrl/recordings/start`. |
 | `/livekit/jwt/sfu/get` | Matrix OpenID and joined membership. Set `matrixAllowedHomeservers` to exact server names served by `matrixHomeserverUrl`. |
 
 Use `recordingStatus` for the capture indicator. An accepted recorder request stays `starting` until audio arrives. The Hub checks for abandoned calls every 15 seconds. The `calls` settings `ringingTimeoutMs` and `recordingStartTimeoutMs` default to 90000 each. `recordingProcessingTimeoutMs` defaults to 3600000. A late delivery with `Idempotency-Key` equal to the call ID can still resume after a processing timeout. The Hub checkpoints persisted audio and transcription before inbox delivery.
@@ -144,7 +174,7 @@ The browser uses server-sent events. For a native app, register an `apns-voip` n
 
 ## Consent and storage
 
-- **Get every participant's consent before recording.** Map `COMMS_CALLS_CONSENT` to the Hub's consent policy. Use `announcement` (default) or `beep` only when you can deliver the notice. `off` silences the notice. Disable the recorder separately to stop capture. Refuse recording when consent or the required notice is unavailable. Test the notice on every leg.
-- Issue short-lived JWTs for one room and one identity. Keep recorder grants hidden and subscribe-only. Restrict access to the Docker daemon and keep the recorder, Whisper, Redis and Hub API off host ports.
+- **Get every participant’s consent before recording.** Both `beep` and `announcement` request the same two-tone chime. Deliver any spoken announcement yourself. A playback failure does not stop recording and late arrivals can miss the chime. Test the notice on every leg. The `off` mode silences the notice and bypasses confirmation. Disable automatic recording separately.
+- Issue short-lived JWTs for one room and one identity. Keep recorder grants hidden and allow audio publishing only for the chime. Restrict access to the Docker daemon and keep the recorder, Whisper, Redis and Hub API off host ports.
 - Set `retentionDays` to a positive number to remove stored mixes and speaker files at startup and hourly after expiry. Zero retains them indefinitely. The inbox attachment uses the same file. Call metadata and searchable transcripts remain.
 - Encrypt and expire the Hub media, database, Matrix store, bridge state, recorder spool and backups. Monitor free space and failed callbacks. Keep `.env` and `.runtime/` private. Rotate exposed credentials at both ends.

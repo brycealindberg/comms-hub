@@ -247,6 +247,7 @@ export interface CallsConfig {
   readonly webhookSecret?: string;
   readonly webhookSecretEnv?: string;
   readonly autoRecordDefault?: boolean;
+  readonly requireNoticeConfirmation?: boolean;
   readonly consentPolicy?: ConsentMode | ConsentPolicy;
   readonly retentionDays?: number;
   readonly ringingTimeoutMs?: number;
@@ -273,6 +274,7 @@ function resolveCalls(input: CallsConfig | undefined, env: NodeJS.ProcessEnv): C
     webhookSecret: secret(input.webhookSecret, input.webhookSecretEnv ?? "COMMS_CALLS_WEBHOOK_SECRET"),
     matrixAllowedHomeservers: asStringList(input.matrixAllowedHomeservers, "calls.matrixAllowedHomeservers"),
     autoRecordDefault: input.autoRecordDefault === true,
+    requireNoticeConfirmation: input.requireNoticeConfirmation === true,
     consentPolicy: policy,
     retentionDays: asNonNegativeInt(input.retentionDays, 0, "calls.retentionDays"),
     ringingTimeoutMs: asPositiveInt(input.ringingTimeoutMs, 90000, "calls.ringingTimeoutMs"),

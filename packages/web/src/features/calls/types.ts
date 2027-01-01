@@ -43,6 +43,35 @@ export interface CallRingEvent {
   call: CallRecord;
 }
 
+export interface CallSettings {
+  autoRecord: boolean;
+  consentMode: "off" | "beep" | "announcement";
+  requireConsentConfirmation: boolean;
+  retentionDays: number;
+}
+
+export interface CallSetupCheck {
+  id: "livekit" | "recorder" | "whisper" | "apns" | "matrix" | "autoRecord";
+  label: string;
+  status: "ready" | "attention" | "optional" | "error";
+  summary: string;
+  action?: string;
+}
+
+export interface CallSetupStatus {
+  ready: boolean;
+  livekitPublicUrl: string | null;
+  checks: CallSetupCheck[];
+  settings: CallSettings;
+}
+
+export interface CallSelfTestResult {
+  ok: boolean;
+  testedAt: number;
+  summary: string;
+  checks: CallSetupCheck[];
+}
+
 export interface CallJoinGrant {
   call: CallRecord;
   consent: "off" | "beep" | "announcement";
@@ -52,11 +81,15 @@ export interface CallJoinGrant {
   roomName?: string;
   identity?: string;
   canRecord?: boolean;
+  requireConsentConfirmation?: boolean;
   recordingFailed?: boolean;
   token: string;
 }
 
 export interface CallsApiClient {
+  getSetupStatus?(signal?: AbortSignal): Promise<CallSetupStatus>;
+  updateSettings?(patch: Partial<CallSettings>): Promise<CallSettings>;
+  runSelfTest?(): Promise<CallSelfTestResult>;
   listCalls(signal?: AbortSignal): Promise<CallRecord[]>;
   getCall(id: string, signal?: AbortSignal): Promise<CallRecord>;
   getTrack(id: string, name: CallTrack["name"], signal?: AbortSignal): Promise<Blob>;

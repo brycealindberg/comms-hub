@@ -78,13 +78,14 @@ export function createHttpCallsApiClient(options: HttpCallsOptions): Required<Ca
     accept: string,
     signal?: AbortSignal,
     body?: object,
+    method = body ? "POST" : "GET",
   ) {
     signal?.throwIfAborted();
     const headers = new Headers({ Accept: accept });
     if (token) headers.set("Authorization", "Bearer " + token);
     if (body) headers.set("Content-Type", "application/json");
     const response = await send(base + path, {
-      method: body ? "POST" : "GET",
+      method,
       headers,
       signal: signal ?? AbortSignal.timeout(30000),
       redirect: "error",
@@ -108,6 +109,17 @@ export function createHttpCallsApiClient(options: HttpCallsOptions): Required<Ca
   const audioPath = (id: string, trackId?: string) =>
     path(id) + (trackId === undefined ? "" : "/tracks" + path(trackId)) + "/audio";
   return {
+    async getSetupStatus(signal) {
+      return (await request("/setup-status", signal)).json();
+    },
+    async updateSettings(patch) {
+      const token = await options.getToken?.();
+      const response = await sendRequest("/settings", token, "application/json", undefined, patch, "PATCH");
+      return response.json();
+    },
+    async runSelfTest() {
+      return (await request("/self-test", undefined, {})).json();
+    },
     async listCalls(signal) {
       const data: unknown = await (await request("", signal)).json();
       if (!Array.isArray(data)) throw new Error("Call history unavailable");
@@ -186,3 +198,5 @@ export function createHttpCallsApiClient(options: HttpCallsOptions): Required<Ca
     },
   };
 }
+
+export { createHttpCallsApiClient as createCallsApiClient };

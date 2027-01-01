@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { CallError, type Call, type CallEvent, type CallMediaEngine, type CallNotifier,
   type CallRecorder, type CallSourceAdapter, type CallTranscriber, type CompletedCall,
-  type ConsentPolicy, type Recording } from "./contracts.ts";
+  type CallSelfTestResult, type CallSettings, type CallSetupCheck, type CallSetupStatus,
+  type ConsentMode, type ConsentPolicy, type Recording } from "./contracts.ts";
 import { persistAudio, removeAudio, storedAudio } from "./audio.ts";
 import { parseRecorderUpload } from "./recorder-upload.ts";
 import type { CallsStore } from "./store.ts";
@@ -13,6 +14,8 @@ export interface CallsOptions {
   livekitUrl?: string;
   autoRecordDefault?: boolean;
   requireNoticeConfirmation?: boolean;
+  retentionDays?: number;
+  diagnostics?: () => Promise<CallSetupCheck[]>;
   sources?: CallSourceAdapter[];
   notifiers?: CallNotifier[];
   recorder?: CallRecorder;
@@ -37,6 +40,41 @@ export async function parseNativeRecording(form: FormData, call: Call): Promise<
   return recordings;
 }
 
+function publicUrl(value?: string) {
+  if (!value || !URL.canParse(value)) return null;
+  const url = new URL(value);
+  if (!["ws:", "wss:", "http:", "https:"].includes(url.protocol)) return null;
+  return url.origin + (url.pathname === "/" ? "" : url.pathname);
+}
+
+function recordingCheck(settings: CallSettings): CallSetupCheck {
+  const base = { id: "autoRecord", label: "Automatic recording" } as const;
+  if (!settings.autoRecord) return {
+    ...base, status: "attention", summary: "You start each recording yourself.",
+    action: "Turn on automatic recording in Settings.",
+  };
+  if (settings.requireConsentConfirmation && settings.consentMode !== "off") return {
+    ...base, status: "attention", summary: "Recording waits for you to confirm consent.",
+    action: "Confirm consent when you join each call.",
+  };
+  return { ...base, status: "ready", summary: "Recording is set to start when you join." };
+}
+
+function configuredChecks(options: CallsOptions): CallSetupCheck[] {
+  function check(id: CallSetupCheck["id"], label: string, configured: boolean, optional = false): CallSetupCheck {
+    if (configured) return { id, label, status: "ready", summary: label + " is set up." };
+    if (optional) return { id, label, status: "optional", summary: "You can make calls without this." };
+    return { id, label, status: "attention", summary: label + " needs setup.", action: "Finish setting up " + label.toLowerCase() + "." };
+  }
+  return [
+    check("livekit", "Call audio", Boolean(publicUrl(options.livekitUrl))),
+    check("recorder", "Call recording", Boolean(options.recorder)),
+    check("whisper", "Transcription", Boolean(options.transcriber)),
+    check("apns", "iPhone ringing", Boolean(options.notifiers?.some(n => n.kind === "apns-voip")), true),
+    check("matrix", "Matrix calling", Boolean(options.sources?.some(s => s.kind === "matrix-rtc")), true),
+  ];
+}
+
 export class CallsService {
   readonly store: CallsStore;
   readonly mediaDir?: string;
@@ -53,6 +91,40 @@ export class CallsService {
     }
     this.options = options;
     this.store = options.store;
+  }
+
+  private defaultSettings(): CallSettings {
+    return {
+      autoRecord: this.options.autoRecordDefault ?? true,
+      consentMode: this.options.consent?.mode ?? "off",
+      requireConsentConfirmation: this.options.requireNoticeConfirmation ?? false,
+      retentionDays: this.options.retentionDays ?? 0,
+    };
+  }
+
+  getSettings(): CallSettings {
+    return this.store.getSettings(this.defaultSettings());
+  }
+
+  updateSettings(patch: Partial<CallSettings>): CallSettings {
+    return this.store.saveSettings(patch, this.defaultSettings());
+  }
+
+  async getSetupStatus(): Promise<CallSetupStatus> {
+    const checks = this.options.diagnostics ? await this.options.diagnostics() : configuredChecks(this.options);
+    const settings = this.getSettings();
+    const results = checks.some(check => check.id === "autoRecord") ? checks : [...checks, recordingCheck(settings)];
+    const ready = !results.some(check => check.id !== "apns" && check.id !== "matrix" &&
+      (check.status === "attention" || check.status === "error"));
+    return { ready, livekitPublicUrl: publicUrl(this.options.livekitUrl), checks: results, settings };
+  }
+
+  async runSelfTest(): Promise<CallSelfTestResult> {
+    const { ready, checks } = await this.getSetupStatus();
+    return {
+      ok: ready, testedAt: Date.now(), checks,
+      summary: ready ? "Calling, recording and transcription are ready." : "Check the highlighted items before your next call.",
+    };
   }
 
   subscribe(listener: (call: Call) => void) {
@@ -163,15 +235,15 @@ export class CallsService {
     }
   }
 
-  private notice(call: Call) {
+  private notice(call: Call, settings?: CallSettings) {
     const { consent } = this.options;
     return consent?.overrides && Object.hasOwn(consent.overrides, call.contact)
-      ? consent.overrides[call.contact]! : consent?.mode ?? "off";
+      ? consent.overrides[call.contact]! : (settings ?? this.getSettings()).consentMode;
   }
 
-  private async startRecording(call: Call) {
+  private async startRecording(call: Call, notice: ConsentMode) {
     try {
-      await this.options.recorder?.startRecording(call, this.notice(call));
+      await this.options.recorder?.startRecording(call, notice);
     } catch (error) {
       this.options.onError?.(error);
       throw new CallError(502, "Recorder unavailable");
@@ -220,8 +292,9 @@ export class CallsService {
       if (!this.options.recorder || call.recordingStatus || call.state !== "active" || call.endedAt !== null) {
         throw new CallError(409, "Recording unavailable");
       }
-      if (notice !== this.notice(call)) throw new CallError(400, "Confirm the required notice");
-      return this.startRecording(call);
+      const mode = this.notice(call);
+      if (notice !== mode) throw new CallError(400, "Confirm the required notice");
+      return this.startRecording(call, mode);
     });
   }
 
@@ -229,25 +302,30 @@ export class CallsService {
     return this.serialize(id, async () => {
       let call = this.store.requireCall(id);
       if (call.endedAt !== null) throw new CallError(409, "Call has ended");
-      const { media, recorder, livekitUrl, autoRecordDefault, requireNoticeConfirmation } = this.options;
-      const mode = this.notice(call);
-      if (record && !recorder && requireNoticeConfirmation) throw new CallError(409, "Recorder unavailable");
-      if (record && !recorder && mode !== "off") throw new CallError(409, "Recording notice unavailable");
+      const { media, recorder, livekitUrl } = this.options;
+      if (record && !recorder) {
+        const settings = this.getSettings();
+        if (settings.requireConsentConfirmation) throw new CallError(409, "Recorder unavailable");
+        if (this.notice(call, settings) !== "off") throw new CallError(409, "Recording notice unavailable");
+      }
       if (call.direction === "incoming") await media.createRoom(id);
       const token = await media.mintParticipantToken({ identity, room: id });
       if (call.state === "ringing") call = this.publish(this.store.transition(id, "active"));
-      const automatic = recorder && (autoRecordDefault ?? true);
+      const settings = this.getSettings();
+      const mode = this.notice(call, settings);
+      const automatic = Boolean(recorder && settings.autoRecord);
       let recordingFailed = false;
-      if (call.state === "active" && !call.recordingStatus && (record || automatic) && (!requireNoticeConfirmation || mode === "off")) {
+      if (call.state === "active" && !call.recordingStatus && (record || automatic) &&
+          (!settings.requireConsentConfirmation || mode === "off")) {
         try {
-          call = await this.startRecording(call);
+          call = await this.startRecording(call, mode);
         } catch (error) {
           if (!(error instanceof CallError) || error.status !== 502) throw error;
           recordingFailed = true;
         }
       }
       return { call, room: id, roomName: id, identity, livekitUrl, token, consent: mode,
-        canRecord: Boolean(recorder), recordingFailed };
+        canRecord: Boolean(recorder), recordingFailed, requireConsentConfirmation: settings.requireConsentConfirmation };
     });
   }
 

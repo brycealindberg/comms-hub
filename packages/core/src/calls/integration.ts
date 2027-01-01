@@ -5,7 +5,7 @@ import { CallsAdapter } from "@comms-hub/adapter-calls";
 import {
   ApnsVoipNotifier, CallsService, CallsStore, LiveKitMediaEngine, MatrixRtcCallSource,
   MatrixRtcJwtFocus, PerTrackWhisperTranscriber, WebhookCallNotifier, parseNativeRecording,
-  type CallNotifier, type CallRecorder, type CompletedCall,
+  type CallNotifier, type CallRecorder, type CallSetupCheck, type CompletedCall,
 } from "@comms-hub/calls";
 import type { CommsHub } from "../supervisor/hub.ts";
 import type { CallsConfig } from "../config.ts";
@@ -37,16 +37,61 @@ function recorderClient(config: CallsConfig, media: LiveKitMediaEngine, send: ty
     async startRecording({ id }, notice) {
       const token = media.mintParticipantToken({
         room: id, identity: "recorder-" + id, hidden: true, recorder: true,
-        canSubscribe: true, canPublish: false, canPublishData: false,
+        canSubscribe: true, canPublish: notice !== "off", canPublishData: false,
       });
       await post("start", {
-        callId: id, roomName: id, token, livekitUrl: config.livekitUrl, consentBeep: notice === "beep",
+        callId: id, roomName: id, token, livekitUrl: config.livekitUrl,
+        consentBeep: notice !== "off", consentNotice: notice,
         callbackUrl: callback + "/api/calls/" + id + "/recording-complete", callbackToken: key,
       });
     },
     stopRecording: call => post(call.id + "/stop", {}),
     parseRecordingIngest: parseNativeRecording,
   };
+}
+
+async function diagnostics(config: CallsConfig, send: typeof fetch): Promise<CallSetupCheck[]> {
+  async function probe(id: "livekit" | "recorder" | "whisper" | "matrix", label: string,
+    endpoint: string | undefined, success: string, action: string): Promise<CallSetupCheck> {
+    if (!endpoint) {
+      if (id === "matrix") return { id, label, status: "optional", summary: "You can call without connecting Matrix." };
+      return { id, label, status: "attention", summary: "This still needs to be set up.", action };
+    }
+    const failure: CallSetupCheck = {
+      id, label, status: id === "matrix" ? "attention" : "error",
+      summary: "This service didn't respond as expected.", action,
+    };
+    try {
+      const url = new URL(endpoint.replace(/^ws(s?):/, "http$1:"));
+      if (id === "recorder") url.pathname = url.pathname.replace(/\/+$/, "") + "/health";
+      if (id === "whisper") url.pathname = "/health";
+      if (id === "matrix") url.pathname = "/_matrix/client/versions";
+      url.search = "";
+      url.hash = "";
+      const response = await send(url, {
+        method: "GET", signal: AbortSignal.timeout(3000), redirect: "error",
+        headers: id === "recorder" ? { Authorization: "Bearer " + required(config.recorderApiKey, "recorderApiKey") } : {},
+      });
+      await response.body?.cancel();
+      return response.ok ? { id, label, status: "ready", summary: success } : failure;
+    } catch {
+      return failure;
+    }
+  }
+
+  return Promise.all([
+    probe("livekit", "Call audio", config.livekitUrl, "The call server is responding.",
+      "Check that LiveKit is running and try again."),
+    probe("recorder", "Call recording", config.recorderUrl, "The recorder is ready to save calls.",
+      "Check that the recorder is running and connected to the hub."),
+    probe("whisper", "Transcription", config.whisperUrl, "Whisper is ready to turn speech into text.",
+      "Check that Whisper is running and has finished loading."),
+    config.apnsKeyPath
+      ? { id: "apns", label: "iPhone ringing", status: "ready", summary: "Incoming call alerts are set up." }
+      : { id: "apns", label: "iPhone ringing", status: "optional", summary: "You can still answer calls in your browser." },
+    probe("matrix", "Matrix calling", config.matrixHomeserverUrl, "Your Matrix server is responding.",
+      "Check your Matrix server if you use it for calls."),
+  ]);
 }
 
 function completionHandler(hub: CommsHub, mediaDir: string) {
@@ -107,7 +152,10 @@ export function createCallsIntegration(hub: CommsHub, send: typeof fetch = fetch
     }));
     const policy = config.consentPolicy ?? "announcement";
     const service = new CallsService({
-      store, media, mediaDir, livekitUrl, recorder, notifiers, requireNoticeConfirmation: true,
+      store, media, mediaDir, livekitUrl, recorder, notifiers,
+      requireNoticeConfirmation: config.requireNoticeConfirmation === true,
+      retentionDays: config.retentionDays ?? 0,
+      diagnostics: () => diagnostics(config, send),
       autoRecordDefault: config.autoRecordDefault === true,
       consent: typeof policy === "string" ? { mode: policy } : policy,
       maxRecordingBytes: config.maxRecordingUploadBytes ?? 256 * 1024 * 1024,
@@ -127,14 +175,15 @@ export function createCallsIntegration(hub: CommsHub, send: typeof fetch = fetch
         .map(name => [name, homeserver])),
       serviceToken: required(config.matrixAccessToken, "matrixAccessToken"),
     }) : undefined;
-    const retention = config.retentionDays ?? 0;
     let cleanup = Promise.resolve();
     const expire = () => {
-      cleanup = cleanup.then(() => service.expireAudio(Date.now() - retention * 86400000))
-        .catch(() => console.error("comms-hub: could not expire call audio"));
+      cleanup = cleanup.then(async () => {
+        const retention = service.getSettings().retentionDays;
+        if (retention > 0) await service.expireAudio(Date.now() - retention * 86400000);
+      }).catch(() => console.error("comms-hub: could not expire call audio"));
     };
-    const timer = retention ? setInterval(expire, 3600000).unref() : undefined;
-    if (timer) expire();
+    const timer = setInterval(expire, 3600000).unref();
+    expire();
     let sweep: Promise<void> | undefined;
     const reconcile = () => {
       if (sweep) return;

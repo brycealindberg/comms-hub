@@ -22,9 +22,9 @@ async function readBody(request: IncomingMessage, limit = 65536) {
   return Buffer.concat(chunks);
 }
 
-async function json(request: IncomingMessage): Promise<Record<string, unknown>> {
+async function json(request: IncomingMessage, allowEmpty = true): Promise<Record<string, unknown>> {
   const body = await readBody(request);
-  if (!body.length) return {};
+  if (!body.length && allowEmpty) return {};
   try {
     const data = JSON.parse(body.toString());
     if (data && typeof data === "object" && !Array.isArray(data)) return data;
@@ -113,6 +113,26 @@ export function createCallsRouter(service: CallsService, auth: CallsAuth, focus?
         if (!scopes.includes(scope)) throw new CallError(403, "Forbidden");
       }
       const [, , , id, action, ...extra] = path.split("/");
+      if (id === "settings" || id === "setup-status" || id === "self-test") {
+        if (action !== undefined) throw new CallError(404, "Unknown route");
+        if (method === "GET" && id === "settings") {
+          requireScope("calls:read");
+          return send(service.getSettings());
+        }
+        if (method === "PATCH" && id === "settings") {
+          requireScope("calls:dial");
+          return send(service.updateSettings(await json(request, false)));
+        }
+        if (method === "GET" && id === "setup-status") {
+          requireScope("calls:read");
+          return send(await service.getSetupStatus());
+        }
+        if (method === "POST" && id === "self-test") {
+          requireScope("calls:dial");
+          return send(await service.runSelfTest());
+        }
+        throw new CallError(405, "Method not allowed");
+      }
       if (method === "GET" && id && ((action === "audio" && !extra.length) ||
           (action === "tracks" && extra.length === 2 && extra[1] === "audio"))) {
         requireScope("calls:read");

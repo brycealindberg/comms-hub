@@ -7,6 +7,9 @@
   },
   "calls": {
     "enabled": true,
+    "autoRecordDefault": true,
+    "consentPolicy": "beep",
+    "requireNoticeConfirmation": false,
     "dbPath": "/data/calls.sqlite",
     "audioDir": "/data/calls"
   },

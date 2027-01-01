@@ -41,7 +41,9 @@ export function useCallController(client: CallsApiClient, rtc?: CallRtcAdapter) 
   const [loading, setLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
   const [offline, setOffline] = useState(false);
-  const [joined, setJoined] = useState<Pick<CallJoinGrant, "call" | "consent" | "canRecord">>();
+  const [joined, setJoined] = useState<
+    Pick<CallJoinGrant, "call" | "consent" | "canRecord" | "requireConsentConfirmation">
+  >();
   const latest = calls.find((call) => call.id === joined?.call.id);
   const active = joined && { ...joined, call: latest?.recordingStatus || latest?.state === "recording" ? latest : joined.call };
   const [connecting, setConnecting] = useState(false);
@@ -132,7 +134,7 @@ export function useCallController(client: CallsApiClient, rtc?: CallRtcAdapter) 
     const start = Date.now();
     const timer = window.setInterval(() => setElapsed(Math.floor((Date.now() - start) / 1000)), 1000);
     return () => window.clearInterval(timer);
-  }, [joined]);
+  }, [joined?.call.id]);
 
   async function end(id: string) {
     const run = generation.current;
@@ -183,7 +185,12 @@ export function useCallController(client: CallsApiClient, rtc?: CallRtcAdapter) 
         return;
       }
       current.session = session;
-      setJoined({ call: grant.call, consent: grant.consent, canRecord: grant.canRecord });
+      setJoined({
+        call: grant.call,
+        consent: grant.consent,
+        canRecord: grant.canRecord && !!client.confirmConsent,
+        requireConsentConfirmation: grant.requireConsentConfirmation,
+      });
       if (grant.recordingFailed) setError("Recording didn’t start. The call is still connected.");
       setConnecting(false);
       void refresh();
@@ -253,13 +260,14 @@ export function useCallController(client: CallsApiClient, rtc?: CallRtcAdapter) 
     output,
     outputs,
     async confirmConsent() {
-      if (!active || !client.confirmConsent || adjusting) return;
+      if (!active?.requireConsentConfirmation || !active.canRecord || !client.confirmConsent || adjusting) return;
+      if (active.call.state !== "active" || active.call.recordingStatus) return;
       const { call, consent } = active;
       setAdjusting(true);
       setError("");
       try {
         const updated = await client.confirmConsent(call.id, consent);
-        if (connection.current?.id === call.id) setJoined({ call: updated, consent });
+        if (connection.current?.id === call.id) setJoined({ ...active, call: updated });
       } catch {
         if (connection.current?.id === call.id) setError("Recording didn’t start. Try again.");
       } finally {
