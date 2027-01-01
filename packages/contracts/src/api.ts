@@ -158,6 +158,8 @@ export interface MarkReadResponse {
 }
 
 export interface UpsertContactRequest {
+  /** When editing from a snapshot, reject stale writes and identity transfers. Null creates only. */
+  readonly expectedUpdatedAt?: number | null;
   readonly id?: string;
   readonly displayName: string;
   readonly clientId?: string | null;
@@ -167,6 +169,32 @@ export interface UpsertContactRequest {
   readonly doNotContact?: boolean;
   readonly vipHold?: boolean;
   readonly identities: readonly ContactIdentity[];
+}
+
+export interface RoutingRule {
+  readonly channel?: ChannelId;
+  readonly accountId?: string;
+  readonly handle?: string;
+  readonly handlePattern?: string;
+  readonly domain?: string;
+  readonly titlePattern?: string;
+  readonly externalThreadId?: string;
+  readonly priority?: number;
+}
+
+export interface UpsertClientRequest extends ClientRoute {
+  readonly rules: readonly RoutingRule[];
+}
+
+export interface OrganizeSettings {
+  readonly clients: readonly UpsertClientRequest[];
+  readonly mutedHandles: readonly string[];
+}
+
+export interface OrganizeRequest extends Partial<OrganizeSettings> {
+  readonly force?: boolean;
+  readonly contacts?: readonly UpsertContactRequest[];
+  readonly selfHandles?: readonly string[];
 }
 
 export interface OrganizeResponse {

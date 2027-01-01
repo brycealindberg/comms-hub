@@ -320,6 +320,7 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     identities: list(ref("ContactIdentity")), updatedAt: epochMs,
   }),
   UpsertContactRequest: obj({
+    "expectedUpdatedAt?": orNull(epochMs),
     "id?": str, displayName: str, "clientId?": nullable("string"), "clientIds?": list(str),
     "role?": orNull(oneOf(CONTACT_ROLES)), "roleTitle?": nullable("string"), "doNotContact?": bool,
     "vipHold?": bool, identities: list(ref("ContactIdentity")),
@@ -644,6 +645,8 @@ const OPERATIONS: readonly Operation[] = [
   ["post", "/api/clients", "upsertClients", "Contacts", "Create or update one or many client routes", ok, {
     body: body({ oneOf: [ref("UpsertClientRequest"), obj({ clients: list(ref("UpsertClientRequest")) })] }),
   }],
+  ["get", "/api/organize", "getOrganizeSettings", "Contacts", "Read client routes and configured muted handles",
+    obj({ clients: list(ref("UpsertClientRequest")), mutedHandles: list(str) })],
   ["post", "/api/organize", "organize", "Contacts", "Re-route and re-label stored threads", ref("OrganizeResponse"), {
     body: body(ref("OrganizeRequest"), false),
   }],

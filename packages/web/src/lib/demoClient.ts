@@ -51,6 +51,12 @@ import {
   type ListWebhooksResponse,
   type MarkReadResponse,
   type OpenApiDocument,
+  type NewChatTarget,
+  type NewChatOptionsResponse,
+  type PrepareNewChatRequest,
+  type PrepareNewChatResponse,
+  type OrganizeSettings,
+  type OrganizeRequest,
   type OrganizeResponse,
   type OutboundWebhook,
   type OutboxRecord,
@@ -94,7 +100,7 @@ import {
 
 /** The public surface of `CommsHubClient`, so a demo or a real client can be swapped in. */
 export type CommsHubClientLike = {
-  [K in Exclude<keyof CommsHubClient, "listNewChatOptions" | "prepareNewChat" | "getContactLatestThread" | "downloadAttachment">]: CommsHubClient[K]
+  [K in Exclude<keyof CommsHubClient, "getContactLatestThread" | "downloadAttachment">]: CommsHubClient[K]
 };
 
 const MINUTE = 60_000;
@@ -672,6 +678,7 @@ function buildHealth(now: number): AdapterHealth[] {
 }
 
 export class DemoCommsHubClient implements CommsHubClientLike {
+  private settings: OrganizeSettings = { clients: CLIENTS.map(c => ({ ...c, rules: [] })), mutedHandles: [] };
   private readonly threads = new Map<string, CommsThread>();
   private readonly messages = new Map<string, CommsMessage[]>();
   private readonly contacts = new Map<string, CommsContact>();
@@ -1115,7 +1122,7 @@ export class DemoCommsHubClient implements CommsHubClientLike {
   async listThreads(query: ListThreadsQuery = {}, signal?: AbortSignal): Promise<ListThreadsResponse> {
     checkAbort(signal);
     const now = Date.now();
-    const all = [...this.threads.values()];
+    const all = [...this.threads.values()].filter(t => this.messages.get(t.id)?.length || t.pendingOutboxCount);
     const actionable = filterNeedsYou(all, now).filter(t =>
       !t.noiseKind && t.needsReply && (!t.decision || t.decision.action.startsWith("needs_bryce")));
     const filtered = (query.needsYou ? actionable : all)
@@ -1133,7 +1140,7 @@ export class DemoCommsHubClient implements CommsHubClientLike {
     return {
       threads: page,
       nextCursor,
-      clients: CLIENTS,
+      clients: this.settings.clients,
       totalUnread: all.reduce((n, t) => n + (t.noiseKind ? 0 : t.unreadCount), 0),
       totalNeedsYou: actionable.length,
       totalNeedsReply: all.filter((t) => t.needsReply).length,
@@ -1265,6 +1272,35 @@ export class DemoCommsHubClient implements CommsHubClientLike {
    * money lock -> dedup. Any check that throws yields a `gate_error` finding
    * and a refusal (fail-closed).
    */
+  async listNewChatOptions(target: NewChatTarget, signal?: AbortSignal): Promise<NewChatOptionsResponse> {
+    checkAbort(signal);
+    const person = target.contactId ? this.contacts.get(target.contactId) : undefined;
+    const options = ["gmail", "whatsapp"].map(channel => {
+      const accountId = SEED.find(t => t.channel === channel)!.accountId;
+      const address = target.address || person?.identities.find(i => i.channel === channel)?.handle || "";
+      const valid = channel === "gmail" ? /^[^@\s]+@[^@\s]+\.\S+$/.test(address) : /^\+[\d ().-]+$/.test(address);
+      const thread = [...this.threads.values()].find(t => t.channel === channel && !t.isGroup &&
+        t.participantHandles.includes(address) && this.messages.get(t.id)?.length);
+      return { channel, accountId, address, threadId: thread?.id, available: valid,
+        reason: valid ? null : channel === "gmail" ? "Enter an email address." : "Use a number with a country code." };
+    });
+    return { options };
+  }
+
+  async prepareNewChat(req: PrepareNewChatRequest, signal?: AbortSignal): Promise<PrepareNewChatResponse> {
+    const { options } = await this.listNewChatOptions({ address: req.address ?? "" }, signal);
+    const option = options.find(o => o.available && o.channel === req.channel && o.accountId === req.accountId);
+    if (!option?.address || !option.accountId) throw new Error("Choose an available demo account.");
+    const { accountId, channel, address } = option;
+    const threadId = option.threadId ?? randomId("thr");
+    if (!option.threadId) {
+      this.seedThread({ id: threadId, channel, accountId, title: address, isGroup: false, clientId: "unsorted",
+        participants: [address], unread: 0, needsReply: false, messages: [] }, Date.now());
+    }
+    const prepared = await this.prepareMessage({ threadId, text: req.text, subject: req.subject }, signal);
+    return { ...prepared, accountId, address, newChat: !option.threadId };
+  }
+
   async prepareMessage(req: PrepareMessageRequest, signal?: AbortSignal): Promise<PrepareMessageResponse> {
     checkAbort(signal);
     const thread = this.requireThread(req.threadId);
@@ -1281,6 +1317,11 @@ export class DemoCommsHubClient implements CommsHubClientLike {
         code: "gate_check_failed",
         message: `A policy check failed, so this send is refused: ${err instanceof Error ? err.message : String(err)}`,
       });
+    }
+    if (this.messages.get(thread.id)?.length === 0 && thread.participantHandles.length === 1) {
+      findings.push({ stage: "first_message", severity: "confirm_required", code: "first_message",
+        confirmation: "newChatTo", message: "Verify the recipient of this first message.",
+        details: { address: thread.participantHandles[0] } });
     }
     const verdict = verdictFrom(findings);
     const response: PrepareMessageResponse = {
@@ -1425,7 +1466,9 @@ export class DemoCommsHubClient implements CommsHubClientLike {
     if (verdict.hardBlocked || verdict.findings.some((f) => f.severity === "error")) {
       throw new CommsHubApiError(403, "gate_denied", "The policy gate refused this message.");
     }
-    const missing = verdict.requiredConfirmations.filter((c) => !confirmed(c, req));
+    const missing = verdict.requiredConfirmations.filter(c => c === "newChatTo"
+      ? !req.confirmations?.newChatTo || req.confirmations.newChatTo !== this.requireThread(draft.response.threadId).participantHandles[0]
+      : !confirmed(c, req));
     if (missing.length > 0) {
       throw new CommsHubApiError(
         412,
@@ -1588,17 +1631,26 @@ export class DemoCommsHubClient implements CommsHubClientLike {
       roleTitle: contact.roleTitle ?? prior?.roleTitle ?? null,
       doNotContact: contact.doNotContact ?? prior?.doNotContact ?? false,
       vipHold: contact.vipHold ?? prior?.vipHold ?? false,
-      identities: contact.identities,
+      identities: [...(prior?.identities ?? []), ...contact.identities],
       updatedAt: Date.now(),
     });
     return { ok: true };
   }
 
+  async getOrganizeSettings(signal?: AbortSignal): Promise<OrganizeSettings> {
+    checkAbort(signal);
+    return this.settings;
+  }
+
   async organize(
-    _req?: { force?: boolean; selfHandles?: readonly string[]; mutedHandles?: readonly string[] },
+    req?: OrganizeRequest,
     signal?: AbortSignal,
   ): Promise<OrganizeResponse> {
     checkAbort(signal);
+    const clients = new Map(this.settings.clients.map(c => [c.id, c]));
+    for (const client of req?.clients ?? []) clients.set(client.id, client);
+    this.settings = { clients: [...clients.values()], mutedHandles: req?.mutedHandles ?? this.settings.mutedHandles };
+    for (const contact of req?.contacts ?? []) await this.upsertContact(contact, signal);
     const threads = [...this.threads.values()];
     const byClient: Record<string, number> = {};
     const byNoiseKind: Record<string, number> = {};

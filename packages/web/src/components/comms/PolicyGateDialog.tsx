@@ -5,6 +5,7 @@ import type {
   PrepareMessageResponse,
   PrepareMessageRequest,
 } from "@comms-hub/contracts";
+import { matchesRecipient } from "./newChat";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -22,6 +23,7 @@ type Preview = PrepareMessageResponse &
   > & {
     audioUrl?: string;
     attachmentNames?: string[];
+    firstMessageAddress?: string;
     targetTitle?: string;
     targetId?: string;
     participants?: readonly string[];
@@ -62,7 +64,7 @@ export function PolicyGateDialog(props: Props) {
   const p = props.prepared;
   return p ? (
     <Review
-      key={JSON.stringify([p.draftId, p.textHash, p.text, p.expiresAt])}
+      key={JSON.stringify([p.draftId, p.textHash, p.text, p.expiresAt, p.firstMessageAddress])}
       {...props}
       prepared={p}
     />
@@ -102,25 +104,28 @@ function Review({
       active = false;
     };
   }, [p.text, p.textHash]);
-  const { findings, requiredConfirmations: required } = p.verdict;
+  const { findings, requiredConfirmations } = p.verdict;
+  const required = new Set(requiredConfirmations);
+  if (p.firstMessageAddress) required.add("newChatTo");
   // Current servers share one typedYes field. Require a separate acknowledgement for each hold.
   const holds: Key[] = [];
   if (findings.some((f) => f.code === "vip_hold")) holds.push("vipYes");
   if (findings.some((f) => f.code === "quiet_hours")) holds.push("quietHoursYes");
   const fields = [
     ...new Set<Key>(
-      required.flatMap((key) => (key === "typedYes" && holds.length ? holds : [key])),
+      [...required].flatMap((key) => (key === "typedYes" && holds.length ? holds : [key])),
     ),
   ];
   const audio =
     p.audioUrl ?? (p.audioAttachmentId ? attachmentUrl(p.audioAttachmentId) : undefined);
   const unknown = fields.some(
-    (k) => !Object.hasOwn(checks, k) && !Object.hasOwn(prompts, k) && k !== "overrideReason",
+    (key) => key === "newChatTo" ? !p.firstMessageAddress :
+      !Object.hasOwn(checks, key) && !Object.hasOwn(prompts, key) && key !== "overrideReason",
   );
   const blocked =
     sendDisabled ||
     p.verdict.hardBlocked !== false ||
-    (!p.verdict.allow && !required.length) ||
+    (!p.verdict.allow && !requiredConfirmations.length) ||
     unknown ||
     verified === false ||
     findings.some((f) => f.severity === "hard_block" || f.severity === "error") ||
@@ -128,6 +133,7 @@ function Review({
   const seconds = Math.ceil((p.expiresAt - now) / 1000);
   const expired = !Number.isFinite(seconds) || seconds <= 0;
   const complete = fields.every((key) =>
+    key === "newChatTo" ? matchesRecipient(p.firstMessageAddress, answers[key]) :
     key === "overrideReason"
       ? String(answers[key] ?? "").trim().length > 0
       : Object.hasOwn(prompts, key)
@@ -140,7 +146,7 @@ function Review({
     setSubmitting(true);
     setFailure("");
     const confirmations: GateApprovals = Object.fromEntries(
-      required.map((key) => [key, key === "typedYes" ? "YES" : answers[key]]),
+      [...required].map((key) => [key, key === "typedYes" ? "YES" : answers[key]]),
     );
     try {
       await onConfirmSend({
@@ -279,6 +285,13 @@ function Review({
                 {checks[key as keyof typeof checks]}
               </label>
             );
+          if (key === "newChatTo" && p.firstMessageAddress) return (
+            <label key={key} className="flex flex-col gap-1 text-sm">
+              Confirm the first message by entering <strong dir="ltr">{p.firstMessageAddress}</strong>
+              <Input disabled={busy || blocked || expired} dir="ltr" spellCheck={false} autoCapitalize="none"
+                autoComplete="off" value={String(answers[key] ?? "")} onChange={e => answer(e.target.value)} />
+            </label>
+          );
           if (key !== "overrideReason" && !Object.hasOwn(prompts, key)) return null;
           return (
             <label key={key} className="flex flex-col gap-1 text-sm">

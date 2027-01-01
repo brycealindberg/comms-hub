@@ -9,6 +9,7 @@ import {
   RadioTowerIcon,
   RefreshCwIcon,
   SearchIcon,
+  SquarePenIcon,
   SunIcon,
   UsersIcon,
   ZapIcon,
@@ -55,6 +56,7 @@ export interface CommsSidebarProps {
   theme: "light" | "dark";
   onToggleTheme: () => void;
   onOpenSearch: () => void;
+  onNewChat?: () => void;
   onSyncNow?: () => Promise<void> | void;
   syncing?: boolean;
   demoMode?: boolean;
@@ -160,6 +162,7 @@ export function CommsSidebar({
   theme,
   onToggleTheme,
   onOpenSearch,
+  onNewChat,
   onSyncNow,
   syncing = false,
   demoMode = false,
@@ -226,6 +229,7 @@ export function CommsSidebar({
           )}
         </div>
 
+        {onNewChat && <Button size="lg" onClick={onNewChat}><SquarePenIcon />New chat</Button>}
         <Button
           variant="outline"
           onClick={onOpenSearch}

@@ -9,6 +9,8 @@ import type {
   AdapterStatus,
   ChannelId,
   ClientRoute,
+  OrganizeSettings,
+  RoutingRule,
   CommsAttachment,
   CommsContact,
   CommsMessage,
@@ -214,6 +216,8 @@ export interface GateAuditEntry {
 }
 
 export interface UpsertContactInput {
+  /** When editing from a snapshot, reject stale writes and identity transfers. Null creates only. */
+  readonly expectedUpdatedAt?: number | null;
   readonly id?: string;
   readonly displayName: string;
   readonly clientId?: string | null;
@@ -1390,6 +1394,25 @@ export class SqliteStore {
     };
   }
 
+  getOrganizeSettings(): OrganizeSettings {
+    const rules = new Map<string, RoutingRule[]>();
+    const rows = this.db.prepare(`
+      SELECT client_id, channel, account_id AS accountId, handle, handle_pattern AS handlePattern,
+             domain, title_pattern AS titlePattern, external_thread_id AS externalThreadId, priority
+      FROM routing_rules ORDER BY priority, created_at
+    `).all();
+    for (const { client_id, ...row } of rows) {
+      const id = String(client_id);
+      const group = rules.get(id) ?? [];
+      group.push(Object.fromEntries(Object.entries(row).filter(([, value]) => value !== null)));
+      rules.set(id, group);
+    }
+    return {
+      clients: this.listClients().map(client => ({ ...client, rules: rules.get(client.id) ?? [] })),
+      mutedHandles: [...this.configMutedHandles],
+    };
+  }
+
   listClients(): ClientRoute[] {
     const rows = this.db
       .prepare("SELECT id, name, slug, repo_path FROM clients ORDER BY CASE WHEN id = 'unsorted' THEN 1 ELSE 0 END, name ASC")
@@ -1632,6 +1655,20 @@ export class SqliteStore {
       new Set((input.clientIds ?? []).filter((cid) => Boolean(cid) && cid !== input.clientId)),
     );
     return this.withTransaction(() => {
+      if (input.expectedUpdatedAt !== undefined) {
+        const current = this.getContactById(contactId);
+        if ((current?.updatedAt ?? null) !== input.expectedUpdatedAt) {
+          throw new HubError(409, "contact_changed", "This contact changed. Reload the contact before saving.");
+        }
+        const owner = this.db.prepare("SELECT contact_id FROM contact_identities WHERE channel = ? AND normalized_handle = ?");
+        for (const identity of input.identities) {
+          const handle = normalizeHandleForMatch(identity.handle, identity.channel);
+          const row = owner.get(identity.channel, handle);
+          if (row && row.contact_id !== contactId) {
+            throw new HubError(409, "handle_in_use", "That handle already belongs to another contact.");
+          }
+        }
+      }
       this.db
         .prepare(
           `INSERT INTO contacts (id, display_name, client_id, role, role_title, extra_client_ids_json, do_not_contact, vip_hold, updated_at)

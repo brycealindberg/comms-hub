@@ -742,3 +742,42 @@ test("the owner's reply clears unread whatever count the channel reports", (t) =
   assert.equal(upgraded.getThread(id)!.unreadCount, 0);
   upgraded.close();
 });
+
+test("owner can read, edit and reapply organization settings without losing other matchers", async (t) => {
+  const hub = createMemoryHub({ config: { auth: { bearerToken: "test-token" } } });
+  t.after(() => hub.stop());
+  const handler = createHubServer(hub);
+  const rule = { channel: "gmail", accountId: "work", domain: "example.com", externalThreadId: "123",
+    handlePattern: "^accounts", titlePattern: "^Invoices", priority: 0 };
+  const client = { id: "org", name: "Example", slug: "example", repoPath: null, rules: [rule] };
+  const mutedHandles = ["notifications@example.com"];
+  const saved = await invokeServer(handler, "POST", "/api/organize", { clients: [client], mutedHandles });
+  assert.equal(saved.status, 200);
+  const read = await invokeServer(handler, "GET", "/api/organize");
+  assert.equal(read.status, 200);
+  assert.deepEqual(read.json.mutedHandles, mutedHandles);
+  assert.deepEqual((read.json.clients as { id: string }[]).find(c => c.id === client.id), client);
+  await invokeServer(handler, "POST", "/api/organize", { clients: [{ ...client, rules: [] }] });
+  const updated = await invokeServer(handler, "GET", "/api/organize");
+  assert.deepEqual(updated.json.mutedHandles, mutedHandles);
+  assert.deepEqual((updated.json.clients as { id: string }[]).find(c => c.id === client.id), { ...client, rules: [] });
+});
+
+test("editing organization contacts rejects stale snapshots and normalized identity transfers", async (t) => {
+  const hub = createMemoryHub({ config: { auth: { bearerToken: "test-token" } } });
+  t.after(() => hub.stop());
+  const handler = createHubServer(hub);
+  const contact = hub.upsertContact({
+    displayName: "Example", doNotContact: true,
+    identities: [{ channel: "gmail", handle: "person@example.com" }],
+  });
+  const result = await invokeServer(handler, "POST", "/api/organize", {
+    contacts: [{ ...contact, doNotContact: false, expectedUpdatedAt: contact.updatedAt - 1 }],
+  });
+  assert.equal(result.status, 409);
+  const collision = await invokeServer(handler, "POST", "/api/organize", {
+    contacts: [{ displayName: "Other", expectedUpdatedAt: null, identities: [{ channel: "gmail", handle: "PERSON@example.com" }] }],
+  });
+  assert.equal(collision.status, 409);
+  assert.deepEqual(hub.listContacts().contacts, [contact]);
+});

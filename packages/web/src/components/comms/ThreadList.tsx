@@ -12,7 +12,7 @@ import {
   SparklesIcon,
   UsersIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -29,6 +29,7 @@ import {
   getInitials,
   healthByChannel,
 } from "./channelMeta";
+import { threadOffsets, threadWindow, windowThreshold } from "./threadWindow";
 import { getDecisionBadgeMeta, shouldShowListDecisionBadge } from "./decisionMeta";
 
 export interface ThreadListProps {
@@ -72,6 +73,8 @@ function hasLabel(thread: CommsThread, label: string): boolean {
 
 function ThreadRow({
   thread,
+  position,
+  total,
   health,
   active,
   compact,
@@ -82,6 +85,8 @@ function ThreadRow({
   onSelect,
 }: {
   thread: CommsThread;
+  position: number;
+  total: number;
   health: AdapterHealth | undefined;
   active: boolean;
   compact: boolean;
@@ -110,7 +115,7 @@ function ThreadRow({
   const decisionReason = thread.decision?.reason?.trim() || null;
 
   return (
-    <li role="option" aria-selected={active} id={`thread-${thread.id}`}>
+    <li role="option" aria-posinset={position} aria-setsize={total} aria-selected={active} id={`thread-${thread.id}`}>
       <button
         type="button"
         onClick={onSelect}
@@ -245,6 +250,57 @@ export function ThreadList({
     });
   }, [threads, selectedChannel, filter]);
 
+  const viewport = useRef<HTMLDivElement>(null);
+  const windowed = visible.length > windowThreshold;
+  const heights = useMemo(() => new Map<string, number>(), [compact, selectedChannel, title]);
+  const [revision, setRevision] = useState(0);
+  const offsets = useMemo(() => windowed ? threadOffsets(visible, heights, compact) : [],
+    [windowed, visible, heights, compact, revision]);
+  const [range, setRange] = useState({ start: 0, end: 24 });
+  const start = windowed ? Math.min(range.start, visible.length - 1) : 0;
+  const end = windowed ? Math.min(range.end, visible.length) : visible.length;
+  const rendered = windowed ? visible.slice(start, end) : visible;
+
+  useLayoutEffect(() => {
+    if (viewport.current) viewport.current.scrollTop = 0;
+  }, [filter, selectedChannel, title]);
+
+  useLayoutEffect(() => {
+    const pane = viewport.current;
+    if (!pane || !windowed) return;
+    function update() {
+      if (!pane) return;
+      const next = threadWindow(offsets, pane.scrollTop, pane.clientHeight);
+      setRange(prev => prev.start === next.start && prev.end === next.end ? prev : next);
+    }
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(pane);
+    pane.addEventListener("scroll", update, { passive: true });
+    return () => {
+      observer.disconnect();
+      pane.removeEventListener("scroll", update);
+    };
+  }, [windowed, offsets]);
+
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!windowed || !list) return;
+    const observer = new ResizeObserver(entries => {
+      let changed = false;
+      for (const { target, contentRect } of entries) {
+        const id = target.id.slice("thread-".length);
+        if (contentRect.height > 0 && heights.get(id) !== contentRect.height) {
+          heights.set(id, contentRect.height);
+          changed = true;
+        }
+      }
+      if (changed) setRevision(v => v + 1);
+    });
+    for (const row of list.children) observer.observe(row);
+    return () => observer.disconnect();
+  }, [windowed, start, end, visible, heights]);
+
   const move = useCallback(
     (delta: number) => {
       if (visible.length === 0) return;
@@ -254,11 +310,17 @@ export function ThreadList({
       const target = visible[clamped];
       if (!target) return;
       onSelectThread(target.id);
+      const pane = viewport.current;
+      if (pane && windowed && (clamped < start || clamped >= end)) {
+        pane.scrollTop = offsets[clamped]!;
+        setRange(threadWindow(offsets, pane.scrollTop, pane.clientHeight));
+        return;
+      }
       listRef.current
         ?.querySelector(`[data-thread-id="${CSS.escape(target.id)}"]`)
         ?.scrollIntoView({ block: "nearest" });
     },
-    [visible, selectedThreadId, onSelectThread],
+    [visible, selectedThreadId, onSelectThread, windowed, start, end, offsets],
   );
 
   useEffect(() => {
@@ -408,7 +470,7 @@ export function ThreadList({
         )}
       </header>
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div ref={viewport} className="min-h-0 flex-1 overflow-y-auto">
         {error && (
           <div role="alert" className="p-3 text-sm [overflow-wrap:anywhere]">
             {error.message}
@@ -444,15 +506,21 @@ export function ThreadList({
             ref={listRef}
             role="listbox"
             aria-label={title}
-            aria-activedescendant={visible.some(t => t.id === selectedThreadId) ? `thread-${selectedThreadId}` : undefined}
+            aria-activedescendant={rendered.some(t => t.id === selectedThreadId) ? `thread-${selectedThreadId}` : undefined}
             tabIndex={0}
             onKeyDown={onKeyDown}
-            className="flex flex-col gap-0.5 p-2 outline-none focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:ring-inset"
+            style={windowed ? {
+              "--thread-before": `${offsets[start]}px`,
+              "--thread-after": `${offsets[visible.length]! - offsets[end]!}px`,
+            } as CSSProperties : undefined}
+            className="flex flex-col gap-0.5 px-2 thread-window outline-none focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:ring-inset"
           >
-            {visible.map((thread) => (
+            {rendered.map((thread, index) => (
               <ThreadRow
                 key={thread.id}
                 thread={thread}
+                position={start + index + 1}
+                total={visible.length}
                 health={healthMap.get(thread.channel)}
                 compact={compact}
                 active={thread.id === selectedThreadId}
