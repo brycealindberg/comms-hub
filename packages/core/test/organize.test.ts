@@ -11,6 +11,7 @@ import {
   createHubServer,
   createMemoryHub,
   SqliteStore,
+  validateConfig,
 } from "../src/index.ts";
 
 function inbound(
@@ -155,6 +156,44 @@ test("self_notes handle does not poison Gmail threads with external senders, whi
   assert.equal(promoEmail.needsReply, false);
 
   assert.equal(pureSelf.clientId, "self_notes");
+});
+
+test("classification rules apply to incoming mail and reorganization without hiding alerts", (t) => {
+  const hub = createMemoryHub({ config: {
+    classification: {
+      promoDomains: [" Offers.Example "],
+      automatedSenders: [" Desk+Bot@Service.Test "],
+      partnerClientIds: ["ally"],
+    },
+    clients: [{ id: "ally", name: "Ally", rules: [{ channel: "gmail", domain: "ally.test" }] }],
+  } });
+  t.after(() => hub.stop());
+  const mail = (id: string, address: string, text?: string) =>
+    hub.store.ingestEvent(inbound("gmail", id, { senderId: address, sender: "Pat", text })).thread!;
+  const promo = mail("sale", "pat@OFFERS.example");
+  assert.equal(promo.noiseKind, "promo");
+  assert.equal(promo.needsReply, false);
+  const automated = mail("system", "desk+bot@service.test");
+  assert.equal(automated.noiseKind, "automated");
+  assert.equal(mail("other", "desk@service.test").needsReply, true);
+  assert.equal(mail("similar", "pat@otheroffers.example").needsReply, true);
+  assert.equal(mail("generic", "no-reply@service.test").noiseKind, "automated");
+  assert.equal(mail("news", "pat@news.shop.test").noiseKind, "promo");
+  const billing = mail("bill", "pat@offers.example", "Payment failed");
+  assert.ok(billing.labels?.includes("Billing Alert"));
+  assert.equal(billing.noiseKind ?? null, null);
+  const partner = mail("work", "pat@ally.test");
+  assert.equal(partner.contactRole, "partner");
+  assert.ok(partner.labels?.includes("Partner"));
+  hub.reorganize({ force: true });
+  assert.equal(hub.store.getThread(promo.id)?.noiseKind, "promo");
+  assert.equal(hub.store.getThread(automated.id)?.noiseKind, "automated");
+});
+
+test("classification rejects malformed JSON rules", () => {
+  for (const classification of [null, [], "bad", { promoDomains: 1 }, { automatedSenders: [false] }]) {
+    assert.throws(() => validateConfig({ classification }, {}), /Invalid config: classification/);
+  }
 });
 
 test("classifier suppresses promos, shortcodes, RCS bots, OTPs, TestFlight, WhatsApp Status Broadcast, and calendar RSVPs while protecting billing and client alerts", () => {

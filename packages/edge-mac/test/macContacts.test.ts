@@ -34,7 +34,7 @@ test("AddressBook reads available sources, merges stable IDs, skips unusable row
       (2,NULL,NULL,NULL,' Nick ', 'Example'),
       (3,'blank',' ',NULL,NULL,NULL),
       (4,'empty','No','Address',NULL,NULL);
-    INSERT INTO ZABCDPHONENUMBER VALUES (1,' 0412 345 678 '),(1,'0412 345 678'),(3,'1111111'),(4,' ');
+    INSERT INTO ZABCDPHONENUMBER VALUES (1,' 0491 570 006 '),(1,'0491 570 006'),(3,'1111111'),(4,' ');
     INSERT INTO ZABCDEMAILADDRESS VALUES (1,' SAM@Example.Test '),(1,'sam@example.test'),(2,'nick@example.test');
   `);
   addressBook(join(root, "Sources", "work"), `
@@ -47,7 +47,7 @@ test("AddressBook reads available sources, merges stable IDs, skips unusable row
   writeFileSync(join(broken, file), "not a database");
   const contacts = loadMacAddressBookContacts(root);
   assert.deepEqual(contacts, [
-    { externalId: "card", displayName: "Sam Lee", phones: ["+15551010101", "0412 345 678"],
+    { externalId: "card", displayName: "Sam Lee", phones: ["+15551010101", "0491 570 006"],
       emails: ["abc@example.test", "sam@example.test"] },
     { externalId: "root:2", displayName: "Nick", phones: [], emails: ["nick@example.test"] },
     { externalId: "work:2", displayName: "The Company", phones: ["5551111111"], emails: [] },

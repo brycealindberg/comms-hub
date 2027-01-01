@@ -25,11 +25,19 @@ export COMMS_HUB_TOKEN="$(openssl rand -hex 32)"
 COMMS_HUB_CONFIG=comms.config.json npm run start
 ```
 
-Verify a change with `npm run lint && npm run typecheck && npm test`. CI also type-checks and builds the web app.
+Verify a change with `npm run lint && npm run typecheck && npm test && npm run scrub:check`. CI also type-checks and builds the web app.
+
+The scrub check scans tracked paths and current file contents for likely credentials, phone numbers, WhatsApp IDs and known private names. It reports locations without printing matching text. It does not scan Git history or untracked files.
+
+Use `.test` or `.example` for fixture domains, `+1555010xxxx` or North American `555-01xx` numbers for phones, and `1000000000000xx` for WhatsApp LIDs. Existing normalization tests also use the fictional 555 area code, the Australian fiction number `0491 570 006` and its normalized forms, a UK-prefixed 555 collision case, and repeated eight-digit LIDs of 8s or 9s.
 
 ## Use only what you need
 
 Every channel is off until you enable it in `comms.config.json`, and sending stays off until `allowSends` is `true`. [docs/integrations.md](docs/integrations.md) covers channel selection, Google permissions, fast sync, MCP, REST and OpenAPI, webhooks, custom frontends and the Mac dashboard service (`ops/mac/install-dashboard.sh`).
+
+### Customize mail classification
+
+In your private `comms.config.json`, set `classification.promoDomains` to exact domains and `classification.automatedSenders` to full email addresses. Matching ignores case and adds to the built-in rules. A domain entry does not include subdomains. Known contacts and actionable alerts retain their existing priority. Use `classification.partnerClientIds` for client IDs that should default to Partner when no contact role is known. See [the example config](comms.config.example.json).
 
 ### Notify agents and apps
 
@@ -71,16 +79,20 @@ Use the normal hub bearer credential for `GET /api/digest` or call `client.diges
 1. Set WhatsApp `mode` to `matrix` or keep `wa-shim`. Set the Matrix homeserver URL and the environment references in [the example](comms.config.example.json). Configure the management room, bot Matrix ID and comma-separated self puppet IDs. For hosts without private DNS, `homeserverAddress` selects a private IP while HTTPS verifies the original hostname.
 2. Enable Instagram after the owner signs in through the bridge. The hub reads joined Instagram portals without typing indicators or read receipts. It reports a degraded state if there are no portals. Keep sends disabled unless the hub is the sole writer. Gated sends check the bot login, reserve one of 40 writes per rolling day, enforce a 20-second gap and persist restriction holds for 24 hours in `instagram-guard.json` beside the database.
 3. Add each Gmail mailbox to `channels.gmail.accounts` with `email`, a stable `accountId`, `clientIdEnv`, `clientSecretEnv` and `refreshTokenEnv`. Store the referenced values in a private environment file.
-4. For Upwork on a separate host, set `mode` to `edge`. Install the persistent user service from [ops/agent-box-01](ops/agent-box-01) beside a checkout at `~/.local/opt/comms-hub-upwork` with production dependencies. Set `COMMS_HUB_URL` and `COMMS_HUB_EDGE_TOKEN` (and `UPWORK_ALLOW_SENDS=1` / `UPWORK_ALLOW_GROUP_SENDS=1` when outbound sends are enabled) in a mode-600 `~/.config/comms-hub/upwork.env`. The worker polls the Upwork outbox every 2.5s using a crash-safe ledger and direct `mcp2cli` streamable sends against the box OAuth lane, and reads the 100 most recent rooms through `mcp-bridge` each minute without signaling Mac Edge connectivity.
+4. For Upwork on a separate host, set `mode` to `edge`. Install the persistent user service from [ops/linux](ops/linux) beside a checkout at `~/.local/opt/comms-hub-upwork` with production dependencies. Set `COMMS_HUB_URL` and `COMMS_HUB_EDGE_TOKEN` (and `UPWORK_ALLOW_SENDS=1` / `UPWORK_ALLOW_GROUP_SENDS=1` when outbound sends are enabled) in a mode-600 `~/.config/comms-hub/upwork.env`. The worker polls the Upwork outbox every 2.5s using a crash-safe ledger and direct `mcp2cli` streamable sends against the box OAuth lane, and reads the 100 most recent rooms through `mcp-bridge` each minute without signaling Mac Edge connectivity.
 5. Keep `edge-mac` until the Rust daemon is ready. Set its credential and change `channels.imessage.backend` to `imessage-rs` to route reads and gated sends to the daemon. It accepts bearer-authenticated `GET /health`, `GET /chats?limit=N`, `GET /chats/:chatId/messages?limit=N&since=MS` and `POST /send`. The runner accepts imsg-style chat and message arrays or wrapped lists. Sends use `chatId`, `text` and `clientRequestId` and require a positive acknowledgment.
 
 ## Connect any other platform
 
 Any other channel id can connect through a Matrix bridge (`mode: "matrix"`), an HTTP bridge in any language (`"http-bridge"`), push webhooks (`"webhook"`), a remote edge worker (`"edge"`) or an in-process JS/TS plugin (`"plugin"`). Each channel reports `displayName`, `transport` and `displayMeta` in `/api/health`, so frontends can render it without a hard-coded channel list. See [docs/plugins-and-bridges.md](docs/plugins-and-bridges.md) for the config and the HTTP contract.
 
+## Linux deployment
+
+Run [the installer](ops/linux/install.sh) from the repository root with the SSH host and optional root SSH alias as arguments. The defaults are `comms-hub-host` and `comms-hub-host-root`. The installer mirrors the checkout into the remote installation directory, removing files absent locally. It initializes quiet hours in UTC, disabled by default.
+
 ## Watchdog
 
-Install [the watchdog units](ops/core-ops-01) in the hub user's systemd directory. Run `systemctl --user daemon-reload` and `systemctl --user enable --now comms-hub-watchdog.timer`. It checks the loopback health endpoint every five minutes and writes `health.json` and transition-only `watchdog.log` under `~/.local/state/comms-hub`. It restarts an unreachable hub or one with every local cloud poll stalled for more than ten minutes. Restarts are at least 30 minutes apart and limited to two in six hours. An authorization failure or a sleeping edge alone never triggers a restart.
+Install [the watchdog units](ops/watchdog) in the hub user's systemd directory. Run `systemctl --user daemon-reload` and `systemctl --user enable --now comms-hub-watchdog.timer`. It checks the loopback health endpoint every five minutes and writes `health.json` and transition-only `watchdog.log` under `~/.local/state/comms-hub`. It restarts an unreachable hub or one with every local cloud poll stalled for more than ten minutes. Restarts are at least 30 minutes apart and limited to two in six hours. An authorization failure or a sleeping edge alone never triggers a restart.
 
 ## License
 

@@ -261,6 +261,7 @@ export class CommsHub {
       }
     }
     this.store.setSelfHandles(derivedSelfHandles);
+    this.store.setClassification(opts.config.classification);
     if (opts.config.mutedHandles?.length) {
       this.store.setMutedHandles(opts.config.mutedHandles);
     }

@@ -210,11 +210,18 @@ export interface WebhooksConfig {
   readonly allowedPrivateUrls?: readonly string[];
 }
 
+export interface ClassificationConfig {
+  readonly promoDomains?: readonly string[];
+  readonly automatedSenders?: readonly string[];
+  readonly partnerClientIds?: readonly string[];
+}
+
 export interface CommsHubConfig {
   readonly webhooks: WebhooksConfig;
   readonly voice?: VoiceConfig;
   readonly style?: StyleConfig;
   readonly decision?: DecisionConfig;
+  readonly classification?: ClassificationConfig;
   readonly version: string;
   readonly server: ServerConfig;
   readonly auth: AuthConfig;
@@ -234,6 +241,7 @@ export interface CommsHubConfigInput {
   readonly voice?: VoiceConfig;
   readonly style?: StyleConfig;
   readonly decision?: DecisionConfig;
+  readonly classification?: ClassificationConfig;
   readonly version?: string;
   readonly server?: Partial<ServerConfig>;
   readonly auth?: Omit<Partial<AuthConfig>, "cloudflareAccess"> & {
@@ -626,6 +634,10 @@ export function validateConfig(
   const selfHandles = Array.isArray(input.selfHandles)
     ? input.selfHandles.map((s) => String(s).trim()).filter(Boolean)
     : [];
+  const rules = input.classification;
+  if (rules !== undefined && (!rules || typeof rules !== "object" || Array.isArray(rules))) {
+    throw new Error("Invalid config: classification must be an object");
+  }
   const mutedHandles = Array.isArray(input.mutedHandles)
     ? input.mutedHandles.map((s) => String(s).trim()).filter(Boolean)
     : [];
@@ -634,6 +646,11 @@ export function validateConfig(
     voice,
     style,
     decision,
+    classification: rules && {
+      promoDomains: asStringList(rules.promoDomains, "classification.promoDomains"),
+      automatedSenders: asStringList(rules.automatedSenders, "classification.automatedSenders"),
+      partnerClientIds: asStringList(rules.partnerClientIds, "classification.partnerClientIds"),
+    },
     version: input.version ?? HUB_VERSION,
     server,
     auth,
