@@ -132,7 +132,7 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     state: oneOf(["prepared", "queued", "dispatching", "sent", "uncertain", "failed_before_send", "denied"]),
     text: str, textHash: str, externalMessageId: nullable("string"), error: nullable("string"),
     createdAt: epochMs, updatedAt: epochMs, "kind?": oneOf(["text", "voice"]), "subject?": nullable("string"),
-    "cc?": list(str), "attachmentIds?": list(str), "replyMode?": oneOf(["reply", "reply_all", "forward_draft"]),
+    "cc?": list(str), "attachmentIds?": list(str), "replyMode?": oneOf(["reply", "reply_all", "forward_draft", "private_note"]),
     "source?": nullable("string"), "verdict?": ref("GateVerdict"), "expiresAt?": epochMs,
     "newChatTo?": str,
   }),
@@ -148,7 +148,7 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     "labels?": list(str), "noiseKind?": orNull(oneOf(NOISE_KINDS)), "clearManualOverride?": bool,
   }),
   ThreadActionRequest: obj({
-    action: oneOf(THREAD_ACTIONS), "label?": str, "subject?": str, "text?": str, "to?": list(str),
+    action: oneOf(THREAD_ACTIONS), "status?": str, "label?": str, "subject?": str, "text?": str, "to?": list(str),
     "replyToId?": str,
   }),
   ThreadActionResponse: obj({
@@ -170,7 +170,7 @@ const SCHEMAS: Readonly<Record<string, Schema>> = {
     },
     "sinceMessageId?": nullable("string"), "kind?": oneOf(["text", "voice"]),
     "voicePreset?": str, "expressive?": bool, "profileId?": str,
-    "replyMode?": oneOf(["reply", "reply_all", "forward_draft"]), "excludeRecipients?": list(str), "source?": str,
+    "replyMode?": oneOf(["reply", "reply_all", "forward_draft", "private_note"]), "excludeRecipients?": list(str), "source?": str,
   }),
   NewChatOption: obj({
     channel: str, available: bool, reason: nullable("string"), address: nullable("string"),

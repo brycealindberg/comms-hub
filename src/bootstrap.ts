@@ -10,7 +10,7 @@ import { pathToFileURL } from "node:url";
 import { HttpBridgeAdapter, MatrixAdapter, type HttpBridgeOptions, type MatrixOptions } from "@comms-hub/adapter-sdk";
 import { InstagramAdapter } from "@comms-hub/adapter-instagram";
 import { IMessageAdapter } from "@comms-hub/adapter-imessage";
-import { ADAPTER_TRANSPORTS, loadConfig, type ChannelConfig, type CommsHubConfig } from "@comms-hub/core";
+import { ADAPTER_TRANSPORTS, createExtraAdapter, loadConfig, type ChannelConfig, type CommsHubConfig } from "@comms-hub/core";
 import { GmailAdapter, type GmailAccountConfig } from "@comms-hub/adapter-gmail";
 import { SlackAdapter } from "@comms-hub/adapter-slack";
 import { UpworkAdapter } from "@comms-hub/adapter-upwork";
@@ -268,7 +268,9 @@ export function buildConfiguredCloudAdapters(
       if (adapter) adapters.push(assertPluginAdapter(adapter, channelId, `registry factory "${mode || channelId}"`));
       continue;
     }
-    if (mode === "matrix") {
+    const extra = createExtraAdapter(channelId, chCfg, env);
+    if (extra) adapters.push(extra);
+    else if (mode === "matrix") {
       adapters.push(new MatrixAdapter(channelId, matrixOptions(chCfg)));
     } else if (mode === "http-bridge") {
       adapters.push(new HttpBridgeAdapter(channelId, httpBridgeOptions(chCfg, env)));

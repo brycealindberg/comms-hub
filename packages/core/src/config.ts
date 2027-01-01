@@ -108,6 +108,8 @@ export interface PolicyConfig {
 }
 
 export interface MediaConfig {
+  readonly transcriptionConcurrency?: number;
+  readonly transcriptionBackoffMs?: number;
   readonly maxAttachmentBytes: number;
   readonly whisperUrl: string;
   readonly ttsUrl: string;
@@ -305,6 +307,9 @@ const DEFAULT_CHANNELS: Readonly<Record<string, ChannelConfig>> = {
     hostAffinity: "mac",
     pollIntervalMs: 4000,
   },
+  ...Object.fromEntries(["calls", "instantly", "telegram", "gchat", "chatwoot"].map(id => [
+    id, { enabled: false, allowSends: false, allowGroupSends: false, hostAffinity: "cloud", pollIntervalMs: 30000 },
+  ])),
 };
 
 function parseGateMode(raw: unknown): GateMode {
@@ -546,6 +551,8 @@ export function validateConfig(
   };
 
   const media: MediaConfig = {
+    transcriptionConcurrency: asPositiveInt(input.media?.transcriptionConcurrency, 2, "media.transcriptionConcurrency"),
+    transcriptionBackoffMs: asPositiveInt(input.media?.transcriptionBackoffMs, 1000, "media.transcriptionBackoffMs"),
     maxAttachmentBytes: asPositiveInt(
       input.media?.maxAttachmentBytes,
       MAX_MESSAGE_FILE_BYTES,
@@ -621,7 +628,7 @@ export function validateConfig(
         ...base,
         ...rawCh,
         enabled: Boolean(rawCh.enabled ?? base.enabled),
-        allowSends: Boolean(rawCh.allowSends ?? base.allowSends),
+        allowSends: id !== "calls" && Boolean(rawCh.allowSends ?? base.allowSends),
         allowGroupSends: Boolean(rawCh.allowGroupSends ?? base.allowGroupSends ?? false),
         hostAffinity: rawCh.hostAffinity ?? base.hostAffinity ?? "cloud",
         pollIntervalMs:

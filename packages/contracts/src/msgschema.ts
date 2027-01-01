@@ -11,6 +11,10 @@ export const BUILTIN_CHANNELS = [
   "instagram",
   "linkedin",
   "calls",
+  "instantly",
+  "telegram",
+  "gchat",
+  "chatwoot",
 ] as const;
 
 export type BuiltinChannelId = (typeof BUILTIN_CHANNELS)[number];

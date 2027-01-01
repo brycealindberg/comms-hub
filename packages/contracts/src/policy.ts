@@ -71,7 +71,7 @@ export interface StyleFinding {
   readonly bubbleIndex?: number;
 }
 
-export type ReplyMode = "reply" | "reply_all" | "forward_draft";
+export type ReplyMode = "reply" | "reply_all" | "forward_draft" | "private_note";
 
 export interface PrepareMessageRequest {
   readonly kind?: "text" | "voice";

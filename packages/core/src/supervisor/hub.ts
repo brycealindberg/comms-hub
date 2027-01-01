@@ -67,6 +67,7 @@ import { ActionService } from "../actions/service.ts";
 import { resolveActionSecret } from "../actions/descriptor.ts";
 import { EventBroker } from "../events/broker.ts";
 import { EdgeFileRequests, edgeFileError } from "../media/edgeFiles.ts";
+import { TranscriptionQueue } from "../media/transcriptionQueue.ts";
 import { MediaStore, type LoadedAttachment, type SaveAttachmentInput } from "../media/store.ts";
 import {
   PolicyGate,
@@ -218,8 +219,7 @@ export class CommsHub {
   private readonly env: NodeJS.ProcessEnv;
   private readonly rewriter: DraftRewriter;
   private readonly profiles: VoiceProfile[];
-  private readonly transcribing = new Set<string>();
-  private readonly pendingTranscriptions = new Set<Promise<void>>();
+  private readonly transcriptions?: TranscriptionQueue;
   private readonly pendingSends = new Set<Promise<SendMessageResponse>>();
   /** Confirmations that came while a send was running. Its result may not be saved yet. */
   private readonly earlyConfirmations = new Set<string>();
@@ -294,6 +294,10 @@ export class CommsHub {
         fetchImpl: opts.fetchImpl,
         stt: this.stt ?? (opts.config.voice?.stt ? null : undefined),
       });
+    if (this.stt) this.transcriptions = new TranscriptionQueue({
+      ...opts.config.media, store: this.store, media: this.media, stt: this.stt,
+      broker: this.broker, adapter: channel => this.adapters.get(channel),
+    });
     this.gate =
       opts.gate ??
       new PolicyGate({
@@ -371,6 +375,7 @@ export class CommsHub {
   async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
+    this.transcriptions?.wake();
     this.store.recoverInterruptedContractorDrafts(this.nowFn());
     for (const [channel, adapter] of this.adapters.entries()) {
       if (adapter.manifest.hostAffinity !== "cloud") continue;
@@ -446,7 +451,7 @@ export class CommsHub {
     }
     this.pollTimers.clear();
     this.macFiles.close();
-    await Promise.allSettled(this.pendingTranscriptions);
+    await this.transcriptions?.close();
     await this.decisions.drain();
     await this.webhooks.close();
     this.broker.clearSubscribers();
@@ -477,7 +482,6 @@ export class CommsHub {
         const result = this.ingestInboundEvent(ev.accountId === "default" ? { ...ev, cursor: null } : ev);
         ingested += 1;
         if (result.created) created += 1;
-        await result.transcription;
       }
       completedCursor = adapter.syncCursor ?? completedCursor;
       if (completedCursor) this.store.setCursor(channel, "default", completedCursor);
@@ -729,64 +733,40 @@ export class CommsHub {
       () => this.store.markMessageDeletedById(messageId));
   }
 
-  private async transcribeInbound(message: CommsMessage, accountId: string): Promise<void> {
-    if (!this.stt || message.isFromMe || message.deleted) return;
-    const adapter = this.adapters.get(message.channel);
-    for (const att of message.attachments) {
-      if (!att.mime?.startsWith("audio/") || att.transcript || this.transcribing.has(att.id)) continue;
-      this.transcribing.add(att.id);
-      try {
-        let text: string | null;
-        try {
-          const audio = await this.media.readAttachment(att.id) ?? await adapter?.downloadAttachment?.(att, accountId);
-          if (!audio || !audio.mime.startsWith("audio/") || !audio.bytes.length ||
-              audio.bytes.length > this.config.media.maxAttachmentBytes) continue;
-          const result = await this.stt.transcribe(audio.bytes, { name: audio.name, mimeType: audio.mime });
-          text = result.text;
-        } catch {
-          text = null;
-        }
-        const updated = this.store.setMessageTranscript(message.id, att.id, text);
-        if (updated) this.broker.publish({ kind: "message.updated", threadId: message.threadId, message: updated });
-      } finally {
-        this.transcribing.delete(att.id);
-      }
-    }
-  }
-
   ingestInboundEvent(ev: InboundEvent): {
-    thread: CommsThread | null; ingested: boolean; created?: boolean; transcription?: Promise<void>;
+    thread: CommsThread | null; ingested: boolean; created?: boolean;
   } {
     if (ev.kind === "message.delivered") return this.confirmDelivery(ev);
-    if (this.stt && ev.kind === "message.upserted" && !ev.message.isFromMe) {
+    if (this.transcriptions && ev.kind === "message.upserted" && !ev.message.isFromMe && !ev.message.deleted) {
       const attachments = ev.message.attachments.map(a => {
         if (a.transcript || !a.mime?.startsWith("audio/")) return a;
         const cached = this.store.getAttachment(a.id);
-        return cached?.transcript ? { ...a, transcript: cached.transcript, transcriptStatus: cached.transcriptStatus } : a;
+        return cached?.transcript || cached?.transcriptStatus === "unavailable"
+          ? { ...a, transcript: cached.transcript, transcriptStatus: cached.transcriptStatus }
+          : { ...a, transcriptStatus: "pending" as const };
       });
       ev = { ...ev, message: { ...ev.message, attachments } };
     }
-    const res = this.store.ingestEvent(ev, { live: true });
+    const res = this.transcriptions && ev.kind === "message.upserted" && ev.message.attachments.length
+      ? this.store.inTransaction(() => {
+          const result = this.store.ingestEvent(ev, { live: true });
+          if (result.message) this.transcriptions?.enqueue(result.message);
+          return result;
+        })
+      : this.store.ingestEvent(ev, { live: true });
     const decision =
       res.thread && (res.kind === "created" || res.kind === "updated" || res.kind === "deleted")
         ? this.decisions.evaluateThreadOnEvent(res.thread, { enqueueModel: true })
         : null;
     const threadWithDecision =
       res.thread && decision ? { ...res.thread, decision } : res.thread;
-    const transcription = this.stt && res.message && ev.kind === "message.upserted"
-      ? this.transcribeInbound(res.message, ev.accountId) : undefined;
-    if (transcription) {
-      this.pendingTranscriptions.add(transcription);
-      const finished = () => this.pendingTranscriptions.delete(transcription);
-      void transcription.then(finished, finished);
-    }
     if (res.kind === "created" && threadWithDecision && res.message) {
       this.broker.publish({
         kind: "message.created",
         thread: threadWithDecision,
         message: res.message,
       });
-      return { thread: threadWithDecision, ingested: true, created: true, transcription };
+      return { thread: threadWithDecision, ingested: true, created: true };
     }
     if ((res.kind === "updated" || res.kind === "deleted") && threadWithDecision && res.message) {
       this.broker.publish({
@@ -798,7 +778,7 @@ export class CommsHub {
         kind: "thread.updated",
         thread: threadWithDecision,
       });
-      return { thread: threadWithDecision, ingested: true, transcription };
+      return { thread: threadWithDecision, ingested: true };
     }
     if ((res.kind === "reaction" || res.kind === "labels") && res.message) {
       this.broker.publish({ kind: "message.updated", threadId: res.message.threadId, message: res.message });
@@ -1201,12 +1181,13 @@ export class CommsHub {
     const thread = this.store.getThread(threadId);
     if (!thread) throw new HubError(404, "thread_not_found", "Thread not found");
     if (!req || !THREAD_ACTIONS.includes(req.action) ||
-        [req.label, req.text, req.subject, req.replyToId].some(s => s !== undefined && typeof s !== "string") ||
+        [req.label, req.text, req.subject, req.replyToId, req.status].some(s => s !== undefined && typeof s !== "string") ||
         (req.to !== undefined && !validRecipients(req.to)) ||
         ((req.action === "add_label" || req.action === "remove_label") && !req.label?.trim())) {
       throw new HubError(400, "invalid_action", "Invalid thread action or parameters");
     }
     const capabilities = {
+      resolve: "conversationStatus", set_status: "conversationStatus",
       archive: "archive", trash: "trash", mark_unread: "markRead", add_label: "labels",
       remove_label: "labels", save_native_draft: "nativeDrafts", forward_draft: "forwardToDraft",
     } as const;
@@ -1219,7 +1200,7 @@ export class CommsHub {
     if (reply && reply.threadId !== threadId) throw new HubError(400, "invalid_reply", "Reply belongs to another thread");
     const result = await adapter.performThreadAction({
       accountId: thread.accountId, externalThreadId: thread.externalId, action: req.action,
-      label: req.label, subject: req.subject, text: req.text, to: req.to, replyToId: req.replyToId,
+      status: req.status, label: req.label, subject: req.subject, text: req.text, to: req.to, replyToId: req.replyToId,
       replyToExternalId: reply?.externalId ?? req.replyToId,
     });
     if (result.ok && req.action === "mark_unread") {
@@ -1342,7 +1323,7 @@ export class CommsHub {
     if (events.some(event => event.channel !== req.channel)) {
       throw new HubError(400, "invalid_channel", "Webhook returned events for a different channel");
     }
-    for (const event of events) await this.ingestInboundEvent(event).transcription;
+    for (const event of events) this.ingestInboundEvent(event);
     if (req.channel === "gmail") await this.readSharedEmail();
     if (this.config.channels[req.channel]?.mode === "webhook") await this.recordPushHealth(req.channel, adapter);
     return events.length;
@@ -1374,11 +1355,12 @@ export class CommsHub {
 
   private assertReplyMode(channel: ChannelId, mode?: ReplyMode, excluded?: string[]): void {
     const caps = this.adapters.get(channel)?.manifest.capabilities;
-    if ((mode !== undefined && !["reply", "reply_all", "forward_draft"].includes(mode)) ||
+    if ((mode !== undefined && !["reply", "reply_all", "forward_draft", "private_note"].includes(mode)) ||
         (excluded !== undefined && (!validRecipients(excluded) || (excluded.length && mode !== "reply_all")))) {
       throw new HubError(400, "invalid_reply_mode", "Invalid reply mode or exclusions");
     }
-    if ((mode === "reply_all" && !caps?.replyAll) || (mode === "forward_draft" && !caps?.forwardToDraft)) {
+    if ((mode === "private_note" && !caps?.privateNotes) || (mode === "reply_all" && !caps?.replyAll) ||
+        (mode === "forward_draft" && !caps?.forwardToDraft)) {
       throw new HubError(501, "unsupported_reply_mode", "Reply mode unavailable");
     }
   }
@@ -1821,6 +1803,7 @@ export class CommsHub {
         expectedRecipient !== undefined ||
         replyMode === "reply_all" ||
         replyMode === "forward_draft" ||
+        replyMode === "private_note" ||
         ((targetHost === "upwork-edge" || customEdge) && draft.attachmentIds.length > 0)
       ) {
         throw new HubError(501, "unsupported_capability", "Unsupported edge message type");
@@ -2034,7 +2017,8 @@ export class CommsHub {
         attachments: audio ? [audio, ...files] : files,
         truncated: false,
         more: null,
-        ...(ts && { extra: { dated: true } }),
+        ...((ts || draft.replyMode === "private_note") && { extra: { ...(ts && { dated: true }),
+          ...(draft.replyMode === "private_note" && { private: true }) } }),
       },
     });
   }
