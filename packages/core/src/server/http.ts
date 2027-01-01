@@ -320,8 +320,14 @@ export function createHubServer(hub: CommsHub, opts: HubServerOptions = {}): Hub
       return expected && token && safeTokenEqual(token, expected)
         ? { identity: "recorder", scopes: ["calls:ingest"] } : null;
     }
+    const callsClientToken = hub.config.calls?.clientToken;
+    const providedToken = extractBearerToken(req);
+    if (callsClientToken && providedToken && safeTokenEqual(providedToken, callsClientToken)) {
+      if (path === "/api/calls/settings" && req.method === "PATCH") return null;
+      return { identity: "calls-client", scopes: ["calls:read", "calls:join", "calls:dial", "calls:devices"] };
+    }
     if (!await authorizeStandard(req)) return null;
-    if (req.method === "POST" && !extractBearerToken(req)) requireJson(req);
+    if (req.method === "POST" && !providedToken) requireJson(req);
     return { identity: "operator", scopes: ["calls:read", "calls:join", "calls:dial", "calls:devices"] };
   }, hub.calls.focus);
 

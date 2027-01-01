@@ -143,6 +143,10 @@ export function createCallsIntegration(hub: CommsHub, send: typeof fetch = fetch
   if (recorder && config.recorderApiKey === hub.config.auth.bearerToken) {
     throw new Error("Use separate hub and recorder credentials");
   }
+  if (config.clientToken && (config.clientToken === hub.config.auth.bearerToken ||
+    (config.recorderApiKey && config.clientToken === config.recorderApiKey))) {
+    throw new Error("Use a dedicated calls client credential separate from hub and recorder tokens");
+  }
   if (dbPath !== ":memory:") mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
   const store = new CallsStore(dbPath);
   try {

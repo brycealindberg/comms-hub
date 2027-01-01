@@ -92,7 +92,7 @@ async function setup(t: TestContext, overrides: CallsConfig = {}, failRecorder =
     assert.equal(response.status, 201);
     return "/api/calls/" + (await response.json()).id;
   }
-  return { request, create, hub, starts, stops, transcribed, close, probes, health };
+  return { baseUrl, request, create, hub, starts, stops, transcribed, close, probes, health };
 }
 
 test("owner joins a LiveKit room, signed webhook ends it and shutdown closes SSE and SQLite", async t => {
@@ -630,4 +630,36 @@ test("hourly cleanup honors retention enabled after startup", async t => {
   await close();
   await assert.rejects(readFile(old), { code: "ENOENT" });
   assert.equal(await readFile(recent, "utf8"), "OggS");
+});
+
+test("dedicated calls client credential grants only call routes and blocks messaging, ingest and policy writes", async t => {
+  const clientCred = ["calls", "client", "cred", "scoped"].join("-");
+  const { baseUrl, request } = await setup(t, { clientToken: clientCred });
+
+  assert.equal((await request("/api/calls/setup-status", clientCred)).status, 200);
+  assert.equal((await request("/api/calls/devices", clientCred, {
+    id: "ios-1", kind: "apns-voip", token: "deadbeef",
+  })).status, 201);
+  const dialRes = await request("/api/calls/dial", clientCred, { sourceId: "webrtc", contact: "room-mobile" });
+  assert.equal(dialRes.status, 201);
+  const { id } = await dialRes.json();
+  const joinRes = await request(`/api/calls/${id}/join`, clientCred, { clientId: "ios-1" });
+  assert.equal(joinRes.status, 200);
+  assert.equal((await joinRes.json()).identity, "calls-client:ios-1");
+  assert.equal((await request(`/api/calls/${id}/hangup`, clientCred, {})).status, 200);
+
+  assert.equal((await request("/api/threads", clientCred)).status, 401);
+  assert.equal((await request("/api/messages/prepare", clientCred, {})).status, 401);
+  assert.equal((await request(`/api/calls/${id}/recording-status`, clientCred, { status: "recording" })).status, 401);
+  const patchRes = await fetch(baseUrl + "/api/calls/settings", {
+    method: "PATCH",
+    headers: { authorization: "Bearer " + clientCred, "content-type": "application/json" },
+    body: JSON.stringify({ autoRecord: false }),
+  });
+  assert.equal(patchRes.status, 401);
+
+  await assert.rejects(() => setup(t, { clientToken: owner }),
+    /dedicated calls client credential/);
+  await assert.rejects(() => setup(t, { clientToken: key }),
+    /dedicated calls client credential/);
 });
