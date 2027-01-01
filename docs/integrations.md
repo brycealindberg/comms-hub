@@ -88,6 +88,10 @@ The dashboard's **MCP & API** tab gives copyable snippets for Claude Desktop, Cl
 
 **Streamable HTTP:** point the client at `http://127.0.0.1:4740/api/mcp` with `Authorization: Bearer <YOUR_COMMS_HUB_TOKEN>`.
 
+Use `comms_batch_triage` with a stable `cardId` and 1–50 `items`. Each item takes `threadId`, `receiptId` (the receipt's message ID) and one of `snooze`, `mute_sender` or `mark_handled` as its `action`. Give snoozes a future `snoozeUntil` in epoch milliseconds and use a distinct, stable `idempotencyKey` per item for retries. Muting applies to the latest inbound sender. The Hub signs the targets and checks every descriptor. Inspect each result by index because a failed item does not roll back other items.
+
+REST clients use `POST /api/actions/sign` followed by `POST /api/actions` or `POST /api/actions/batch`. All three require authentication. These routes cannot send messages.
+
 Sends from MCP go through the same fail-closed `prepare` → `send` gate as every other client.
 
 ## Send files
@@ -144,7 +148,7 @@ Update the Mac and Upwork workers together with the hub before you turn this on.
 3. Point the tunnel for that hostname at port 4742, and keep the public `Host` header. Saving a draft is refused when the header is rewritten.
 4. Build the page with `npm run web:build`, then restart the hub. The hub reads the built files once, at start.
 
-With Docker, set `host` to `0.0.0.0` and also publish the port: `"127.0.0.1:4742:4742"`. The compose file publishes only 4740.
+With Docker, set `host` to `0.0.0.0` and also publish the port: `"127.0.0.1:4742:4742"`. The default Compose file publishes 4740 and 4741 on loopback.
 
 ### Choose who sees what
 

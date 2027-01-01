@@ -1,4 +1,5 @@
 export * from "./msgschema.ts";
+export * from "./msgschemaV1.ts";
 export * from "./adapter.ts";
 export * from "./policy.ts";
 export * from "./contractor.ts";
