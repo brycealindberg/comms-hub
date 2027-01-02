@@ -1,4 +1,4 @@
-From 8efc594d1d46a103027fe8c206ccb9db4dbd320c Mon Sep 17 00:00:00 2001
+From 737243f6b6eeca84f247625892906ecd8fae30ce Mon Sep 17 00:00:00 2001
 From: Bryce Lindberg <210634701+brycealindberg@users.noreply.github.com>
 Date: Sat, 2 Jan 2027 07:45:18 +0000
 Subject: [PATCH] pkg/connector: let users join calls and signal when WhatsApp
@@ -16,7 +16,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  pkg/connector/chatinfo.go                   |   8 +-
  pkg/connector/client.go                     |   3 +
  pkg/connector/matrixrtc.go                  |   9 ++
- pkg/connector/matrixrtc_outgoing.go         |  55 +++++--
+ pkg/connector/matrixrtc_outgoing.go         |  56 +++++--
  pkg/connector/matrixrtc_permissions.go      | 162 ++++++++++++++++++++
  pkg/connector/matrixrtc_permissions_test.go | 106 +++++++++++++
  pkg/connector/matrixrtc_test.go             |  35 +++++
@@ -24,7 +24,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  pkg/connector/voip/manager_test.go          |  15 ++
  pkg/connector/wadb/call.go                  |   2 +
  pkg/connector/wadb/call_ended_test.go       |  65 ++++++++
- 11 files changed, 484 insertions(+), 22 deletions(-)
+ 11 files changed, 485 insertions(+), 22 deletions(-)
  create mode 100644 pkg/connector/matrixrtc_permissions.go
  create mode 100644 pkg/connector/matrixrtc_permissions_test.go
  create mode 100644 pkg/connector/wadb/call_ended_test.go
@@ -129,7 +129,7 @@ index 7a232e6..1befce3 100644
  	if evt == nil || evt.Unsigned.PrevContent == nil {
  		return false
 diff --git a/pkg/connector/matrixrtc_outgoing.go b/pkg/connector/matrixrtc_outgoing.go
-index 77cea96..c371ef1 100644
+index 77cea96..352eeb5 100644
 --- a/pkg/connector/matrixrtc_outgoing.go
 +++ b/pkg/connector/matrixrtc_outgoing.go
 @@ -64,6 +64,9 @@ func (wa *WhatsAppClient) handleVOIPCallEnded(callID, reason string) {
@@ -175,17 +175,18 @@ index 77cea96..c371ef1 100644
  	now := time.Now()
  	deviceID := voip.MatrixRTCDeviceID(string(wa.UserLogin.ID), call.ID())
  	session := voip.MatrixRTCSession{
-@@ -528,6 +540,9 @@ func (wa *WhatsAppClient) startOutboundMatrixRTCCall(ctx context.Context, portal
- 		_ = call.Hangup()
+@@ -503,6 +515,10 @@ func (wa *WhatsAppClient) startOutboundMatrixRTCCall(ctx context.Context, portal
+ 	if err != nil {
  		return err
  	}
++	// Without a record, the cleanup of this call stays silent. Its ghost never joined, so there is nothing to leave.
 +	if call.State() == meowcaller.CallPhaseEnded {
-+		return wa.failMatrixRTCActivation(ctx, record, "ended_while_dialing", voip.ErrCallNotFound)
++		return fmt.Errorf("ended while dialing: %w", voip.ErrCallNotFound)
 +	}
- 	session := &voip.MatrixRTCSession{
- 		UserID:    intent.GetMXID(),
- 		DeviceID:  deviceID,
-@@ -653,8 +668,9 @@ func (wa *WhatsAppClient) clearMatrixRTCMembership(ctx context.Context, call *wa
+ 	now := time.Now()
+ 	deviceID := voip.MatrixRTCDeviceID(string(wa.UserLogin.ID), call.ID())
+ 	record := &wadb.MatrixRTCCall{
+@@ -653,8 +669,9 @@ func (wa *WhatsAppClient) clearMatrixRTCMembership(ctx context.Context, call *wa
  				Msg("Failed to clear MatrixRTC membership state event after sticky message cleanup")
  		}
  	}
@@ -197,7 +198,7 @@ index 77cea96..c371ef1 100644
  			if modernMessageSent {
  				wa.UserLogin.Log.Warn().
  					Err(err).
-@@ -668,6 +684,16 @@ func (wa *WhatsAppClient) clearMatrixRTCMembership(ctx context.Context, call *wa
+@@ -668,6 +685,16 @@ func (wa *WhatsAppClient) clearMatrixRTCMembership(ctx context.Context, call *wa
  	return nil
  }
  
@@ -214,7 +215,7 @@ index 77cea96..c371ef1 100644
  func (wa *WhatsAppConnector) cleanupFailedOutboundMatrixRTCStart(ctx context.Context, trigger voip.MatrixRTCEvent) error {
  	if trigger.RoomID == "" || wa.Bridge == nil || wa.Bridge.Bot == nil {
  		return nil
-@@ -878,14 +904,20 @@ func matrixRTCOutboundMediaKind(trigger voip.MatrixRTCEvent) (mediaKind string,
+@@ -878,14 +905,20 @@ func matrixRTCOutboundMediaKind(trigger voip.MatrixRTCEvent) (mediaKind string,
  	}
  }
  
@@ -239,7 +240,7 @@ index 77cea96..c371ef1 100644
  	return voip.MatrixRTCMemberID(trigger.Sender, deviceID)
  }
  
-@@ -893,10 +925,7 @@ func matrixRTCTriggerStateKey(trigger voip.MatrixRTCEvent) string {
+@@ -893,10 +926,7 @@ func matrixRTCTriggerStateKey(trigger voip.MatrixRTCEvent) string {
  	if trigger.StateKey != "" {
  		return trigger.StateKey
  	}

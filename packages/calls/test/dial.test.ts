@@ -184,6 +184,33 @@ test("late cleanup of the last call doesn't end a new incoming call", async t =>
   assert.equal(store.requireCall(incoming.id).state, "missed");
 });
 
+test("late cleanup of a declined or missed incoming call doesn't end a quick call back", async t => {
+  const { service, store, receive } = setup(t);
+  for (const [end, device] of [["declined", "WA1"], ["missed", "WA2"]] as const) {
+    await receive("org.matrix.msc4075.rtc.notification", ghost, { notification_type: "ring" });
+    const { id } = store.openCalls("matrix-rtc", room)[0]!;
+    if (end === "declined") {
+      await receive(member, ghost, { application: "m.call", call_id: "", device_id: device });
+      await service.decline(id);
+    } else await receive(...left(device));
+    assert.equal(store.requireCall(id).state, end);
+    const back = await service.dial("matrix-rtc", room);
+    await receive(...left(device));
+    assert.equal(store.requireCall(back.id).state, "ringing");
+    await service.hangup(back.id);
+  }
+});
+
+test("the last call's bridge can't take over a quick redial when it asks for audio late", async t => {
+  const { service, store, receive } = setup(t);
+  await service.dial("matrix-rtc", room);
+  await receive(...left("WA1"));
+  const { id } = await service.dial("matrix-rtc", room);
+  assert.equal(await service.admitMatrixParticipant(room, ghost, "WA1"), undefined);
+  assert.equal(store.requireCall(id).contact, room);
+  assert.equal((await service.admitMatrixParticipant(room, ghost, "WA2"))?.id, id);
+});
+
 test("a declined call doesn't ring us when its bridge joins late", async t => {
   const { service, store, receive } = setup(t);
   await service.dial("matrix-rtc", room);

@@ -175,8 +175,17 @@ export class CallsService {
 
   async handleMatrixEvent(input: unknown) {
     const event = this.source("matrix-rtc")?.normalize(input);
-    if (!event || event.type === "answer") return;
+    if (!event) return;
+    if (event.type === "answer") return this.noteJoin(event);
     return this.handleEvent(event);
+  }
+
+  /** Remembers whose device joined an incoming call, so its late hang-up can't end the next call in the room. */
+  private noteJoin({ sourceId, externalId, contact, device }: CallEvent): undefined {
+    const call = this.store.findOpen(sourceId, externalId);
+    if (device && call?.direction === "incoming" && call.contact === contact) {
+      this.peerDevices.set(externalId, { callId: call.id, device });
+    }
   }
 
   listContacts(query: string, limit: number): CallContact[] {
@@ -195,6 +204,7 @@ export class CallsService {
       const call = this.store.requireCall(admitted.id);
       if (call.endedAt !== null) return;
       const joined = this.awaitsPeer(call);
+      if (joined && this.justEnded(externalId, device)) return;
       if (device && (joined || call.contact === user)) this.peerDevices.set(externalId, { callId: call.id, device });
       return joined ? this.publish(this.store.setContact(call.id, user)) : this.withConfirmation(call);
     });
@@ -203,9 +213,14 @@ export class CallsService {
   private dialJustEnded(sourceId: string, externalId: string, device?: string) {
     const since = Date.now() - LATE_JOIN_MS;
     if (this.store.unjoinedDialEndedSince(sourceId, externalId, since)) return true;
+    return this.justEnded(externalId, device)?.direction === "outgoing";
+  }
+
+  /** The call that this device was in, if it ended a moment ago. */
+  private justEnded(externalId: string, device?: string) {
     const known = this.peerDevices.get(externalId);
     const last = known && known.device === device ? this.store.getCall(known.callId) : undefined;
-    return last?.direction === "outgoing" && last.endedAt !== null && last.endedAt >= since;
+    return last && last.endedAt !== null && last.endedAt >= Date.now() - LATE_JOIN_MS ? last : undefined;
   }
 
   private awaitsPeer(call: Call) {
@@ -272,9 +287,9 @@ export class CallsService {
         return;
       }
       // The other side can answer or hang up before the bridge has asked us for the call's audio.
-      if (sourceId === "matrix-rtc" && type !== "fail" && this.awaitsPeer(call)) {
-        call = this.store.setContact(call.id, contact);
-        this.peerDevices.set(externalId, { callId: call.id, device: event.device! });
+      if (sourceId === "matrix-rtc" && type !== "fail") {
+        if (this.awaitsPeer(call)) call = this.store.setContact(call.id, contact);
+        if (event.device) this.peerDevices.set(externalId, { callId: call.id, device: event.device });
       }
       if (type === "answer") {
         const updated = this.store.transaction(() => {
