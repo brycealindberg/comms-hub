@@ -8,6 +8,7 @@ import {
   type CallNotifier, type CallRecorder, type CallSetupCheck, type CompletedCall,
 } from "@comms-hub/calls";
 import type { CommsHub } from "../supervisor/hub.ts";
+import { whatsAppDirectory } from "./directory.ts";
 import { hasRecordingNotice, type CallsConfig } from "../config.ts";
 
 function required(value: string | undefined, field: string) {
@@ -110,7 +111,7 @@ function completionHandler(hub: CommsHub, mediaDir: string) {
       body: {
         id: call.id, source: "livekit", participants: [call.contact], ts: call.createdAt,
         direction: call.direction, durationSeconds: ((call.endedAt ?? call.createdAt) - call.createdAt) / 1000,
-        text: call.transcript?.text || "Recorded call with " + call.contact, status: call.recordingStatus ?? call.state,
+        text: call.transcript?.text || "Recorded call with " + (call.contactName ?? call.contact), status: call.recordingStatus ?? call.state,
       },
     });
     if (!event) throw new Error("Missing call message");
@@ -164,7 +165,7 @@ export function createCallsIntegration(hub: CommsHub, send: typeof fetch = fetch
     const matrixFocusUrl = config.matrixFocusUrl
       ?? (config.recorderCallbackBaseUrl ? config.recorderCallbackBaseUrl.replace(/\/+$/, "") + "/livekit/jwt" : undefined);
     const service = new CallsService({
-      store, media, mediaDir, livekitUrl, recorder, notifiers,
+      store, media, mediaDir, livekitUrl, recorder, notifiers, directory: whatsAppDirectory(hub.store),
       requireNoticeConfirmation: config.requireNoticeConfirmation ?? hasRecordingNotice(policy),
       retentionDays: config.retentionDays ?? 0,
       diagnostics: () => diagnostics(config, send),

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { CallError, type Call, type CallEvent, type CallMediaEngine, type CallNotifier,
+import { CallError, type Call, type CallContact, type CallDirectory, type CallEvent, type CallMediaEngine, type CallNotifier,
   type CallRecorder, type CallSourceAdapter, type CallTranscriber, type CompletedCall,
   type CallSelfTestResult, type CallSettings, type CallSetupCheck, type CallSetupStatus,
   type ConsentMode, type ConsentPolicy, type Recording } from "./contracts.ts";
@@ -7,8 +7,11 @@ import { persistAudio, removeAudio, storedAudio } from "./audio.ts";
 import { parseRecorderUpload } from "./recorder-upload.ts";
 import type { CallsStore } from "./store.ts";
 
+const LATE_JOIN_MS = 60000;
+
 export interface CallsOptions {
   store: CallsStore;
+  directory?: CallDirectory;
   media: CallMediaEngine;
   transcriber?: CallTranscriber;
   livekitUrl?: string;
@@ -82,6 +85,7 @@ export class CallsService {
   private readonly options: CallsOptions;
   private readonly listeners = new Set<(call: Call) => void>();
   private readonly pending = new Map<string, Promise<unknown>>();
+  private readonly recordOnPickup = new Set<string>();
 
   constructor(options: CallsOptions) {
     this.mediaDir = options.mediaDir;
@@ -173,6 +177,22 @@ export class CallsService {
     return this.handleEvent(event);
   }
 
+  listContacts(query: string, limit: number): CallContact[] {
+    return this.options.directory?.list(query, limit) ?? [];
+  }
+
+  /** Finds the call that a Matrix user wants audio for, or starts an incoming one. */
+  async admitMatrixParticipant(externalId: string, user: string) {
+    const sourceId = "matrix-rtc";
+    // The bridge can still be joining a call that we already hung up. That isn't a new incoming call.
+    if (!this.store.openCalls(sourceId, externalId).length &&
+        this.store.dialedCallEndedSince(sourceId, externalId, Date.now() - LATE_JOIN_MS)) return;
+    const call = await this.handleEvent({ type: "ring", sourceId, externalId, eventId: randomUUID(), contact: user });
+    if (call?.direction !== "outgoing" || call.contact !== externalId ||
+        await this.source(sourceId)?.isSelf?.(user)) return call;
+    return this.publish(this.store.setContact(call.id, user));
+  }
+
   async handleEvent(event: CallEvent): Promise<Call | undefined> {
     const { sourceId, eventId, externalId, contact, type } = event;
     const source = "source:" + sourceId;
@@ -202,7 +222,9 @@ export class CallsService {
       await this.notify(incoming, "notifyIncomingCall");
       return incoming;
     }
-    if (!existing || (sourceId === "matrix-rtc" && existing.contact !== contact)) {
+    // Until the other side joins a dialed call, its contact is the room. Old events of an earlier call can't match it.
+    const stale = existing?.direction === "outgoing" && event.at !== undefined && event.at < existing.createdAt;
+    if (!existing || stale || (sourceId === "matrix-rtc" && type !== "fail" && existing.contact !== contact)) {
       if (!event.matrixCallId) this.store.recordIgnoredEvent(source, eventId);
       return;
     }
@@ -226,6 +248,15 @@ export class CallsService {
         });
         return this.publish(updated);
       }
+      if (type === "pickup") {
+        const answered = call.direction === "outgoing" && call.state === "ringing";
+        const updated = this.store.transaction(() => {
+          this.store.recordEvent(source, eventId, call.id);
+          return answered ? this.store.transition(call.id, "active") : call;
+        });
+        if (!answered) return this.withConfirmation(updated);
+        return (await this.autoRecord(this.publish(updated), this.recordOnPickup.delete(call.id))).call;
+      }
       return this.finish(call, type, false, { source, eventId });
     });
   }
@@ -234,6 +265,25 @@ export class CallsService {
     const source = this.source(sourceId);
     if (!source?.dial) throw new CallError(400, "Source cannot dial");
     const id = randomUUID();
+    const target = source.dialTarget?.(contact);
+    if (target !== undefined) {
+      if (this.options.directory?.find(sourceId, target)?.isGroup) throw new CallError(400, "Choose one person to call");
+      if (this.store.hasOpenCall(sourceId)) throw new CallError(409, "Another call is in progress");
+      const call = this.store.createCall({ sourceId, externalId: target, contact: target, direction: "outgoing" }, id);
+      return this.serialize(id, async () => {
+        let opened = false;
+        try {
+          await this.options.media.createRoom(id);
+          opened = true;
+          await source.dial!(contact, id);
+        } catch (error) {
+          this.options.onError?.(error);
+          await this.finish(call, "fail", false, undefined, !opened);
+          throw error instanceof CallError ? error : new CallError(502, "Could not start the call");
+        }
+        return this.publish(this.store.requireCall(id));
+      });
+    }
     await this.options.media.createRoom(id);
     try {
       const externalId = await source.dial(contact, id);
@@ -257,8 +307,10 @@ export class CallsService {
   }
 
   withConfirmation<T extends Call>(call: T, settings = this.getSettings()) {
+    const contactName = this.options.directory?.find(call.sourceId, call.externalId)?.name;
     return {
       ...call,
+      ...(contactName && { contactName }),
       autoRecord: Boolean(this.options.recorder && settings.autoRecord),
       requireConsentConfirmation: this.requiresConfirmation(call, settings),
     };
@@ -272,6 +324,19 @@ export class CallsService {
       throw new CallError(502, "Recorder unavailable");
     }
     return this.publish(this.store.startCapture(call.id, this.options.recorder?.reportsStatus === true));
+  }
+
+  private async autoRecord(call: Call, requested: boolean) {
+    const settings = this.getSettings();
+    const automatic = Boolean(this.options.recorder && settings.autoRecord);
+    if (call.state !== "active" || call.recordingStatus || !(requested || automatic) ||
+        this.requiresConfirmation(call, settings)) return { call, recordingFailed: false };
+    try {
+      return { call: await this.startRecording(call, this.notice(call, settings)), recordingFailed: false };
+    } catch (error) {
+      if (!(error instanceof CallError) || error.status !== 502) throw error;
+      return { call, recordingFailed: true };
+    }
   }
 
   recordingStatus(id: string, status: "recording" | "failed") {
@@ -289,7 +354,7 @@ export class CallsService {
       await this.serialize(id, async () => {
         const call = this.store.requireCall(id);
         if (call.state !== "ringing") return;
-        try { await this.finish(call, "hangup", false); }
+        try { await this.finish(call, "hangup", call.direction === "outgoing"); }
         catch (error) { this.options.onError?.(error); }
       });
     }
@@ -340,20 +405,15 @@ export class CallsService {
         if (call.state === "ringing") await this.source(call.sourceId)?.answer?.(call.externalId, id);
       }
       const token = await media.mintParticipantToken({ identity, room: id });
-      if (call.state === "ringing") call = this.publish(this.store.transition(id, "active"));
+      const waiting = call.direction === "outgoing" && this.source(call.sourceId)?.reportsPickup;
+      if (call.state === "ringing" && !waiting) call = this.publish(this.store.transition(id, "active"));
+      if (call.state === "ringing" && record) this.recordOnPickup.add(id);
       const settings = this.getSettings();
       const mode = this.notice(call, settings);
       const effectiveRequireConfirmation = this.requiresConfirmation(call, settings);
-      const automatic = Boolean(recorder && settings.autoRecord);
-      let recordingFailed = false;
-      if (call.state === "active" && !call.recordingStatus && (record || automatic) && !effectiveRequireConfirmation) {
-        try {
-          call = await this.startRecording(call, mode);
-        } catch (error) {
-          if (!(error instanceof CallError) || error.status !== 502) throw error;
-          recordingFailed = true;
-        }
-      }
+      const started = await this.autoRecord(call, record);
+      call = started.call;
+      const { recordingFailed } = started;
       return { call: { ...call, requireConsentConfirmation: effectiveRequireConfirmation },
         room: id, roomName: id, identity, livekitUrl, token, consent: mode,
         canRecord: Boolean(recorder), recordingFailed, requireConsentConfirmation: effectiveRequireConfirmation };
@@ -376,13 +436,18 @@ export class CallsService {
     event?: { source: string; eventId: string }, roomClosed = false) {
     if (call.endedAt !== null) return this.withConfirmation(call);
     const { id, state } = call;
+    const adapter = this.source(call.sourceId);
+    this.recordOnPickup.delete(id);
     if (local) {
-      const adapter = this.source(call.sourceId);
       if (reason === "decline" && adapter?.decline) {
         await adapter.decline(call.externalId, call.matrixCallId);
       } else {
         await adapter?.hangup?.(call.externalId);
       }
+    } else if (call.direction === "outgoing" || state !== "ringing") {
+      // Leave our side too. Otherwise the other phone can keep ringing and the next call can't start.
+      try { await adapter?.hangup?.(call.externalId); }
+      catch (error) { this.options.onError?.(error); }
     }
     if (state === "recording") {
       try { await this.options.recorder?.stopRecording(call); }

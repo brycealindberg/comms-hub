@@ -42,6 +42,7 @@ export interface Call {
   externalId: string;
   direction: "incoming" | "outgoing";
   contact: string;
+  contactName?: string;
   matrixCallId?: string | null;
   state: CallState;
   autoRecord?: boolean;
@@ -60,12 +61,30 @@ export interface CallEvent {
   sourceId: string;
   externalId: string;
   contact: string;
-  type: "ring" | "answer" | "hangup" | "decline" | "fail";
+  /** `pickup` means the other person answered. `answer` only means someone joined the room. */
+  type: "ring" | "answer" | "pickup" | "hangup" | "decline" | "fail";
+  /** When the source says it happened. */
+  at?: number;
+}
+export interface CallContact {
+  id: string;
+  name: string;
+  sourceId: string;
+  lastMessageAt: number;
+}
+export interface CallDirectory {
+  list(query: string, limit: number): CallContact[];
+  find(sourceId: string, externalId: string): { name: string; isGroup: boolean } | undefined;
 }
 export interface CallSourceAdapter {
   readonly id: string;
   readonly kind: "matrix-rtc" | "livekit-sip" | "webrtc-room" | "webhook" | "plugin";
+  /** A dialed call stays ringing until this source reports a `pickup`. */
+  readonly reportsPickup?: boolean;
   normalize(input: unknown): CallEvent | null;
+  /** The external ID a dialed call will have, so that the call exists before the source starts it. */
+  dialTarget?(contact: string): string;
+  isSelf?(contact: string): Promise<boolean>;
   dial?(contact: string, room: string): Promise<string>;
   answer?(externalId: string, room: string): Promise<void>;
   decline?(externalId: string, matrixCallId?: string | null): Promise<void>;

@@ -133,6 +133,16 @@ export function createCallsRouter(service: CallsService, auth: CallsAuth, focus?
         }
         throw new CallError(405, "Method not allowed");
       }
+      if (method === "GET" && id === "contacts" && action === undefined) {
+        requireScope("calls:dial");
+        const params = new URL(request.url ?? "", "http://localhost").searchParams;
+        const query = params.get("q") ?? "";
+        const limit = Number(params.get("limit") ?? 50);
+        if (query.length > 200 || !Number.isInteger(limit) || limit < 1 || limit > 50) {
+          throw new CallError(400, "Invalid contact search");
+        }
+        return send(service.listContacts(query, limit));
+      }
       if (method === "GET" && id && ((action === "audio" && !extra.length) ||
           (action === "tracks" && extra.length === 2 && extra[1] === "audio"))) {
         requireScope("calls:read");

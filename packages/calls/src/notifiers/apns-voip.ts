@@ -85,7 +85,7 @@ export class ApnsVoipNotifier implements CallNotifier {
           "apns-push-type": "voip", "apns-topic": bundleId + ".voip",
           "apns-priority": "10", "apns-expiration": "0",
         },
-        body: JSON.stringify({ aps: {}, event, callId: call.id, contact: call.contact }),
+        body: JSON.stringify({ aps: {}, event, callId: call.id, contact: call.contactName ?? call.contact }),
       });
       if (response.status === 410 && response.reason === "Unregistered") {
         devices.deactivateDevice(id, token);
