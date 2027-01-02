@@ -170,6 +170,44 @@ test("late cleanup of the last call doesn't end a quick redial", async t => {
   assert.equal(store.requireCall(second.id).state, "missed");
 });
 
+test("late cleanup of the last call doesn't end a new incoming call", async t => {
+  const { service, store, receive } = setup(t);
+  const first = await service.dial("matrix-rtc", room);
+  await service.admitMatrixParticipant(room, ghost, "WA1");
+  await service.hangup(first.id);
+  await receive("org.matrix.msc4075.rtc.notification", ghost, { notification_type: "ring" });
+  const incoming = store.openCalls("matrix-rtc", room)[0];
+  assert.equal(incoming?.direction, "incoming");
+  await receive(member, ghost, { sticky_key: ghost + ":WA1", msc4354_sticky_key: ghost + ":WA1" }, { state_key: "" });
+  assert.equal(store.requireCall(incoming.id).state, "ringing");
+  await receive(member, ghost, { sticky_key: ghost + ":WA2", msc4354_sticky_key: ghost + ":WA2" }, { state_key: "" });
+  assert.equal(store.requireCall(incoming.id).state, "missed");
+});
+
+test("a declined call doesn't ring us when its bridge joins late", async t => {
+  const { service, store, receive } = setup(t);
+  await service.dial("matrix-rtc", room);
+  await receive(...left("WA1"));
+  assert.equal(await service.admitMatrixParticipant(room, ghost, "WA1"), undefined);
+  assert.equal(store.listCalls().length, 1);
+  assert.equal((await service.admitMatrixParticipant(room, ghost, "WA2"))?.direction, "incoming");
+});
+
+test("an old call's hang-up that waits behind the bridge joining is ignored", async t => {
+  let mint = (_token: string) => {};
+  const { service, store, receive } = setup(t, { media: Object.assign(livekit(), {
+    mintParticipantToken: () => new Promise<string>(resolve => { mint = resolve; }) }) });
+  const { id } = await service.dial("matrix-rtc", room);
+  const joining = service.join(id, "phone");
+  const admitting = service.admitMatrixParticipant(room, ghost, "WA2");
+  await new Promise(resolve => setImmediate(resolve));
+  const leaving = receive(...left("WA1"));
+  mint("token");
+  await Promise.all([joining, admitting, leaving]);
+  await receive("io.commshub.call.answered", ghost, { device_id: "WA2" });
+  assert.equal(store.requireCall(id).state, "recording");
+});
+
 test("a bridge that joins while we hang up is refused", async t => {
   const { service } = setup(t);
   const { id } = await service.dial("matrix-rtc", room);

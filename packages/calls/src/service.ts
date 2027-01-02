@@ -187,8 +187,7 @@ export class CallsService {
   async admitMatrixParticipant(externalId: string, user: string, device?: string) {
     const sourceId = "matrix-rtc";
     // The bridge can still be joining a call that we already hung up. That isn't a new incoming call.
-    if (!this.store.openCalls(sourceId, externalId).length &&
-        this.store.unjoinedDialEndedSince(sourceId, externalId, Date.now() - LATE_JOIN_MS)) return;
+    if (!this.store.openCalls(sourceId, externalId).length && this.dialJustEnded(sourceId, externalId, device)) return;
     const admitted = await this.handleEvent({ type: "ring", sourceId, externalId, eventId: randomUUID(), contact: user });
     if (!admitted || (this.awaitsPeer(admitted) && await this.source(sourceId)?.isSelf?.(user))) return admitted;
     // A hang-up can be under way. Joining now would leave the other phone in a call that we left.
@@ -201,6 +200,14 @@ export class CallsService {
     });
   }
 
+  private dialJustEnded(sourceId: string, externalId: string, device?: string) {
+    const since = Date.now() - LATE_JOIN_MS;
+    if (this.store.unjoinedDialEndedSince(sourceId, externalId, since)) return true;
+    const known = this.peerDevices.get(externalId);
+    const last = known && known.device === device ? this.store.getCall(known.callId) : undefined;
+    return last?.direction === "outgoing" && last.endedAt !== null && last.endedAt >= since;
+  }
+
   private awaitsPeer(call: Call) {
     return call.direction === "outgoing" && call.contact === call.externalId;
   }
@@ -208,10 +215,9 @@ export class CallsService {
   /** Whether an event comes from the other side of this call, not from us or from an earlier call in the room. */
   private async isFromPeer(call: Call, { device, contact }: CallEvent) {
     const known = this.peerDevices.get(call.externalId);
-    if (!this.awaitsPeer(call)) {
-      return call.contact === contact && !(device && known?.callId === call.id && known.device !== device);
-    }
-    return Boolean(device) && known?.device !== device && !await this.source(call.sourceId)?.isSelf?.(contact);
+    if (device && known && (known.callId === call.id) !== (known.device === device)) return false;
+    if (!this.awaitsPeer(call)) return call.contact === contact;
+    return Boolean(device) && !await this.source(call.sourceId)?.isSelf?.(contact);
   }
 
   async handleEvent(event: CallEvent): Promise<Call | undefined> {
@@ -244,7 +250,7 @@ export class CallsService {
       return incoming;
     }
     const stale = existing?.direction === "outgoing" && event.at !== undefined && event.at < existing.createdAt;
-    if (!existing || stale || (sourceId === "matrix-rtc" && type !== "fail" && !await this.isFromPeer(existing, event))) {
+    if (!existing || stale) {
       if (!event.matrixCallId) this.store.recordIgnoredEvent(source, eventId);
       return;
     }
@@ -259,6 +265,10 @@ export class CallsService {
       }
       if (sourceId === "matrix-rtc" && !event.matrixCallId && this.store.findOpen(sourceId, externalId)?.id !== call.id) {
         this.store.recordIgnoredEvent(source, eventId);
+        return;
+      }
+      if (sourceId === "matrix-rtc" && type !== "fail" && !await this.isFromPeer(call, event)) {
+        if (!event.matrixCallId) this.store.recordIgnoredEvent(source, eventId);
         return;
       }
       // The other side can answer or hang up before the bridge has asked us for the call's audio.
