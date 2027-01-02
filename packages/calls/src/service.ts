@@ -335,7 +335,10 @@ export class CallsService {
         if (this.requiresConfirmation(call, settings)) throw new CallError(409, "Recorder unavailable");
         if (this.notice(call, settings) !== "off") throw new CallError(409, "Recording notice unavailable");
       }
-      if (call.direction === "incoming") await media.createRoom(id);
+      if (call.direction === "incoming") {
+        await media.createRoom(id);
+        if (call.state === "ringing") await this.source(call.sourceId)?.answer?.(call.externalId, id);
+      }
       const token = await media.mintParticipantToken({ identity, room: id });
       if (call.state === "ringing") call = this.publish(this.store.transition(id, "active"));
       const settings = this.getSettings();
@@ -373,7 +376,14 @@ export class CallsService {
     event?: { source: string; eventId: string }, roomClosed = false) {
     if (call.endedAt !== null) return this.withConfirmation(call);
     const { id, state } = call;
-    if (local) await this.source(call.sourceId)?.hangup?.(call.externalId);
+    if (local) {
+      const adapter = this.source(call.sourceId);
+      if (reason === "decline" && adapter?.decline) {
+        await adapter.decline(call.externalId, call.matrixCallId);
+      } else {
+        await adapter?.hangup?.(call.externalId);
+      }
+    }
     if (state === "recording") {
       try { await this.options.recorder?.stopRecording(call); }
       catch (error) { this.options.onError?.(error); }

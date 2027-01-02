@@ -237,6 +237,7 @@ export interface CallsConfig {
   readonly recorderCallbackBaseUrl?: string;
   readonly whisperUrl?: string;
   readonly matrixHomeserverUrl?: string;
+  readonly matrixFocusUrl?: string;
   readonly matrixAllowedHomeservers?: readonly string[];
   readonly matrixAccessToken?: string;
   readonly matrixAccessTokenEnv?: string;

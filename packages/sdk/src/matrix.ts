@@ -42,8 +42,9 @@ export interface MatrixOptions {
   startChats?: boolean;
 }
 
-const rtcEvents = new Set(["org.matrix.msc4075.rtc.notification", "m.call.hangup",
-  "org.matrix.msc3401.call.member", "m.call.member"]);
+const rtcEvents = new Set(["org.matrix.msc4075.rtc.notification", "org.matrix.msc4075.call.notify",
+  "org.matrix.msc4310.rtc.decline", "m.call.hangup",
+  "org.matrix.msc3401.call.member", "org.matrix.msc4143.rtc.member", "m.call.member"]);
 const REQUEST_TIMEOUT_MS = 30_000;
 const MEDIA_TIMEOUT_MS = 120_000;
 const MAX_MEDIA_BYTES = 100 * 1024 * 1024;
