@@ -67,6 +67,8 @@ export interface CallSourceAdapter {
   readonly kind: "matrix-rtc" | "livekit-sip" | "webrtc-room" | "webhook" | "plugin";
   normalize(input: unknown): CallEvent | null;
   dial?(contact: string, room: string): Promise<string>;
+  answer?(externalId: string, room: string): Promise<void>;
+  decline?(externalId: string, matrixCallId?: string | null): Promise<void>;
   hangup?(externalId: string): Promise<void>;
 }
 

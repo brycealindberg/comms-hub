@@ -297,3 +297,39 @@ test("focus and sync use one call for a custom MatrixRTC slot", async t => {
   await service.handleMatrixEvent(matrixEvent("right-slot", "m.call.hangup", "current", slot));
   assert.equal(service.store.requireCall(id).state, "missed");
 });
+
+test("join answers incoming MatrixRTC call via source.answer, hangup clears membership, and decline signals decline", async t => {
+  const requests: string[] = [];
+  const matrixCalls: string[] = [];
+  const source = new MatrixRtcCallSource("matrix-rtc", {
+    homeserverUrl: "http://127.0.0.1:6167",
+    accessToken: "mx-service-tok",
+    focusUrl: "https://core.example/livekit/jwt",
+    fetch: async (target, init) => {
+      const url = new URL(typeof target === "string" ? target : target instanceof URL ? target.toString() : target.url);
+      if (url.pathname === "/_matrix/client/v3/account/whoami") {
+        return Response.json({ user_id: "@owner:example.test" });
+      }
+      matrixCalls.push((init?.method ?? "GET") + " " + url.pathname + " " + String(init?.body ?? ""));
+      return Response.json({ event_id: "$mx" + matrixCalls.length });
+    },
+  });
+  const service = new CallsService({
+    store: new CallsStore(), media: livekit(requests), sources: [source],
+  });
+  t.after(() => service.store.db.close());
+
+  const incoming = (await service.handleMatrixEvent(matrixEvent("ring-1", notification, "wa-1")))!;
+  await service.join(incoming.id, "owner");
+  await service.hangup(incoming.id);
+
+  const second = (await service.handleMatrixEvent(matrixEvent("ring-2", notification, "wa-2")))!;
+  await service.decline(second.id);
+
+  assert.equal(matrixCalls.length, 3);
+  assert.match(matrixCalls[0]!, /^PUT \/_matrix\/client\/v3\/rooms\/!room%3Aexample\.test\/state\/org\.matrix\.msc3401\.call\.member\/_%40owner%3Aexample\.test_COMMSHUB_m\.call /);
+  assert.match(matrixCalls[0]!, /"application":"m\.call"/);
+  assert.match(matrixCalls[1]!, /^PUT \/_matrix\/client\/v3\/rooms\/!room%3Aexample\.test\/state\/org\.matrix\.msc3401\.call\.member\/_%40owner%3Aexample\.test_COMMSHUB_m\.call \{\}$/);
+  assert.match(matrixCalls[2]!, /^PUT \/_matrix\/client\/v3\/rooms\/!room%3Aexample\.test\/send\/org\.matrix\.msc4310\.rtc\.decline\/ch-/);
+  assert.match(matrixCalls[2]!, /"call_id":"wa-2"/);
+});

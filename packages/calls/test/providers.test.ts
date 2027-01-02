@@ -65,17 +65,76 @@ test("MatrixRTC room-scoped calls, legacy invites, membership and hangup normali
   });
   const notification = "org.matrix.msc4075.rtc.notification";
   assert.deepEqual(normalize(notification, { call_id: "", notification_type: "ring" }), ring);
+  assert.deepEqual(normalize("org.matrix.msc4075.call.notify", { call_id: "wa1", notification_type: "ring" }),
+    { ...ring, matrixCallId: "wa1" });
   assert.equal(normalize(notification, { notification_type: "notification" }), null);
   assert.deepEqual(normalize("m.call.invite", { call_id: "id" }), { ...ring, matrixCallId: "id" });
   assert.equal(normalize("m.call.member", { call_id: "", application: "m.call" })?.type, "answer");
   assert.deepEqual(normalize("m.call.member", { memberships: [{ application: "m.call", call_id: "id" }] }),
     { ...ring, type: "answer", matrixCallId: "id" });
   assert.equal(normalize("org.matrix.msc3401.call.member", { application: "m.call" })?.type, "answer");
+  assert.equal(normalize("org.matrix.msc4143.rtc.member", { application: { type: "m.call" } })?.type, "answer");
+  assert.equal(normalize("org.matrix.msc4143.rtc.member", {})?.type, "hangup");
   assert.equal(normalize("m.call.member", { memberships: [] })?.type, "hangup");
+  assert.equal(normalize("org.matrix.msc4310.rtc.decline", { call_id: "id" })?.type, "decline");
   assert.equal(normalize("m.call.hangup", { call_id: "id" })?.type, "hangup");
   assert.equal(normalize("m.call.hangup", { reason: "user_busy" })?.type, "decline");
   assert.equal(normalize("m.room.message", {}), null);
   assert.equal(source.normalize(null), null);
+});
+
+test("MatrixRTC signaling publishes MSC3401 membership on answer/dial, clears on hangup, and sends decline", async () => {
+  const requests: Array<{ method: string; path: string; body: unknown; auth: string | null }> = [];
+  let whoamiCount = 0;
+  const source = new MatrixRtcCallSource("matrix-rtc", {
+    homeserverUrl: "http://127.0.0.1:6167",
+    accessToken: "mx-token-test",
+    focusUrl: "https://core.example/livekit/jwt",
+    fetch: async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+      const auth = new Headers(init?.headers).get("authorization");
+      if (url.pathname === "/_matrix/client/v3/account/whoami") {
+        whoamiCount += 1;
+        return Response.json({ user_id: "@bryce:example.org" });
+      }
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      requests.push({ method: init?.method ?? "GET", path: url.pathname, body, auth });
+      return Response.json({ event_id: "$ev" + requests.length });
+    },
+  });
+
+  await source.answer("!portal:example.org", "call-1");
+  await source.hangup("!portal:example.org");
+  await source.decline("!portal:example.org", "wa-call-9");
+  const dialed = await source.dial("!portal:example.org", "call-2");
+  assert.equal(dialed, "!portal:example.org");
+  await assert.rejects(source.dial("not-a-room", "call-3"), /Matrix room ID/);
+  assert.equal(whoamiCount, 1);
+
+  const expectedStatePath = "/_matrix/client/v3/rooms/!portal%3Aexample.org/state/org.matrix.msc3401.call.member/_%40bryce%3Aexample.org_COMMSHUB_m.call";
+  assert.equal(requests.length, 4);
+  assert.equal(requests[0]?.method, "PUT");
+  assert.equal(requests[0]?.path, expectedStatePath);
+  assert.equal(requests[0]?.auth, "Bearer mx-token-test");
+  assert.deepEqual(requests[0]?.body, {
+    application: "m.call",
+    call_id: "",
+    scope: "m.room",
+    device_id: "COMMSHUB",
+    session_id: "call-1",
+    lifetime: 14400000,
+    foci_preferred: [{
+      type: "livekit",
+      livekit_alias: "!portal:example.org",
+      livekit_service_url: "https://core.example/livekit/jwt",
+    }],
+  });
+  assert.equal(requests[1]?.path, expectedStatePath);
+  assert.deepEqual(requests[1]?.body, {});
+  assert.match(requests[2]?.path ?? "", /^\/_matrix\/client\/v3\/rooms\/!portal%3Aexample\.org\/send\/org\.matrix\.msc4310\.rtc\.decline\/ch-/);
+  assert.deepEqual(requests[2]?.body, { call_id: "wa-call-9" });
+  assert.equal(requests[3]?.path, expectedStatePath);
+  assert.equal((requests[3]?.body as Record<string, unknown>).session_id, "call-2");
 });
 
 test("Whisper posts multipart per speaker, orders fractional timestamps and retains structured turns", async () => {

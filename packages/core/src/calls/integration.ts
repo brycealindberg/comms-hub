@@ -161,6 +161,8 @@ export function createCallsIntegration(hub: CommsHub, send: typeof fetch = fetch
     }));
     const consent = config.consentPolicy ?? "announcement";
     const policy = typeof consent === "string" ? { mode: consent } : consent;
+    const matrixFocusUrl = config.matrixFocusUrl
+      ?? (config.recorderCallbackBaseUrl ? config.recorderCallbackBaseUrl.replace(/\/+$/, "") + "/livekit/jwt" : undefined);
     const service = new CallsService({
       store, media, mediaDir, livekitUrl, recorder, notifiers,
       requireNoticeConfirmation: config.requireNoticeConfirmation ?? hasRecordingNotice(policy),
@@ -171,7 +173,12 @@ export function createCallsIntegration(hub: CommsHub, send: typeof fetch = fetch
       maxRecordingBytes: config.maxRecordingUploadBytes ?? 256 * 1024 * 1024,
       transcriber: config.whisperUrl
         ? new PerTrackWhisperTranscriber({ endpoint: config.whisperUrl, fetch: send }) : undefined,
-      sources: [new MatrixRtcCallSource(), {
+      sources: [new MatrixRtcCallSource("matrix-rtc", config.matrixHomeserverUrl ? {
+        homeserverUrl: config.matrixHomeserverUrl,
+        accessToken: config.matrixAccessToken,
+        focusUrl: matrixFocusUrl,
+        fetch: send,
+      } : undefined), {
         id: "webrtc", kind: "webrtc-room", normalize: () => null, async dial(_contact, room) { return room; },
       }],
       onCallCompleted: completionHandler(hub, mediaDir),

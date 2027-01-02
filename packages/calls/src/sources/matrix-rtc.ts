@@ -1,4 +1,13 @@
-import type { CallEvent, CallSourceAdapter } from "../contracts.ts";
+import { randomUUID } from "node:crypto";
+import { CallError, type CallEvent, type CallSourceAdapter } from "../contracts.ts";
+
+export interface MatrixRtcSignalingOptions {
+  homeserverUrl?: string;
+  accessToken?: string;
+  focusUrl?: string;
+  deviceId?: string;
+  fetch?: typeof fetch;
+}
 
 function object(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -8,11 +17,156 @@ export function matrixExternalId(room: string, slot = "m.call#room") {
   return slot === "m.call#room" || slot === "m.call#ROOM" ? room : JSON.stringify([room, slot]);
 }
 
+function parseRoomId(externalId: string): string | null {
+  if (/^!\S+$/.test(externalId)) return externalId;
+  if (externalId.startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(externalId);
+      if (Array.isArray(parsed) && typeof parsed[0] === "string" && /^!\S+$/.test(parsed[0])) {
+        return parsed[0];
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 export class MatrixRtcCallSource implements CallSourceAdapter {
   readonly kind = "matrix-rtc";
   readonly id: string;
-  constructor(id = "matrix-rtc") {
+  private readonly signaling?: {
+    homeserver: URL;
+    accessToken: string;
+    focusUrl: string;
+    deviceId: string;
+    fetch: typeof fetch;
+  };
+  private userIdPromise?: Promise<string>;
+
+  constructor(id = "matrix-rtc", options?: MatrixRtcSignalingOptions) {
     this.id = id;
+    if (options?.homeserverUrl && options.accessToken?.trim()) {
+      const homeserver = new URL(options.homeserverUrl);
+      if (!["http:", "https:"].includes(homeserver.protocol) || homeserver.username || homeserver.password) {
+        throw new Error("Invalid Matrix homeserver URL");
+      }
+      const focusUrl = options.focusUrl?.trim() || new URL("/livekit/jwt", homeserver).toString();
+      this.signaling = {
+        homeserver,
+        accessToken: options.accessToken.trim(),
+        focusUrl,
+        deviceId: options.deviceId?.trim() || "COMMSHUB",
+        fetch: options.fetch ?? fetch,
+      };
+    }
+  }
+
+  private async resolveUserId(): Promise<string> {
+    const sig = this.signaling;
+    if (!sig) throw new CallError(400, "Matrix calling is not configured");
+    if (!this.userIdPromise) {
+      this.userIdPromise = (async () => {
+        const response = await sig.fetch(new URL("/_matrix/client/v3/account/whoami", sig.homeserver), {
+          method: "GET",
+          redirect: "error",
+          signal: AbortSignal.timeout(10000),
+          headers: { Authorization: "Bearer " + sig.accessToken },
+        });
+        if (!response.ok) {
+          await response.body?.cancel();
+          this.userIdPromise = undefined;
+          throw new CallError(502, "Matrix identity lookup failed");
+        }
+        const body: unknown = await response.json();
+        if (!object(body) || typeof body.user_id !== "string" || !/^@[^:\s]+:/.test(body.user_id)) {
+          this.userIdPromise = undefined;
+          throw new CallError(502, "Invalid Matrix whoami response");
+        }
+        return body.user_id;
+      })();
+    }
+    return this.userIdPromise;
+  }
+
+  private async putMatrix(path: string, body: object) {
+    const sig = this.signaling;
+    if (!sig) return;
+    const response = await sig.fetch(new URL(path, sig.homeserver), {
+      method: "PUT",
+      redirect: "error",
+      signal: AbortSignal.timeout(10000),
+      headers: {
+        Authorization: "Bearer " + sig.accessToken,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+    });
+    await response.body?.cancel();
+    if (!response.ok) throw new CallError(502, "Matrix signaling HTTP " + response.status);
+  }
+
+  private async publishMembership(roomId: string, sessionId: string) {
+    const sig = this.signaling;
+    if (!sig) return;
+    const userId = await this.resolveUserId();
+    const stateKey = "_" + userId + "_" + sig.deviceId + "_m.call";
+    const path = "/_matrix/client/v3/rooms/" + encodeURIComponent(roomId)
+      + "/state/org.matrix.msc3401.call.member/" + encodeURIComponent(stateKey);
+    await this.putMatrix(path, {
+      application: "m.call",
+      call_id: "",
+      scope: "m.room",
+      device_id: sig.deviceId,
+      session_id: sessionId,
+      lifetime: 14400000,
+      foci_preferred: [{
+        type: "livekit",
+        livekit_alias: roomId,
+        livekit_service_url: sig.focusUrl,
+      }],
+    });
+  }
+
+  private async clearMembership(roomId: string) {
+    const sig = this.signaling;
+    if (!sig) return;
+    const userId = await this.resolveUserId();
+    const stateKey = "_" + userId + "_" + sig.deviceId + "_m.call";
+    const path = "/_matrix/client/v3/rooms/" + encodeURIComponent(roomId)
+      + "/state/org.matrix.msc3401.call.member/" + encodeURIComponent(stateKey);
+    await this.putMatrix(path, {});
+  }
+
+  async dial(contact: string, room: string): Promise<string> {
+    if (!this.signaling) throw new CallError(400, "Matrix calling is not configured");
+    const roomId = parseRoomId(contact.trim());
+    if (!roomId) throw new CallError(400, "Matrix dial requires a Matrix room ID");
+    await this.publishMembership(roomId, room);
+    return roomId;
+  }
+
+  async answer(externalId: string, room: string): Promise<void> {
+    if (!this.signaling) return;
+    const roomId = parseRoomId(externalId);
+    if (!roomId) return;
+    await this.publishMembership(roomId, room);
+  }
+
+  async decline(externalId: string, matrixCallId?: string | null): Promise<void> {
+    if (!this.signaling) return;
+    const roomId = parseRoomId(externalId);
+    if (!roomId) return;
+    const path = "/_matrix/client/v3/rooms/" + encodeURIComponent(roomId)
+      + "/send/org.matrix.msc4310.rtc.decline/" + encodeURIComponent("ch-" + randomUUID());
+    await this.putMatrix(path, matrixCallId ? { call_id: matrixCallId } : {});
+  }
+
+  async hangup(externalId: string): Promise<void> {
+    if (!this.signaling) return;
+    const roomId = parseRoomId(externalId);
+    if (!roomId) return;
+    await this.clearMembership(roomId);
   }
 
   normalize(input: unknown): CallEvent | null {
@@ -24,15 +178,20 @@ export class MatrixRtcCallSource implements CallSourceAdapter {
     let slot = content.slot_id ?? input.slot_id;
     switch (type) {
       case "org.matrix.msc4075.rtc.notification":
+      case "org.matrix.msc4075.call.notify":
         if (content.notification_type === "ring") action = "ring";
         else if (["cancel", "cancelled", "canceled", "hangup"].includes(String(content.notification_type))) {
           action = "hangup";
         } else return null;
         break;
+      case "org.matrix.msc4310.rtc.decline":
+        action = "decline";
+        break;
       case "m.call.invite":
         action = "ring";
         break;
       case "org.matrix.msc3401.call.member":
+      case "org.matrix.msc4143.rtc.member":
       case "m.call.member": {
         const members = content.memberships;
         if (Array.isArray(members)) {
@@ -44,7 +203,9 @@ export class MatrixRtcCallSource implements CallSourceAdapter {
         } else if (Object.keys(content).length === 0) {
           action = "hangup";
         } else {
-          if (content.application !== "m.call" && typeof callId !== "string") return null;
+          const app = content.application;
+          const isCallApp = app === "m.call" || (object(app) && (app.type === "m.call" || app.application === "m.call"));
+          if (!isCallApp && typeof callId !== "string") return null;
           action = "answer";
         }
         break;
