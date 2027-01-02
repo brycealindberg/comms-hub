@@ -76,6 +76,8 @@ test("MatrixRTC room-scoped calls, legacy invites, membership and hangup normali
   assert.equal(normalize("org.matrix.msc4143.rtc.member", { application: { type: "m.call" } })?.type, "answer");
   assert.equal(normalize("org.matrix.msc4143.rtc.member", {})?.type, "hangup");
   assert.equal(normalize("m.call.member", { memberships: [] })?.type, "hangup");
+  assert.equal(normalize("org.matrix.msc4143.rtc.member", { sticky_key: "k", msc4354_sticky_key: "k" })?.type, "hangup");
+  assert.deepEqual(normalize("io.commshub.call.answered", { call_id: "id" }), { ...ring, type: "pickup" });
   assert.equal(normalize("org.matrix.msc4310.rtc.decline", { call_id: "id" })?.type, "decline");
   assert.equal(normalize("m.call.hangup", { call_id: "id" })?.type, "hangup");
   assert.equal(normalize("m.call.hangup", { reason: "user_busy" })?.type, "decline");
@@ -112,7 +114,7 @@ test("MatrixRTC signaling publishes MSC3401 membership on answer/dial, clears on
   assert.equal(whoamiCount, 1);
 
   const expectedStatePath = "/_matrix/client/v3/rooms/!portal%3Aexample.org/state/org.matrix.msc3401.call.member/_%40bryce%3Aexample.org_COMMSHUB_m.call";
-  assert.equal(requests.length, 4);
+  assert.equal(requests.length, 5);
   assert.equal(requests[0]?.method, "PUT");
   assert.equal(requests[0]?.path, expectedStatePath);
   assert.equal(requests[0]?.auth, "Bearer mx-token-test");
@@ -134,7 +136,9 @@ test("MatrixRTC signaling publishes MSC3401 membership on answer/dial, clears on
   assert.match(requests[2]?.path ?? "", /^\/_matrix\/client\/v3\/rooms\/!portal%3Aexample\.org\/send\/org\.matrix\.msc4310\.rtc\.decline\/ch-/);
   assert.deepEqual(requests[2]?.body, { call_id: "wa-call-9" });
   assert.equal(requests[3]?.path, expectedStatePath);
-  assert.equal((requests[3]?.body as Record<string, unknown>).session_id, "call-2");
+  assert.deepEqual(requests[3]?.body, {});
+  assert.equal(requests[4]?.path, expectedStatePath);
+  assert.equal((requests[4]?.body as Record<string, unknown>).session_id, "call-2");
 });
 
 test("Whisper posts multipart per speaker, orders fractional timestamps and retains structured turns", async () => {

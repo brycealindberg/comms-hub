@@ -187,6 +187,21 @@ export class CallsStore {
       .all(source, externalId).map(decode);
   }
 
+  hasOpenCall(source: string) {
+    return Boolean(this.db.prepare("SELECT 1 FROM calls WHERE sourceId=? AND endedAt IS NULL").get(source));
+  }
+
+  /** A dialed call keeps its room as the contact until the other side joins. */
+  unjoinedDialEndedSince(source: string, externalId: string, since: number) {
+    return Boolean(this.db.prepare(`SELECT 1 FROM calls
+      WHERE sourceId=? AND externalId=? AND direction='outgoing' AND contact=externalId AND endedAt >= ?`).get(source, externalId, since));
+  }
+
+  setContact(id: string, contact: string) {
+    this.db.prepare("UPDATE calls SET contact=? WHERE id=?").run(contact, id);
+    return this.requireCall(id);
+  }
+
   findOpen(source: string, externalId: string) {
     const calls = this.openCalls(source, externalId);
     return calls.length === 1 ? calls[0] : undefined;

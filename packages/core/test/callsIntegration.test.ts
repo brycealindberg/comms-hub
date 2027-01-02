@@ -663,3 +663,45 @@ test("dedicated calls client credential grants only call routes and blocks messa
   await assert.rejects(() => setup(t, { clientToken: key }),
     /dedicated calls client credential/);
 });
+
+test("the calls app can list and name the people in your WhatsApp chats, without their numbers", async t => {
+  const clientCred = ["calls", "client", "cred", "contacts"].join("-");
+  const { hub, request } = await setup(t, { clientToken: clientCred });
+  const chat = (id: string, title: string, handles: string[], ts: number, isGroup = false) => hub.ingestInboundEvent({
+    kind: "message.upserted",
+    channel: "whatsapp", accountId: "default",
+    thread: { externalId: id, accountId: "default", title, isGroup, participantHandles: handles },
+    message: { channel: "whatsapp", externalId: "$" + id, sender: title, senderId: handles[0]!, isFromMe: false, ts,
+      text: "Hi", edits: [], deleted: false, reactions: [], attachments: [], truncated: false },
+  });
+  const now = Date.now();
+  chat("!jose:example.test", "José Núñez (WA)", ["@whatsapp_lid-7:example.test", "7@lid"], now - 3000);
+  chat("!ann:example.test", "Ann (WA)", ["@whatsapp_15550100:example.test", "15550100@s.whatsapp.net"], now - 1000);
+  chat("!team:example.test", "Team", ["@whatsapp_1:example.test", "9@g.us"], now, true);
+  chat("!self:example.test", "You (WA)", ["15550199@s.whatsapp.net"], now);
+  chat("!bot:example.test", "Helper (WA)", ["@whatsapp_bot-1:example.test", "1@bot"], now);
+
+  const search = async (query: string) => {
+    const response = await request("/api/calls/contacts" + query, clientCred);
+    assert.equal(response.status, 200);
+    return await response.json() as { id: string; name: string }[];
+  };
+  assert.deepEqual(await search(""), [
+    { id: "!ann:example.test", name: "Ann", sourceId: "matrix-rtc", lastMessageAt: now - 1000 },
+    { id: "!jose:example.test", name: "José Núñez", sourceId: "matrix-rtc", lastMessageAt: now - 3000 },
+  ]);
+  assert.deepEqual((await search("?limit=1")).map(c => c.name), ["Ann"]);
+  assert.deepEqual((await search("?q=nunez")).map(c => c.name), ["José Núñez"]);
+  assert.deepEqual((await search("?q=" + encodeURIComponent("+1 555-0100"))).map(c => c.name), ["Ann"]);
+  assert.deepEqual(await search("?q=zzz"), []);
+  assert.equal((await request("/api/calls/contacts?limit=51", clientCred)).status, 400);
+  assert.equal((await request("/api/calls/contacts", key)).status, 401);
+
+  const group = await request("/api/calls/dial", clientCred, { sourceId: "matrix-rtc", contact: "!team:example.test" });
+  assert.equal(group.status, 400);
+
+  await hub.calls!.service.handleMatrixEvent({ type: "org.matrix.msc4075.rtc.notification", event_id: "$ring",
+    sender: "@whatsapp_15550100:example.test", room_id: "!ann:example.test", content: { notification_type: "ring" } });
+  const [call] = await (await request("/api/calls", clientCred)).json();
+  assert.deepEqual([call.direction, call.contactName], ["incoming", "Ann"]);
+});

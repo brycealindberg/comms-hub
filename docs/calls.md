@@ -160,6 +160,17 @@ The focus sends the OpenID token only to the configured homeserver’s `/_matrix
 3. Privately [register the bridge appservice](https://continuwuity.org/appservices) using `.runtime/whatsapp/registration.yaml`. Invite and join a dedicated Matrix service user to each call room. Set its access token as `MATRIX_SERVICE_TOKEN` in the private `.env`. Leaving it empty disables the focus. Run `calls --profile whatsapp up -d --build --wait` once the HTTPS route is reachable from the bridge.
 4. Check `/.well-known/matrix/client`, Matrix OpenID and token issuance for a joined test user. Confirm nonmembers are denied before pairing any account. Connect the Hub's Matrix source to the same homeserver and route membership, ring and hangup events to the calls adapter.
 
+#### Calling out
+
+`GET /api/calls/contacts` lists the people in your one-to-one WhatsApp chats. Pass a contact's `id` to `POST /api/calls/dial` with `{"sourceId":"matrix-rtc","contact":"<id>"}`, then join the call. It rings on the other phone, and recording starts once they answer. Groups and numbers without a chat can't be called.
+
+The bridge needs two things that the upstream calls branch doesn't have:
+
+- Your Matrix user may send `org.matrix.msc3401.call.member` and `org.matrix.msc4143.rtc.member` state events in WhatsApp rooms. By default Matrix refuses them with 403, which also stops you from answering calls.
+- The bridge sends an `io.commshub.call.answered` message event from the contact's user when they pick up. Without it a call keeps ringing in the Hub and is hung up after `ringingTimeoutMs`.
+
+Both are in [the bridge patch](../deploy/calls/mautrix-whatsapp-call-out.patch). Apply it with `git am` on a checkout of the calls branch before you build the image. It also makes a hang-up in the Hub end the WhatsApp call, and lets you call the same person again straight after a call.
+
 For another host, pass a `MatrixRtcJwtFocus` with `matrixHomeservers` mapping exact Matrix server names to trusted base URLs, `media`, `publicLiveKitUrl` and `serviceToken`. Use a token map keyed by server for separate credentials or provide `membershipChecker(roomId, userId, serverName)`. Only a verified subject and a positive membership result authorize a five-minute LiveKit token. Redirects and unknown servers fail closed. Pass `calls` to link a room and slot to an open call. Without it, the focus uses a deterministic room alias. Protect OpenID query strings from access logging.
 
 ### Phone and SIP

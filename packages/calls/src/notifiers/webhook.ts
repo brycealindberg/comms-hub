@@ -20,8 +20,9 @@ export class WebhookCallNotifier implements CallNotifier {
   private async send(call: Call, event: "incoming" | "ended") {
     const { url, secret, fetch: send = fetch } = this.options;
     const ntfy = this.kind === "ntfy";
-    const body = ntfy ? (event === "incoming" ? "Incoming call" : "Call ended") + " · " + call.contact
-      : JSON.stringify({ event, callId: call.id, contact: call.contact, state: call.state });
+    const name = call.contactName ?? call.contact;
+    const body = ntfy ? (event === "incoming" ? "Incoming call" : "Call ended") + " · " + name
+      : JSON.stringify({ event, callId: call.id, contact: name, state: call.state });
     const signature = createHmac("sha256", secret).update(body).digest("hex");
     const result = await send(url, {
       method: "POST", body, redirect: "error", signal: AbortSignal.timeout(10000),

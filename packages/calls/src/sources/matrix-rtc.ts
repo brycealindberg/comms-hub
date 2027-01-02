@@ -32,6 +32,14 @@ function parseRoomId(externalId: string): string | null {
   return null;
 }
 
+/** A bridge names its device in the answer, in the sticky key or in the state key. */
+function senderDevice(sender: string, content: Record<string, unknown>, stateKey: unknown) {
+  if (typeof content.device_id === "string" && content.device_id) return content.device_id;
+  for (const [key, separator] of [[content.sticky_key, ":"], [stateKey, "_"]] as const) {
+    if (typeof key === "string" && key.startsWith(sender + separator)) return key.slice(sender.length + 1) || undefined;
+  }
+}
+
 export class MatrixRtcCallSource implements CallSourceAdapter {
   readonly kind = "matrix-rtc";
   readonly id: string;
@@ -43,6 +51,7 @@ export class MatrixRtcCallSource implements CallSourceAdapter {
     fetch: typeof fetch;
   };
   private userIdPromise?: Promise<string>;
+  private ownStateKey?: string;
 
   constructor(id = "matrix-rtc", options?: MatrixRtcSignalingOptions) {
     this.id = id;
@@ -62,31 +71,31 @@ export class MatrixRtcCallSource implements CallSourceAdapter {
     }
   }
 
-  private async resolveUserId(): Promise<string> {
+  private resolveUserId(): Promise<string> {
+    return this.userIdPromise ??= this.lookUpUserId().catch(error => {
+      this.userIdPromise = undefined;
+      throw error;
+    });
+  }
+
+  private async lookUpUserId(): Promise<string> {
     const sig = this.signaling;
     if (!sig) throw new CallError(400, "Matrix calling is not configured");
-    if (!this.userIdPromise) {
-      this.userIdPromise = (async () => {
-        const response = await sig.fetch(new URL("/_matrix/client/v3/account/whoami", sig.homeserver), {
-          method: "GET",
-          redirect: "error",
-          signal: AbortSignal.timeout(10000),
-          headers: { Authorization: "Bearer " + sig.accessToken },
-        });
-        if (!response.ok) {
-          await response.body?.cancel();
-          this.userIdPromise = undefined;
-          throw new CallError(502, "Matrix identity lookup failed");
-        }
-        const body: unknown = await response.json();
-        if (!object(body) || typeof body.user_id !== "string" || !/^@[^:\s]+:/.test(body.user_id)) {
-          this.userIdPromise = undefined;
-          throw new CallError(502, "Invalid Matrix whoami response");
-        }
-        return body.user_id;
-      })();
+    const response = await sig.fetch(new URL("/_matrix/client/v3/account/whoami", sig.homeserver), {
+      method: "GET",
+      redirect: "error",
+      signal: AbortSignal.timeout(10000),
+      headers: { Authorization: "Bearer " + sig.accessToken },
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new CallError(502, "Matrix identity lookup failed");
     }
-    return this.userIdPromise;
+    const body: unknown = await response.json();
+    if (!object(body) || typeof body.user_id !== "string" || !/^@[^:\s]+:/.test(body.user_id)) {
+      throw new CallError(502, "Invalid Matrix whoami response");
+    }
+    return body.user_id;
   }
 
   private async putMatrix(path: string, body: object) {
@@ -106,14 +115,24 @@ export class MatrixRtcCallSource implements CallSourceAdapter {
     if (!response.ok) throw new CallError(502, "Matrix signaling HTTP " + response.status);
   }
 
+  get reportsPickup() {
+    return Boolean(this.signaling);
+  }
+
+  async isSelf(contact: string) {
+    return Boolean(this.signaling) && contact === await this.resolveUserId();
+  }
+
+  private async membershipPath(roomId: string, deviceId: string) {
+    this.ownStateKey = "_" + await this.resolveUserId() + "_" + deviceId + "_m.call";
+    return "/_matrix/client/v3/rooms/" + encodeURIComponent(roomId)
+      + "/state/org.matrix.msc3401.call.member/" + encodeURIComponent(this.ownStateKey);
+  }
+
   private async publishMembership(roomId: string, sessionId: string) {
     const sig = this.signaling;
     if (!sig) return;
-    const userId = await this.resolveUserId();
-    const stateKey = "_" + userId + "_" + sig.deviceId + "_m.call";
-    const path = "/_matrix/client/v3/rooms/" + encodeURIComponent(roomId)
-      + "/state/org.matrix.msc3401.call.member/" + encodeURIComponent(stateKey);
-    await this.putMatrix(path, {
+    await this.putMatrix(await this.membershipPath(roomId, sig.deviceId), {
       application: "m.call",
       call_id: "",
       scope: "m.room",
@@ -131,17 +150,20 @@ export class MatrixRtcCallSource implements CallSourceAdapter {
   private async clearMembership(roomId: string) {
     const sig = this.signaling;
     if (!sig) return;
-    const userId = await this.resolveUserId();
-    const stateKey = "_" + userId + "_" + sig.deviceId + "_m.call";
-    const path = "/_matrix/client/v3/rooms/" + encodeURIComponent(roomId)
-      + "/state/org.matrix.msc3401.call.member/" + encodeURIComponent(stateKey);
-    await this.putMatrix(path, {});
+    await this.putMatrix(await this.membershipPath(roomId, sig.deviceId), {});
   }
 
-  async dial(contact: string, room: string): Promise<string> {
+  dialTarget(contact: string): string {
     if (!this.signaling) throw new CallError(400, "Matrix calling is not configured");
     const roomId = parseRoomId(contact.trim());
     if (!roomId) throw new CallError(400, "Matrix dial requires a Matrix room ID");
+    return roomId;
+  }
+
+  async dial(contact: string, room: string): Promise<string> {
+    const roomId = this.dialTarget(contact);
+    // The bridge starts a call only when we weren't already in one, and a crash can leave an old membership.
+    await this.clearMembership(roomId);
     await this.publishMembership(roomId, room);
     return roomId;
   }
@@ -184,6 +206,10 @@ export class MatrixRtcCallSource implements CallSourceAdapter {
           action = "hangup";
         } else return null;
         break;
+      case "io.commshub.call.answered":
+        action = "pickup";
+        callId = undefined;
+        break;
       case "org.matrix.msc4310.rtc.decline":
         action = "decline";
         break;
@@ -200,8 +226,9 @@ export class MatrixRtcCallSource implements CallSourceAdapter {
           callId = member?.call_id ?? callId;
           slot = member?.slot_id ?? slot;
           action = member ? "answer" : "hangup";
-        } else if (Object.keys(content).length === 0) {
-          action = "hangup";
+        } else if (Object.keys(content).every(key => key === "sticky_key" || key === "msc4354_sticky_key")) {
+          // The bridge removes our own membership when it can't start the call.
+          action = this.ownStateKey !== undefined && input.state_key === this.ownStateKey ? "fail" : "hangup";
         } else {
           const app = content.application;
           const isCallApp = app === "m.call" || (object(app) && (app.type === "m.call" || app.application === "m.call"));
@@ -218,7 +245,9 @@ export class MatrixRtcCallSource implements CallSourceAdapter {
     if (callId != null && typeof callId !== "string") return null;
     if (typeof room_id !== "string" || !room_id) return null;
     if (slot !== undefined && (typeof slot !== "string" || !slot.trim())) return null;
+    const device = senderDevice(sender, content, input.state_key);
     return { type: action, sourceId: this.id, externalId: matrixExternalId(room_id, slot),
-      eventId: event_id, contact: sender, ...(callId && { matrixCallId: callId }) };
+      eventId: event_id, contact: sender, ...(callId && { matrixCallId: callId }), ...(device && { device }),
+      ...(typeof input.origin_server_ts === "number" && { at: input.origin_server_ts }) };
   }
 }

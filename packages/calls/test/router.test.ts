@@ -59,7 +59,7 @@ test("all routes reject absent, throwing and wrong-scope credentials before acti
     ["GET", "/settings", "calls:dial"], ["PATCH", "/settings", "calls:read"],
     ["GET", "/setup-status", "calls:join"], ["POST", "/self-test", "calls:read"],
     ["POST", "/devices", "calls:read"], ["DELETE", "/devices/id", "calls:join"],
-    ["POST", "/id/recordings", "calls:join"],
+    ["POST", "/id/recordings", "calls:join"], ["GET", "/contacts", "calls:read"],
   ] as const;
   for (const [method, path, scope] of routes) {
     assert.equal((await request(path, undefined, method)).status, 401);
