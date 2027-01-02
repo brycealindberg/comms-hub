@@ -124,6 +124,7 @@ test("MatrixRTC signaling publishes MSC3401 membership on answer/dial, clears on
     scope: "m.room",
     device_id: "COMMSHUB",
     session_id: "call-1",
+    "io.commshub.call.answer": true,
     lifetime: 14400000,
     foci_preferred: [{
       type: "livekit",
@@ -139,6 +140,7 @@ test("MatrixRTC signaling publishes MSC3401 membership on answer/dial, clears on
   assert.deepEqual(requests[3]?.body, {});
   assert.equal(requests[4]?.path, expectedStatePath);
   assert.equal((requests[4]?.body as Record<string, unknown>).session_id, "call-2");
+  assert.equal("io.commshub.call.answer" in (requests[4]?.body as object), false);
 });
 
 test("Whisper posts multipart per speaker, orders fractional timestamps and retains structured turns", async () => {

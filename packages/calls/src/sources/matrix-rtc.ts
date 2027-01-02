@@ -129,7 +129,7 @@ export class MatrixRtcCallSource implements CallSourceAdapter {
       + "/state/org.matrix.msc3401.call.member/" + encodeURIComponent(this.ownStateKey);
   }
 
-  private async publishMembership(roomId: string, sessionId: string) {
+  private async publishMembership(roomId: string, sessionId: string, marker: object = {}) {
     const sig = this.signaling;
     if (!sig) return;
     await this.putMatrix(await this.membershipPath(roomId, sig.deviceId), {
@@ -138,6 +138,7 @@ export class MatrixRtcCallSource implements CallSourceAdapter {
       scope: "m.room",
       device_id: sig.deviceId,
       session_id: sessionId,
+      ...marker,
       lifetime: 14400000,
       foci_preferred: [{
         type: "livekit",
@@ -172,7 +173,8 @@ export class MatrixRtcCallSource implements CallSourceAdapter {
     if (!this.signaling) return;
     const roomId = parseRoomId(externalId);
     if (!roomId) return;
-    await this.publishMembership(roomId, room);
+    // The bridge must not call the other person back when their call is already gone.
+    await this.publishMembership(roomId, room, { "io.commshub.call.answer": true });
   }
 
   async decline(externalId: string, matrixCallId?: string | null): Promise<void> {

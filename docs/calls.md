@@ -169,7 +169,18 @@ The bridge needs two things that the upstream calls branch doesn't have:
 - Your Matrix user may send `org.matrix.msc3401.call.member` and `org.matrix.msc4143.rtc.member` state events in WhatsApp rooms. By default Matrix refuses them with 403, which also stops you from answering calls.
 - The bridge sends an `io.commshub.call.answered` message event from the contact's user when they pick up. Without it a call keeps ringing in the Hub and is hung up after `ringingTimeoutMs`.
 
-Both are in [the bridge patch](../deploy/calls/mautrix-whatsapp-call-out.patch). Apply it with `git am` on a checkout of the calls branch before you build the image. It also makes a hang-up in the Hub end the WhatsApp call, and lets you call the same person again straight after a call.
+Both are in [the bridge patch](../deploy/calls/mautrix-whatsapp-call-out.patch). Apply it with `git am` on a checkout of the calls branch. It also makes a hang-up in the Hub end the WhatsApp call, and lets you call the same person again straight after a call.
+
+Then bring in the newer voice library, or calls that cross WhatsApp regions connect without sound (for example a server in Europe and a phone in the US). Build the image after both steps:
+
+```bash
+deploy/calls/vendor-meowcaller.sh <bridge checkout>
+git -C <bridge checkout> am "$PWD/deploy/calls/mautrix-whatsapp-call-audio.patch"
+```
+
+The bridge log shows `relay accepted our allocate` when sound can flow, and `relay refused our allocate` with a code when it can't.
+
+When you answer, the Hub marks its `org.matrix.msc3401.call.member` event with `io.commshub.call.answer`. If the caller is already gone, the bridge clears that event and doesn't call them back.
 
 For another host, pass a `MatrixRtcJwtFocus` with `matrixHomeservers` mapping exact Matrix server names to trusted base URLs, `media`, `publicLiveKitUrl` and `serviceToken`. Use a token map keyed by server for separate credentials or provide `membershipChecker(roomId, userId, serverName)`. Only a verified subject and a positive membership result authorize a five-minute LiveKit token. Redirects and unknown servers fail closed. Pass `calls` to link a room and slot to an open call. Without it, the focus uses a deterministic room alias. Protect OpenID query strings from access logging.
 
