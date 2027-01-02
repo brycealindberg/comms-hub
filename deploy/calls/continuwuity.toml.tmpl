@@ -4,7 +4,11 @@ address = "0.0.0.0"
 port = 8008
 database_path = "/var/lib/continuwuity"
 allow_registration = false
-allow_federation = false
+# Calls need the OpenID identity check, which Continuwuity serves only with federation on.
+# Every other server stays blocked, and Caddy exposes no other federation path.
+allow_federation = true
+forbidden_remote_server_names = [".*"]
+trusted_servers = []
 
 [global.well_known]
 client = "https://${CALLS_DOMAIN}"

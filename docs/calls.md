@@ -156,7 +156,7 @@ The focus sends the OpenID token only to the configured homeserver’s `/_matrix
    ./prepare-whatsapp.sh
    ```
 
-2. Provision the local `operator` Matrix admin via the [homeserver admin tools](https://continuwuity.org/reference/admin/users). Public registration and federation are disabled. The helper merges the [VoIP settings](../deploy/calls/mautrix-whatsapp.yaml.tmpl) into image defaults once. Review the admin permission and keep the unencrypted bridge isolated.
+2. Provision the local `operator` Matrix admin via the [homeserver admin tools](https://continuwuity.org/reference/admin/users). Public registration is disabled and every other Matrix server is blocked. Keep `allow_federation = true`: Continuwuity serves the OpenID check only with federation on, and without it every call ends as soon as it starts. `GET /api/calls/setup-status` shows `matrix` as `ready` when the check works. The helper merges the [VoIP settings](../deploy/calls/mautrix-whatsapp.yaml.tmpl) into image defaults once. Review the admin permission and keep the unencrypted bridge isolated.
 3. Privately [register the bridge appservice](https://continuwuity.org/appservices) using `.runtime/whatsapp/registration.yaml`. Invite and join a dedicated Matrix service user to each call room. Set its access token as `MATRIX_SERVICE_TOKEN` in the private `.env`. Leaving it empty disables the focus. Run `calls --profile whatsapp up -d --build --wait` once the HTTPS route is reachable from the bridge.
 4. Check `/.well-known/matrix/client`, Matrix OpenID and token issuance for a joined test user. Confirm nonmembers are denied before pairing any account. Connect the Hub's Matrix source to the same homeserver and route membership, ring and hangup events to the calls adapter.
 
