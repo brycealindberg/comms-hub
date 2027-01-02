@@ -169,7 +169,7 @@ The bridge needs two things that the upstream calls branch doesn't have:
 - Your Matrix user may send `org.matrix.msc3401.call.member` and `org.matrix.msc4143.rtc.member` state events in WhatsApp rooms. By default Matrix refuses them with 403, which also stops you from answering calls.
 - The bridge sends an `io.commshub.call.answered` message event from the contact's user when they pick up. Without it a call keeps ringing in the Hub and is hung up after `ringingTimeoutMs`.
 
-Both are in [the bridge patch](../deploy/calls/mautrix-whatsapp-call-out.patch). Apply it with `git am` on a checkout of the calls branch before you build the image. It also lets you call the same person again straight after a call.
+Both are in [the bridge patch](../deploy/calls/mautrix-whatsapp-call-out.patch). Apply it with `git am` on a checkout of the calls branch before you build the image. It also makes a hang-up in the Hub end the WhatsApp call, and lets you call the same person again straight after a call.
 
 For another host, pass a `MatrixRtcJwtFocus` with `matrixHomeservers` mapping exact Matrix server names to trusted base URLs, `media`, `publicLiveKitUrl` and `serviceToken`. Use a token map keyed by server for separate credentials or provide `membershipChecker(roomId, userId, serverName)`. Only a verified subject and a positive membership result authorize a five-minute LiveKit token. Redirects and unknown servers fail closed. Pass `calls` to link a room and slot to an open call. Without it, the focus uses a deterministic room alias. Protect OpenID query strings from access logging.
 

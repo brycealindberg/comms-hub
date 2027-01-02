@@ -32,6 +32,14 @@ function parseRoomId(externalId: string): string | null {
   return null;
 }
 
+/** A bridge names its device in the answer, in the sticky key or in the state key. */
+function senderDevice(sender: string, content: Record<string, unknown>, stateKey: unknown) {
+  if (typeof content.device_id === "string" && content.device_id) return content.device_id;
+  for (const [key, separator] of [[content.sticky_key, ":"], [stateKey, "_"]] as const) {
+    if (typeof key === "string" && key.startsWith(sender + separator)) return key.slice(sender.length + 1) || undefined;
+  }
+}
+
 export class MatrixRtcCallSource implements CallSourceAdapter {
   readonly kind = "matrix-rtc";
   readonly id: string;
@@ -63,31 +71,31 @@ export class MatrixRtcCallSource implements CallSourceAdapter {
     }
   }
 
-  private async resolveUserId(): Promise<string> {
+  private resolveUserId(): Promise<string> {
+    return this.userIdPromise ??= this.lookUpUserId().catch(error => {
+      this.userIdPromise = undefined;
+      throw error;
+    });
+  }
+
+  private async lookUpUserId(): Promise<string> {
     const sig = this.signaling;
     if (!sig) throw new CallError(400, "Matrix calling is not configured");
-    if (!this.userIdPromise) {
-      this.userIdPromise = (async () => {
-        const response = await sig.fetch(new URL("/_matrix/client/v3/account/whoami", sig.homeserver), {
-          method: "GET",
-          redirect: "error",
-          signal: AbortSignal.timeout(10000),
-          headers: { Authorization: "Bearer " + sig.accessToken },
-        });
-        if (!response.ok) {
-          await response.body?.cancel();
-          this.userIdPromise = undefined;
-          throw new CallError(502, "Matrix identity lookup failed");
-        }
-        const body: unknown = await response.json();
-        if (!object(body) || typeof body.user_id !== "string" || !/^@[^:\s]+:/.test(body.user_id)) {
-          this.userIdPromise = undefined;
-          throw new CallError(502, "Invalid Matrix whoami response");
-        }
-        return body.user_id;
-      })();
+    const response = await sig.fetch(new URL("/_matrix/client/v3/account/whoami", sig.homeserver), {
+      method: "GET",
+      redirect: "error",
+      signal: AbortSignal.timeout(10000),
+      headers: { Authorization: "Bearer " + sig.accessToken },
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new CallError(502, "Matrix identity lookup failed");
     }
-    return this.userIdPromise;
+    const body: unknown = await response.json();
+    if (!object(body) || typeof body.user_id !== "string" || !/^@[^:\s]+:/.test(body.user_id)) {
+      throw new CallError(502, "Invalid Matrix whoami response");
+    }
+    return body.user_id;
   }
 
   private async putMatrix(path: string, body: object) {
@@ -237,8 +245,9 @@ export class MatrixRtcCallSource implements CallSourceAdapter {
     if (callId != null && typeof callId !== "string") return null;
     if (typeof room_id !== "string" || !room_id) return null;
     if (slot !== undefined && (typeof slot !== "string" || !slot.trim())) return null;
+    const device = senderDevice(sender, content, input.state_key);
     return { type: action, sourceId: this.id, externalId: matrixExternalId(room_id, slot),
-      eventId: event_id, contact: sender, ...(callId && { matrixCallId: callId }),
+      eventId: event_id, contact: sender, ...(callId && { matrixCallId: callId }), ...(device && { device }),
       ...(typeof input.origin_server_ts === "number" && { at: input.origin_server_ts }) };
   }
 }

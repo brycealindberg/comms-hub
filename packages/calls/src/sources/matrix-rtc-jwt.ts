@@ -96,7 +96,7 @@ export class MatrixRtcJwtFocus {
     const { calls, media, publicLiveKitUrl } = this.options;
     let liveRoom = alias(room, slot);
     if (calls) {
-      const call = await calls.admitMatrixParticipant(matrixExternalId(room, slot), sub);
+      const call = await calls.admitMatrixParticipant(matrixExternalId(room, slot), sub, device);
       if (!call) throw new CallError(409, "Matrix call unavailable");
       liveRoom = call.id;
     }

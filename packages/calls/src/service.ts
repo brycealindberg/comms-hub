@@ -86,6 +86,8 @@ export class CallsService {
   private readonly listeners = new Set<(call: Call) => void>();
   private readonly pending = new Map<string, Promise<unknown>>();
   private readonly recordOnPickup = new Set<string>();
+  /** The other side's device in the latest call of each room. */
+  private readonly peerDevices = new Map<string, { callId: string; device: string }>();
 
   constructor(options: CallsOptions) {
     this.mediaDir = options.mediaDir;
@@ -182,15 +184,34 @@ export class CallsService {
   }
 
   /** Finds the call that a Matrix user wants audio for, or starts an incoming one. */
-  async admitMatrixParticipant(externalId: string, user: string) {
+  async admitMatrixParticipant(externalId: string, user: string, device?: string) {
     const sourceId = "matrix-rtc";
     // The bridge can still be joining a call that we already hung up. That isn't a new incoming call.
     if (!this.store.openCalls(sourceId, externalId).length &&
-        this.store.dialedCallEndedSince(sourceId, externalId, Date.now() - LATE_JOIN_MS)) return;
-    const call = await this.handleEvent({ type: "ring", sourceId, externalId, eventId: randomUUID(), contact: user });
-    if (call?.direction !== "outgoing" || call.contact !== externalId ||
-        await this.source(sourceId)?.isSelf?.(user)) return call;
-    return this.publish(this.store.setContact(call.id, user));
+        this.store.unjoinedDialEndedSince(sourceId, externalId, Date.now() - LATE_JOIN_MS)) return;
+    const admitted = await this.handleEvent({ type: "ring", sourceId, externalId, eventId: randomUUID(), contact: user });
+    if (!admitted || (this.awaitsPeer(admitted) && await this.source(sourceId)?.isSelf?.(user))) return admitted;
+    // A hang-up can be under way. Joining now would leave the other phone in a call that we left.
+    return this.serialize(admitted.id, async () => {
+      const call = this.store.requireCall(admitted.id);
+      if (call.endedAt !== null) return;
+      const joined = this.awaitsPeer(call);
+      if (device && (joined || call.contact === user)) this.peerDevices.set(externalId, { callId: call.id, device });
+      return joined ? this.publish(this.store.setContact(call.id, user)) : this.withConfirmation(call);
+    });
+  }
+
+  private awaitsPeer(call: Call) {
+    return call.direction === "outgoing" && call.contact === call.externalId;
+  }
+
+  /** Whether an event comes from the other side of this call, not from us or from an earlier call in the room. */
+  private async isFromPeer(call: Call, { device, contact }: CallEvent) {
+    const known = this.peerDevices.get(call.externalId);
+    if (!this.awaitsPeer(call)) {
+      return call.contact === contact && !(device && known?.callId === call.id && known.device !== device);
+    }
+    return Boolean(device) && known?.device !== device && !await this.source(call.sourceId)?.isSelf?.(contact);
   }
 
   async handleEvent(event: CallEvent): Promise<Call | undefined> {
@@ -222,14 +243,13 @@ export class CallsService {
       await this.notify(incoming, "notifyIncomingCall");
       return incoming;
     }
-    // Until the other side joins a dialed call, its contact is the room. Old events of an earlier call can't match it.
     const stale = existing?.direction === "outgoing" && event.at !== undefined && event.at < existing.createdAt;
-    if (!existing || stale || (sourceId === "matrix-rtc" && type !== "fail" && existing.contact !== contact)) {
+    if (!existing || stale || (sourceId === "matrix-rtc" && type !== "fail" && !await this.isFromPeer(existing, event))) {
       if (!event.matrixCallId) this.store.recordIgnoredEvent(source, eventId);
       return;
     }
     return this.serialize(existing.id, async () => {
-      const call = this.store.requireCall(existing.id);
+      let call = this.store.requireCall(existing.id);
       if (this.store.eventCall(source, eventId) || this.store.isEventIgnored(source, eventId)) {
         return this.withConfirmation(call);
       }
@@ -240,6 +260,11 @@ export class CallsService {
       if (sourceId === "matrix-rtc" && !event.matrixCallId && this.store.findOpen(sourceId, externalId)?.id !== call.id) {
         this.store.recordIgnoredEvent(source, eventId);
         return;
+      }
+      // The other side can answer or hang up before the bridge has asked us for the call's audio.
+      if (sourceId === "matrix-rtc" && type !== "fail" && this.awaitsPeer(call)) {
+        call = this.store.setContact(call.id, contact);
+        this.peerDevices.set(externalId, { callId: call.id, device: event.device! });
       }
       if (type === "answer") {
         const updated = this.store.transaction(() => {
@@ -267,7 +292,9 @@ export class CallsService {
     const id = randomUUID();
     const target = source.dialTarget?.(contact);
     if (target !== undefined) {
-      if (this.options.directory?.find(sourceId, target)?.isGroup) throw new CallError(400, "Choose one person to call");
+      if (this.options.directory && !this.options.directory.find(sourceId, target)?.callable) {
+        throw new CallError(400, "Choose one person to call");
+      }
       if (this.store.hasOpenCall(sourceId)) throw new CallError(409, "Another call is in progress");
       const call = this.store.createCall({ sourceId, externalId: target, contact: target, direction: "outgoing" }, id);
       return this.serialize(id, async () => {
@@ -432,29 +459,28 @@ export class CallsService {
     return this.serialize(id, () => this.finish(this.store.requireCall(id), "hangup", true));
   }
 
+  private async attempt(step: () => unknown, tries = 1) {
+    for (let left = tries; left > 0; left--) {
+      try { return await step(); } catch (error) { this.options.onError?.(error); }
+    }
+  }
+
   private async finish(call: Call, reason: "decline" | "hangup" | "fail", local: boolean,
     event?: { source: string; eventId: string }, roomClosed = false) {
     if (call.endedAt !== null) return this.withConfirmation(call);
     const { id, state } = call;
     const adapter = this.source(call.sourceId);
     this.recordOnPickup.delete(id);
-    if (local) {
-      if (reason === "decline" && adapter?.decline) {
-        await adapter.decline(call.externalId, call.matrixCallId);
-      } else {
-        await adapter?.hangup?.(call.externalId);
-      }
-    } else if (call.direction === "outgoing" || state !== "ringing") {
-      // Leave our side too. Otherwise the other phone can keep ringing and the next call can't start.
-      try { await adapter?.hangup?.(call.externalId); }
-      catch (error) { this.options.onError?.(error); }
+    // Close the call even when a step fails. A call that stays open blocks the next one.
+    if (local && reason === "decline" && adapter?.decline) {
+      await this.attempt(() => adapter.decline!(call.externalId, call.matrixCallId), 2);
+    } else if (local || call.direction === "outgoing" || state !== "ringing") {
+      // Leave our side after a remote hang-up too. Otherwise the next call can't start.
+      await this.attempt(() => adapter?.hangup?.(call.externalId), 2);
     }
-    if (state === "recording") {
-      try { await this.options.recorder?.stopRecording(call); }
-      catch (error) { this.options.onError?.(error); }
-    }
+    if (state === "recording") await this.attempt(() => this.options.recorder?.stopRecording(call));
     if (!roomClosed && (state !== "ringing" || call.direction === "outgoing")) {
-      await this.options.media.endRoom(id);
+      await this.attempt(() => this.options.media.endRoom(id));
     }
     const ended = this.publish(this.store.transaction(() => {
       if (event) this.store.recordEvent(event.source, event.eventId, id);

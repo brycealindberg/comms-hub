@@ -191,9 +191,10 @@ export class CallsStore {
     return Boolean(this.db.prepare("SELECT 1 FROM calls WHERE sourceId=? AND endedAt IS NULL").get(source));
   }
 
-  dialedCallEndedSince(source: string, externalId: string, since: number) {
+  /** A dialed call keeps its room as the contact until the other side joins. */
+  unjoinedDialEndedSince(source: string, externalId: string, since: number) {
     return Boolean(this.db.prepare(`SELECT 1 FROM calls
-      WHERE sourceId=? AND externalId=? AND direction='outgoing' AND endedAt >= ?`).get(source, externalId, since));
+      WHERE sourceId=? AND externalId=? AND direction='outgoing' AND contact=externalId AND endedAt >= ?`).get(source, externalId, since));
   }
 
   setContact(id: string, contact: string) {

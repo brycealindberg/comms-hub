@@ -47,7 +47,7 @@ export function whatsAppDirectory(store: Pick<SqliteStore, "listThreads" | "getT
     find(sourceId, externalId) {
       if (sourceId !== SOURCE) return;
       const thread = store.getThreadByExternal("whatsapp", "default", externalId);
-      return thread ? { name: displayName(thread), isGroup: thread.isGroup } : undefined;
+      return thread ? { name: displayName(thread), callable: isPerson(thread) } : undefined;
     },
   };
 }

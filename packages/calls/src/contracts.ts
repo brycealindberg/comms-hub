@@ -65,6 +65,8 @@ export interface CallEvent {
   type: "ring" | "answer" | "pickup" | "hangup" | "decline" | "fail";
   /** When the source says it happened. */
   at?: number;
+  /** The other side's device. A bridge uses a new one for each call, so it tells an old call's events apart. */
+  device?: string;
 }
 export interface CallContact {
   id: string;
@@ -74,7 +76,7 @@ export interface CallContact {
 }
 export interface CallDirectory {
   list(query: string, limit: number): CallContact[];
-  find(sourceId: string, externalId: string): { name: string; isGroup: boolean } | undefined;
+  find(sourceId: string, externalId: string): { name: string; callable: boolean } | undefined;
 }
 export interface CallSourceAdapter {
   readonly id: string;

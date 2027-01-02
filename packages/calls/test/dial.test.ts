@@ -110,9 +110,11 @@ test("our own second Matrix app joining a dialed call is not taken for the other
 test("dialing is refused during another call and for groups, and a Matrix failure leaves nothing open", async t => {
   const matrix = { status: 200 };
   const { service, store } = setup(t, { directory: {
-    list: () => [], find: (_source, id) => id === "!group:example.test" ? { name: "Team", isGroup: true } : undefined,
+    list: () => [], find: (_source, id) => id === "!settings:example.test" ? undefined
+      : { name: "Chat", callable: id !== "!group:example.test" },
   } }, matrix);
   await assert.rejects(service.dial("matrix-rtc", "!group:example.test"), { status: 400 });
+  await assert.rejects(service.dial("matrix-rtc", "!settings:example.test"), { status: 400 });
   await assert.rejects(service.dial("matrix-rtc", "nobody"), { status: 400 });
   const { id } = await service.dial("matrix-rtc", room);
   await assert.rejects(service.dial("matrix-rtc", "!bob:example.test"), { status: 409 });
@@ -136,4 +138,65 @@ test("recording asked for while ringing starts on answer, and a failed recorder 
   await receive("io.commshub.call.answered");
   assert.deepEqual(started, [id]);
   assert.equal(store.requireCall(id).state, "active");
+});
+
+const left = (device: string) => ["org.matrix.msc4143.rtc.member", ghost, { sticky_key: ghost + ":" + device }] as const;
+
+test("an answer or hang-up that arrives before the bridge asks for audio still counts", async t => {
+  const { service, store, receive } = setup(t);
+  const first = await service.dial("matrix-rtc", room);
+  await receive("io.commshub.call.answered", me, { device_id: "WA1" });
+  assert.equal(store.requireCall(first.id).state, "ringing");
+  await receive("io.commshub.call.answered", ghost, { device_id: "WA1" });
+  assert.deepEqual([store.requireCall(first.id).state, store.requireCall(first.id).contact], ["recording", ghost]);
+  await service.hangup(first.id);
+  const second = await service.dial("matrix-rtc", room);
+  await receive(...left("WA2"));
+  assert.equal(store.requireCall(second.id).state, "missed");
+});
+
+test("late cleanup of the last call doesn't end a quick redial", async t => {
+  const { service, store, receive } = setup(t);
+  const first = await service.dial("matrix-rtc", room);
+  await service.admitMatrixParticipant(room, ghost, "WA1");
+  await service.hangup(first.id);
+  const second = await service.dial("matrix-rtc", room);
+  await receive(...left("WA1"));
+  await service.admitMatrixParticipant(room, ghost, "WA2");
+  await receive(...left("WA1"));
+  await receive(member, ghost, {}, { type: "org.matrix.msc4143.rtc.member", state_key: ghost + "_WA1" });
+  assert.equal(store.requireCall(second.id).state, "ringing");
+  await receive(...left("WA2"));
+  assert.equal(store.requireCall(second.id).state, "missed");
+});
+
+test("a bridge that joins while we hang up is refused", async t => {
+  const { service } = setup(t);
+  const { id } = await service.dial("matrix-rtc", room);
+  const [, admitted] = await Promise.all([service.hangup(id), service.admitMatrixParticipant(room, ghost, "WA1")]);
+  assert.equal(admitted, undefined);
+});
+
+test("a call closes even when Matrix and LiveKit fail, so the next one can start", async t => {
+  const matrix = { status: 200 };
+  const errors: unknown[] = [];
+  const media = livekit();
+  media.endRoom = async () => { throw new Error("down"); };
+  const { service, store, log } = setup(t, { media, onError: error => errors.push(error) }, matrix);
+  const { id } = await service.dial("matrix-rtc", room);
+  log.length = 0;
+  matrix.status = 500;
+  await service.hangup(id);
+  assert.equal(store.requireCall(id).state, "missed");
+  assert.deepEqual([log, errors.length], [["leave", "leave"], 3]);
+  assert.equal(store.hasOpenCall("matrix-rtc"), false);
+});
+
+test("a failed Matrix identity lookup is tried again", async () => {
+  let down = true;
+  const source = new MatrixRtcCallSource("matrix-rtc", { homeserverUrl: "https://matrix.test", accessToken: "token",
+    fetch: async () => { if (down) throw new Error("offline"); return Response.json({ user_id: me }); } });
+  await assert.rejects(source.isSelf(me), /offline/);
+  down = false;
+  assert.equal(await source.isSelf(me), true);
 });
