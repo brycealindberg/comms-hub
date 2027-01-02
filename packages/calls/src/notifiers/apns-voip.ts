@@ -98,5 +98,9 @@ export class ApnsVoipNotifier implements CallNotifier {
   }
 
   notifyIncomingCall(call: Call) { return this.send(call, "incoming"); }
-  notifyCallEnded(call: Call) { return this.send(call, "ended"); }
+  /** iOS shows every VoIP push as an incoming call, so this is only for a phone that can still be ringing. */
+  async notifyCallEnded(call: Call) {
+    if (call.direction === "outgoing" || call.state === "completed" || call.state === "declined") return;
+    await this.send(call, "ended");
+  }
 }

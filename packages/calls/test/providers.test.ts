@@ -207,6 +207,26 @@ test("APNs signs ES256 directly, reuses tokens for 50 minutes and deactivates 41
     "apns-topic": "com.example.voip", "apns-push-type": "voip", "apns-priority": "10", "apns-expiration": "0" });
 });
 
+test("an iPhone hears about an ended call only if it can still be ringing", async t => {
+  const store = new CallsStore();
+  t.after(() => store.db.close());
+  store.registerDevice({ id: "d", kind: "apns-voip", token: "abcd" });
+  const { privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const sent: string[] = [];
+  const notifier = new ApnsVoipNotifier({ devices: store, teamId: "team", keyId: "key", bundleId: "com.example",
+    privateKey: privateKey.export({ format: "pem", type: "pkcs8" }).toString(),
+    transport: async ({ body }) => { sent.push(JSON.parse(body).event); return { status: 200 }; } });
+  const call = store.createCall({ ...ring, direction: "incoming" });
+  // iOS shows every push as an incoming call, so each of these would ring the phone for nothing.
+  for (const state of ["missed", "failed", "completed"] as const) {
+    await notifier.notifyCallEnded({ ...call, direction: "outgoing", state });
+  }
+  for (const state of ["completed", "declined"] as const) await notifier.notifyCallEnded({ ...call, state });
+  assert.deepEqual(sent, []);
+  await notifier.notifyCallEnded({ ...call, state: "missed" });
+  assert.deepEqual(sent, ["ended"]);
+});
+
 test("signed webhook and ntfy use exact outgoing bytes", async t => {
   const store = new CallsStore();
   t.after(() => store.db.close());

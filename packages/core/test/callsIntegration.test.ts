@@ -18,7 +18,7 @@ async function setup(t: TestContext, overrides: CallsConfig = {}, failRecorder =
   const audioDir = await mkdtemp(join(tmpdir(), "calls-hub-"));
   const starts: Record<string, string>[] = [];
   const probes: [string, string | null][] = [];
-  const health = { recorder: { status: "ok" }, whisper: { ok: true } };
+  const health = { recorder: { status: "ok" }, whisper: { ok: true }, identity: 0 };
   const stops: string[] = [];
   const transcribed: string[] = [];
   const hub = createMemoryHub({
@@ -36,9 +36,8 @@ async function setup(t: TestContext, overrides: CallsConfig = {}, failRecorder =
     fetchImpl: async (input, init) => {
       const url = new URL(String(input));
       const auth = new Headers(init?.headers).get("authorization");
-      if (url.pathname === "/" || url.pathname === "/health" || url.pathname === "/_matrix/client/versions") {
+      if (url.pathname === "/" || url.pathname === "/health") {
         probes.push([url.href, auth]);
-        if (url.host === "matrix.test") throw new Error("private matrix-test");
         if (url.host === "recorder.test" && failRecorder) return new Response("private recorder-test", { status: 503 });
         if (url.host === "recorder.test") return Response.json(health.recorder);
         if (url.host === "whisper.test") return Response.json(health.whisper);
@@ -46,6 +45,11 @@ async function setup(t: TestContext, overrides: CallsConfig = {}, failRecorder =
       }
       if (url.host === "matrix.test") {
         if (url.pathname === "/_matrix/federation/v1/openid/userinfo") {
+          if (url.searchParams.get("access_token") === "setup-check") {
+            probes.push([url.href, auth]);
+            if (!health.identity) throw new Error("private matrix-test");
+            return Response.json({ error: "private matrix-test" }, { status: health.identity });
+          }
           return Response.json({ sub: "@" + url.searchParams.get("access_token") + ":example.test" });
         }
         assert.equal(url.pathname, "/_matrix/client/v3/rooms/!room%3Aexample.test/joined_members");
@@ -568,7 +572,8 @@ test("setup probes only send credentials to the recorder and optional outages do
   assert.equal(status.ready, true);
   assert.equal(status.livekitPublicUrl, rtcUrl + "/room");
   assert.deepEqual(probes.sort(), [
-    ["https://example.com/", null], ["https://matrix.test/_matrix/client/versions", null],
+    ["https://example.com/", null],
+    ["https://matrix.test/_matrix/federation/v1/openid/userinfo?access_token=setup-check", null],
     ["https://recorder.test/health", "Bearer " + key], ["https://whisper.test/health", null],
   ]);
   assert.equal(status.checks.find(c => c.id === "apns")?.status, "optional");
@@ -596,6 +601,15 @@ test("HTTP 200 health probes require a ready recorder and Whisper JSON response"
   health.recorder.status = "ok";
   health.whisper.ok = true;
   assert.deepEqual(await check(), [true, "ready", "ready"]);
+});
+
+test("Matrix calling is ready only when the homeserver checks identities", async t => {
+  const { request, health } = await setup(t);
+  for (const [status, expected] of [[403, "attention"], [404, "attention"], [200, "attention"], [401, "ready"]] as const) {
+    health.identity = status;
+    const { checks }: CallSetupStatus = await (await request("/api/calls/setup-status")).json();
+    assert.equal(checks.find(c => c.id === "matrix")?.status, expected, String(status));
+  }
 });
 
 test("self-test reports a failed recorder without exposing its response", async t => {

@@ -66,8 +66,8 @@ async function diagnostics(config: CallsConfig, send: typeof fetch): Promise<Cal
       const url = new URL(endpoint.replace(/^ws(s?):/, "http$1:"));
       if (id === "recorder") url.pathname = url.pathname.replace(/\/+$/, "") + "/health";
       if (id === "whisper") url.pathname = "/health";
-      if (id === "matrix") url.pathname = "/_matrix/client/versions";
-      url.search = "";
+      if (id === "matrix") url.pathname = "/_matrix/federation/v1/openid/userinfo";
+      url.search = id === "matrix" ? "access_token=setup-check" : "";
       url.hash = "";
       const response = await send(url, {
         method: "GET", signal: AbortSignal.timeout(3000), redirect: "error",
@@ -79,7 +79,9 @@ async function diagnostics(config: CallsConfig, send: typeof fetch): Promise<Cal
       } else {
         await response.body?.cancel();
       }
-      return response.ok ? { id, label, status: "ready", summary: success } : failure;
+      // Only a homeserver that checks identities turns a made-up token away with 401. Without that check no call connects.
+      const ready = id === "matrix" ? response.status === 401 : response.ok;
+      return ready ? { id, label, status: "ready", summary: success } : failure;
     } catch {
       return failure;
     }
@@ -95,8 +97,8 @@ async function diagnostics(config: CallsConfig, send: typeof fetch): Promise<Cal
     config.apnsKeyPath
       ? { id: "apns", label: "iPhone ringing", status: "ready", summary: "Incoming call alerts are set up." }
       : { id: "apns", label: "iPhone ringing", status: "optional", summary: "You can still answer calls in your browser." },
-    probe("matrix", "Matrix calling", config.matrixHomeserverUrl, "Your Matrix server is responding.",
-      "Check your Matrix server if you use it for calls."),
+    probe("matrix", "Matrix calling", config.matrixHomeserverUrl, "Your Matrix server can confirm who joins a call.",
+      "Check that your Matrix server is running and allows OpenID identity checks (federation API)."),
   ]);
 }
 
