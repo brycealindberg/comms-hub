@@ -1,0 +1,112 @@
+From 7ffe481267a0d5c6e18301746fc2803f3250dd0c Mon Sep 17 00:00:00 2001
+From: Bryce Lindberg <210634701+brycealindberg@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 12:42:21 +0000
+Subject: [PATCH] voip: bring sound through on calls that cross WhatsApp
+ regions
+
+The older voice library signed in to a relay in another region with the wrong
+token. The relay refused it, so the call connected and nobody heard anything.
+Use meowcaller c1b157f, which reads xtoken_id, and log whether the relay
+accepted us.
+
+Answering a call that is already gone no longer calls the other person back.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ pkg/connector/matrixrtc.go             | 13 +++++++++++++
+ pkg/connector/matrixrtc_test.go        | 20 ++++++++++++++++++++
+ third_party/meowcaller/engine_media.go |  9 +++++++++
+ 3 files changed, 42 insertions(+)
+
+diff --git a/pkg/connector/matrixrtc.go b/pkg/connector/matrixrtc.go
+index 1befce3..0584b91 100644
+--- a/pkg/connector/matrixrtc.go
++++ b/pkg/connector/matrixrtc.go
+@@ -63,6 +63,12 @@ func (wa *WhatsAppConnector) startMatrixRTCHealthcheck() {
+ 	}()
+ }
+ 
++// matrixRTCEventOnlyAnswers reports whether the client joined to answer a call, not to place one.
++func matrixRTCEventOnlyAnswers(evt voip.MatrixRTCEvent) bool {
++	answers, _ := evt.Raw["io.commshub.call.answer"].(bool)
++	return answers
++}
++
+ func (wa *WhatsAppConnector) handleMatrixRTCEvent(ctx context.Context, evt *event.Event) {
+ 	if !wa.Config.VOIP.Enabled {
+ 		return
+@@ -121,6 +127,13 @@ func (wa *WhatsAppConnector) handleMatrixRTCEvent(ctx context.Context, evt *even
+ 			log.Debug().Msg("Ignoring MatrixRTC event without active bridged calls in the room")
+ 			return
+ 		}
++		if matrixRTCEventOnlyAnswers(parsed) {
++			log.Info().Msg("Not calling out: the user answered a WhatsApp call that is already gone")
++			if err = wa.cleanupFailedOutboundMatrixRTCStart(ctx, parsed); err != nil {
++				log.Err(err).Msg("Failed to clear the membership of an answered call that is already gone")
++			}
++			return
++		}
+ 		if !wa.reserveMatrixRTCOutboundStart(parsed.RoomID.String()) {
+ 			log.Debug().Msg("Ignoring duplicate outbound MatrixRTC start in dedupe window")
+ 			return
+diff --git a/pkg/connector/matrixrtc_test.go b/pkg/connector/matrixrtc_test.go
+index 58ac5e9..d42a29f 100644
+--- a/pkg/connector/matrixrtc_test.go
++++ b/pkg/connector/matrixrtc_test.go
+@@ -337,6 +337,26 @@ func TestLabelledLeaveIsNotAJoin(t *testing.T) {
+ 	}
+ }
+ 
++func TestAnsweringNeverPlacesACall(t *testing.T) {
++	stateKey := "_@alice:example.com_DEVICE_m.call"
++	for _, answers := range []bool{true, false} {
++		content := map[string]any{"application": "m.call", "device_id": "DEVICE", "session_id": "SESSION"}
++		if answers {
++			content["io.commshub.call.answer"] = true
++		}
++		parsed, ok := voip.ParseMatrixRTCEvent(&event.Event{
++			Type:     voip.GroupCallMemberEventType(),
++			RoomID:   id.RoomID("!room:example.com"),
++			Sender:   id.UserID("@alice:example.com"),
++			StateKey: &stateKey,
++			Content:  event.Content{Raw: content},
++		})
++		if !ok || matrixRTCEventOnlyAnswers(parsed) != answers {
++			t.Fatalf("answers=%v: parsed=%v", answers, ok)
++		}
++	}
++}
++
+ func TestLeavingEndsACallThatWasJoinedWithASessionID(t *testing.T) {
+ 	stateKey := "_@alice:example.com_DEVICE_m.call"
+ 	member := func(content map[string]any) voip.MatrixRTCEvent {
+diff --git a/third_party/meowcaller/engine_media.go b/third_party/meowcaller/engine_media.go
+index 02c64d8..955f9d8 100644
+--- a/third_party/meowcaller/engine_media.go
++++ b/third_party/meowcaller/engine_media.go
+@@ -861,6 +861,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
+ 	}()
+ 
+ 	buf := make([]byte, 1500)
++	relayAccepted := false
+ 	var rtpIn, rtpSeen, unprotectFail, rtpInspect, vidIn, appDataIn, appDataUnprotectFail, videoUnprotectFail, videoFrameIn, videoSinkMissing, rtcpIn, rtcpAuthFail, groupForwardingInvalid uint64
+ 	lateAudio := newLateAudioFilter()
+ 	var lateAudioDropped uint64
+@@ -941,6 +942,14 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
+ 			continue
+ 		case relay.RelayPacketStun:
+ 			mt, isStun := stun.StunMessageType(pkt)
++			if isStun && mt == stun.MsgAllocateSuccess && !relayAccepted {
++				relayAccepted = true
++				log.Info().Msg("relay accepted our allocate")
++			}
++			if isStun && mt == stun.MsgAllocateError {
++				code, _ := stun.ParseStunErrorCode(pkt)
++				log.Warn().Uint16("error_code", code).Msg("relay refused our allocate, no audio can flow")
++			}
+ 			if isStun && mt == stun.MsgBindingRequest {
+ 				resp, answered, err := allocateState.SendBindingSuccess(pkt, func(packet []byte) error {
+ 					_, sendErr := ch.Send(packet)
+-- 
+2.54.0
+
